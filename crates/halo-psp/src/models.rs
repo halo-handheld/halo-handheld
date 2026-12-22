@@ -185,6 +185,17 @@ static SHADOW_QUAD: [TexShadowVert; 6] = {
     [v0, v1, v2, v0, v2, v3]
 };
 
+/// Stronger ground-projected hover shadow quad (`82%` dark core) so the levitating Ghost's gap above terrain pops clearly!
+static GHOST_SHADOW_QUAD: [TexShadowVert; 6] = {
+    let r = 0.36f32;
+    let col = 0xD200_0000u32;
+    let v0 = TexShadowVert { u: 0.0, v: 0.0, color: col, x: -r, y: -r, z: 0.02 };
+    let v1 = TexShadowVert { u: 1.0, v: 0.0, color: col, x: r, y: -r, z: 0.02 };
+    let v2 = TexShadowVert { u: 1.0, v: 1.0, color: col, x: r, y: r, z: 0.02 };
+    let v3 = TexShadowVert { u: 0.0, v: 1.0, color: col, x: -r, y: r, z: 0.02 };
+    [v0, v1, v2, v0, v2, v3]
+};
+
 
 // The supplied a10 Captain mesh references global nodes 32 and 33.
 // Individual GE draws still select at most eight bones.
@@ -2049,6 +2060,322 @@ unsafe fn draw_banshee_glows_and_trails(
     tris
 }
 
+const GHOST_TRAIL_LEN: usize = 12;
+
+#[derive(Clone, Copy)]
+struct GhostFxSlot {
+    count: u8,
+    head: u8,
+    last_tick: u32,
+    left: [[f32; 3]; GHOST_TRAIL_LEN],
+    right: [[f32; 3]; GHOST_TRAIL_LEN],
+    width: [f32; GHOST_TRAIL_LEN],
+}
+
+impl GhostFxSlot {
+    const ZERO: Self = Self {
+        count: 0,
+        head: 0,
+        last_tick: u32::MAX,
+        left: [[0.0; 3]; GHOST_TRAIL_LEN],
+        right: [[0.0; 3]; GHOST_TRAIL_LEN],
+        width: [0.0; GHOST_TRAIL_LEN],
+    };
+}
+
+static mut GHOST_FX: [GhostFxSlot; halo_sim::vehicle::MAX_VEHICLES] =
+    [GhostFxSlot::ZERO; halo_sim::vehicle::MAX_VEHICLES];
+
+unsafe fn update_ghost_fx_state(world: &World) {
+    let tick = world.tick_count;
+    for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
+        let v = &world.vehicles[vi];
+        let st = &mut GHOST_FX[vi];
+        if !v.active || v.kind != halo_sim::vehicle::VehicleKind::Ghost {
+            st.count = 0;
+            continue;
+        }
+        if st.last_tick == tick {
+            continue;
+        }
+        st.last_tick = tick;
+        let spd = v.speed_wu();
+        let piloted = v.seats[0] >= 0;
+        let boosting = v.boost_cooldown > 0;
+        if piloted && (spd >= 2.6 || boosting) {
+            let lt = v.local_to_world([-0.34, 0.24, 0.04]);
+            let rt = v.local_to_world([-0.34, -0.24, 0.04]);
+            if st.count > 0 {
+                let prev = st.left[st.head as usize];
+                let dx = lt[0] - prev[0];
+                let dy = lt[1] - prev[1];
+                let dz = lt[2] - prev[2];
+                if dx * dx + dy * dy + dz * dz > 16.0 {
+                    st.count = 0;
+                }
+            }
+            let nh = if st.count == 0 { 0u8 } else { ((st.head as usize + 1) % GHOST_TRAIL_LEN) as u8 };
+            st.head = nh;
+            st.left[nh as usize] = lt;
+            st.right[nh as usize] = rt;
+            let boost_w = if boosting { 0.055 } else { 0.0 };
+            st.width[nh as usize] = 0.042 + ((spd - 2.6) / 6.5).clamp(0.0, 1.0) * 0.045 + boost_w;
+            if (st.count as usize) < GHOST_TRAIL_LEN {
+                st.count += 1;
+            }
+        } else if st.count > 0 {
+            st.count -= 1;
+        }
+    }
+}
+
+/// Draw retail Halo CE Ghost antigravity under-hull plasma glow, ground hover light pool,
+/// dynamic rear/side acceleration thruster flares, and translucent cyan-blue boost plasma streaks!
+unsafe fn draw_ghost_glows_and_trails(
+    world: &World,
+    cam_pos: [f32; 3],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+    fog_abgr: u32,
+) -> u32 {
+    let mut any_ghost = false;
+    for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
+        let v = &world.vehicles[vi];
+        if v.active && v.kind == halo_sim::vehicle::VehicleKind::Ghost {
+            any_ghost = true;
+            break;
+        }
+    }
+    if !any_ghost {
+        return 0;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GhostFxVert {
+        u: f32,
+        v: f32,
+        color: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    }
+
+    ensure_shield_plasma_textures();
+    sys::sceGuDisable(GuState::Lighting);
+    sys::sceGuLightMode(LightMode::SingleColor);
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+    sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+    sys::sceGuTexScale(1.0, 1.0);
+    sys::sceGuTexOffset(0.0, 0.0);
+    sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, particle_glow_ptr());
+    sys::sceGuTexFlush();
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Dither);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+    sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+    sys::sceGuDepthMask(1);
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+
+    let mut tris = 0u32;
+    let pulse = 0.88 + 0.12 * psp_math::sin_cos_approx(world.tick_count as f32 * 0.48).0;
+
+    for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
+        let v = &world.vehicles[vi];
+        if !v.active || v.kind != halo_sim::vehicle::VehicleKind::Ghost {
+            continue;
+        }
+        let dx = v.pos[0] - cam_pos[0];
+        let dy = v.pos[1] - cam_pos[1];
+        let dz = v.pos[2] - cam_pos[2];
+        if dx * dx + dy * dy + dz * dz > 65.0 * 65.0 {
+            continue;
+        }
+        let piloted = v.seats[0] >= 0;
+        let boosting = v.boost_cooldown > 0;
+        let spd_f = (v.speed_wu() / 7.4).clamp(0.0, 1.35);
+        let effort = if piloted {
+            v.drive_speed.max(spd_f).max(v.engine_rpm * 0.85).clamp(0.22, 1.35)
+        } else {
+            0.16
+        };
+
+        // 1. Billboards: under-hull antigravity core + twin rear/side wing thrusters + central boost core!
+        //    8 billboards (4 outer electric cyan-blue halos + 4 bright cyan-white cores) + 1 ground hover glow quad = 54 verts.
+        let gv = sys::sceGuGetMemory((54 * core::mem::size_of::<GhostFxVert>()) as i32) as *mut GhostFxVert;
+        if !gv.is_null() {
+            let mut gi = 0usize;
+            let mut push_bb = |pos: [f32; 3], rad: f32, col: u32| {
+                let rx = cam_right[0] * rad;
+                let ry = cam_right[1] * rad;
+                let rz = cam_right[2] * rad;
+                let ux = cam_up[0] * rad;
+                let uy = cam_up[1] * rad;
+                let uz = cam_up[2] * rad;
+                let v0 = GhostFxVert { u: 0.0, v: 0.0, color: col, x: pos[0] - rx - ux, y: pos[1] - ry - uy, z: pos[2] - rz - uz };
+                let v1 = GhostFxVert { u: 1.0, v: 0.0, color: col, x: pos[0] + rx - ux, y: pos[1] + ry - uy, z: pos[2] + rz - uz };
+                let v2 = GhostFxVert { u: 1.0, v: 1.0, color: col, x: pos[0] + rx + ux, y: pos[1] + ry + uy, z: pos[2] + rz + uz };
+                let v3 = GhostFxVert { u: 0.0, v: 1.0, color: col, x: pos[0] - rx + ux, y: pos[1] - ry + uy, z: pos[2] - rz + uz };
+                *gv.add(gi) = v0;
+                *gv.add(gi + 1) = v1;
+                *gv.add(gi + 2) = v2;
+                *gv.add(gi + 3) = v0;
+                *gv.add(gi + 4) = v2;
+                *gv.add(gi + 5) = v3;
+                gi += 6;
+            };
+            let a_col = |rgb: u32, alpha: f32| -> u32 {
+                (((alpha.clamp(0.0, 1.0) * 255.0) as u32) << 24) | (rgb & 0x00FF_FFFF)
+            };
+
+            // Retail `marker 'engine'` + twin rear wing intake vents + rear thruster core (ABGR: cyan-blue `0x00FF_C838`)
+            let under_pos = v.local_to_world([0.16, 0.0, -0.06]);
+            let lt_pos = v.local_to_world([-0.30, 0.24, 0.04]);
+            let rt_pos = v.local_to_world([-0.30, -0.24, 0.04]);
+            let rear_pos = v.local_to_world([-0.43, 0.0, 0.08]);
+
+            let hover_a = if piloted { (0.44 + 0.38 * effort).min(0.92) } else { 0.22 };
+            let thrust_a = if boosting {
+                0.98
+            } else if piloted {
+                (0.24 + 0.68 * effort).min(0.95)
+            } else {
+                0.15
+            };
+            let under_r = (0.22 + 0.16 * effort) * pulse;
+            let side_r = (0.11 + 0.22 * effort + if boosting { 0.14 } else { 0.0 }) * pulse;
+            let rear_r = (0.10 + 0.24 * effort + if boosting { 0.18 } else { 0.0 }) * pulse;
+
+            // Under-hull antigravity cushion plasma glow (vivid Covenant electric blue-cyan!)
+            push_bb(under_pos, under_r, a_col(0x00FF_9410, hover_a * 0.80));
+            push_bb(under_pos, under_r * 0.38, a_col(0x00FF_E880, hover_a * 0.85));
+            // Left & right side-wing plasma thruster flares (soft blue idle -> blazing electric cyan-blue on acceleration!)
+            push_bb(lt_pos, side_r, a_col(0x00FF_9C14, thrust_a * 0.92));
+            push_bb(lt_pos, side_r * 0.38, a_col(0x00FF_EC88, thrust_a * 0.96));
+            push_bb(rt_pos, side_r, a_col(0x00FF_9C14, thrust_a * 0.92));
+            push_bb(rt_pos, side_r * 0.38, a_col(0x00FF_EC88, thrust_a * 0.96));
+            // Central rear thruster nozzle flare (blazes bright electric blue-white on acceleration/boost!)
+            push_bb(rear_pos, rear_r, a_col(0x00FF_7808, thrust_a * 0.95));
+            push_bb(rear_pos, rear_r * 0.38, a_col(0x00FF_F4B0, thrust_a));
+
+            // Ground-projected subtle cyan-blue antigravity light pool on terrain inside the hover shadow!
+            let height_above = (v.pos[2] - v.ground_z).max(0.0);
+            if height_above < 1.8 {
+                let gz = v.ground_z + 0.048;
+                let h_fade = (1.0 - height_above / 1.8).clamp(0.15, 1.0);
+                let gr = 0.52 + 0.20 * effort;
+                let gcol = a_col(0x00FF_B028, hover_a * 0.42 * h_fade);
+                let gcx = v.pos[0] + v.forward[0] * 0.18;
+                let gcy = v.pos[1] + v.forward[1] * 0.18;
+                let v0 = GhostFxVert { u: 0.0, v: 0.0, color: gcol, x: gcx - gr, y: gcy - gr, z: gz };
+                let v1 = GhostFxVert { u: 1.0, v: 0.0, color: gcol, x: gcx + gr, y: gcy - gr, z: gz };
+                let v2 = GhostFxVert { u: 1.0, v: 1.0, color: gcol, x: gcx + gr, y: gcy + gr, z: gz };
+                let v3 = GhostFxVert { u: 0.0, v: 1.0, color: gcol, x: gcx - gr, y: gcy + gr, z: gz };
+                *gv.add(gi) = v0;
+                *gv.add(gi + 1) = v1;
+                *gv.add(gi + 2) = v2;
+                *gv.add(gi + 3) = v0;
+                *gv.add(gi + 4) = v2;
+                *gv.add(gi + 5) = v3;
+                gi += 6;
+            }
+
+            if gi >= 3 {
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    gi as i32,
+                    ptr::null_mut(),
+                    gv as *const c_void,
+                );
+                tris += (gi / 3) as u32;
+            }
+        }
+
+        // 2. Twin translucent cyan-blue thruster plasma streaks streaming behind on acceleration/boost!
+        let st = &GHOST_FX[vi];
+        let cnt = (st.count as usize).min(GHOST_TRAIL_LEN);
+        if cnt >= 2 {
+            let segs = cnt - 1;
+            let max_verts = segs * 12;
+            let rv = sys::sceGuGetMemory((max_verts * core::mem::size_of::<GhostFxVert>()) as i32) as *mut GhostFxVert;
+            if !rv.is_null() {
+                let mut wi = 0usize;
+                let base_a = if boosting { 165.0f32 } else { (65.0 + 75.0 * (effort - 0.3).clamp(0.0, 1.0)).min(145.0) };
+                for wing in 0..2usize {
+                    for s in 0..segs {
+                        let i0 = (st.head as usize + GHOST_TRAIL_LEN - s) % GHOST_TRAIL_LEN;
+                        let i1 = (st.head as usize + GHOST_TRAIL_LEN - (s + 1)) % GHOST_TRAIL_LEN;
+                        let p0 = if wing == 0 { st.left[i0] } else { st.right[i0] };
+                        let p1 = if wing == 0 { st.left[i1] } else { st.right[i1] };
+                        let ddx = p0[0] - p1[0];
+                        let ddy = p0[1] - p1[1];
+                        let ddz = p0[2] - p1[2];
+                        let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                        if d2 < 1e-5 || d2 > 16.0 {
+                            continue;
+                        }
+                        let t0 = 1.0 - (s as f32) / (segs as f32);
+                        let t1 = 1.0 - ((s + 1) as f32) / (segs as f32);
+                        let w0 = st.width[i0] * (0.28 + 0.72 * t0);
+                        let w1 = st.width[i1] * (0.28 + 0.72 * t1);
+                        let c0 = (((base_a * t0 * t0) as u32) << 24) | 0x00FF_D450;
+                        let c1 = (((base_a * t1 * t1) as u32) << 24) | 0x00FF_9420;
+                        let vx = cam_pos[0] - p0[0];
+                        let vy = cam_pos[1] - p0[1];
+                        let vz = cam_pos[2] - p0[2];
+                        let sx = ddy * vz - ddz * vy;
+                        let sy = ddz * vx - ddx * vz;
+                        let sz = ddx * vy - ddy * vx;
+                        let sl = psp_math::sqrtf_approx(sx * sx + sy * sy + sz * sz).max(1e-4);
+                        let nx = sx / sl;
+                        let ny = sy / sl;
+                        let nz = sz / sl;
+                        let q0 = GhostFxVert { u: 0.5, v: 0.16, color: c0, x: p0[0] - nx * w0, y: p0[1] - ny * w0, z: p0[2] - nz * w0 };
+                        let q1 = GhostFxVert { u: 0.5, v: 0.84, color: c0, x: p0[0] + nx * w0, y: p0[1] + ny * w0, z: p0[2] + nz * w0 };
+                        let q2 = GhostFxVert { u: 0.5, v: 0.84, color: c1, x: p1[0] + nx * w1, y: p1[1] + ny * w1, z: p1[2] + nz * w1 };
+                        let q3 = GhostFxVert { u: 0.5, v: 0.16, color: c1, x: p1[0] - nx * w1, y: p1[1] - ny * w1, z: p1[2] - nz * w1 };
+                        *rv.add(wi) = q0;
+                        *rv.add(wi + 1) = q1;
+                        *rv.add(wi + 2) = q2;
+                        *rv.add(wi + 3) = q0;
+                        *rv.add(wi + 4) = q2;
+                        *rv.add(wi + 5) = q3;
+                        wi += 6;
+                    }
+                }
+                if wi >= 3 {
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        wi as i32,
+                        ptr::null_mut(),
+                        rv as *const c_void,
+                    );
+                    tris += (wi / 3) as u32;
+                }
+            }
+        }
+    }
+
+    // Strictly restore neutral GE state on exit (Real PSP-3000 Rule §1c!)
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+    sys::sceGuDepthMask(0);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::Dither);
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+    sys::sceGuTexScale(32.0, 32.0);
+    sys::sceGuTexOffset(0.0, 0.0);
+    sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+    tris
+}
+
 impl SharedAssets {
     /// Initialize `SharedAssets` backed by a caller-owned VRAM slab (`mission_vram` partition)
     /// so `SharedAssets` and BSP textures share the full 1,016 KB eDRAM pool dynamically!
@@ -2226,11 +2553,19 @@ impl SharedAssets {
                             let b = (c >> 16) & 0xFF;
                             let a = (c >> 24) & 0xFF;
                             let v = (r * 64 + g * 168 + b * 24) >> 8;
+                            // Preserve crisp neutral charcoal-black techsuit joints (`armor_w -> 0`) while tinting
+                            // olive-green Mjolnir armor plates (`armor_w -> 1`) to rich Halo CE team colors!
+                            let g_excess = (g as f32) - (b as f32);
+                            let armor_w = ((g_excess - 3.0) / 20.0).clamp(0.0, 1.0);
+                            let inv_w = 1.0 - armor_w;
                             for col_i in 0..pack_format::campaign::MP_COLOR_COUNT {
                                 let rgb = pack_format::campaign::MP_COLOR_RGB[col_i];
-                                let cr = ((v as f32) * (rgb[0] * 1.32 + 0.08)).min(255.0) as u32;
-                                let cg = ((v as f32) * (rgb[1] * 1.32 + 0.08)).min(255.0) as u32;
-                                let cb = ((v as f32) * (rgb[2] * 1.32 + 0.08)).min(255.0) as u32;
+                                let tr = ((v as f32) * (rgb[0] * 1.38 + 0.08)).min(255.0);
+                                let tg = ((v as f32) * (rgb[1] * 1.38 + 0.08)).min(255.0);
+                                let tb = ((v as f32) * (rgb[2] * 1.38 + 0.08)).min(255.0);
+                                let cr = ((r as f32) * inv_w + tr * armor_w).clamp(0.0, 255.0) as u32;
+                                let cg = ((g as f32) * inv_w + tg * armor_w).clamp(0.0, 255.0) as u32;
+                                let cb = ((b as f32) * inv_w + tb * armor_w).clamp(0.0, 255.0) as u32;
                                 all_cluts[col_i][next_slot].0[ci] = cr | (cg << 8) | (cb << 16) | (a << 24);
                             }
                         }
@@ -3071,6 +3406,7 @@ impl SharedAssets {
 
         // 0. Phase 6 + Wave 4: Draw active vehicles (Warthog, Ghost, Banshee, Scorpion, Dropships) + blob shadows!
         update_banshee_fx_state(world);
+        update_ghost_fx_state(world);
         let mut veh_env_used = false;
         for (vi, v) in world.vehicles.iter().enumerate() {
             if !v.active {
@@ -3278,6 +3614,30 @@ impl SharedAssets {
                         &mut bound_tex,
                         tex_changes,
                     );
+                } else if v.kind == halo_sim::vehicle::VehicleKind::Ghost {
+                    // Authentic Halo CE Covenant Ghost: full 3D `(forward, left, up)` banking/pitch + glossy purple-chrome sheen!
+                    let vl = v.left();
+                    let m_ghost = Mat4 {
+                        cols: [
+                            [v.forward[0], v.forward[1], v.forward[2], 0.0],
+                            [vl[0], vl[1], vl[2], 0.0],
+                            [v.up[0], v.up[1], v.up[2], 0.0],
+                            [v.pos[0], v.pos[1], v.pos[2], 1.0],
+                        ],
+                    };
+                    let psp_m = mat4_to_psp_m(m_ghost);
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    if vlod > 0 && m.lod1_part_count > 0 {
+                        tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
+                    } else {
+                        tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                        if vd2 <= 26.0 * 26.0 {
+                            tris += self.draw_model_env_map(
+                                m, None, cam_right, cam_up, 0x0060_2C52, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
+                            );
+                        }
+                    }
                 } else if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
                     let vl = v.left();
                     if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
@@ -3354,25 +3714,57 @@ impl SharedAssets {
                 sys::sceGuDepthMask(1);
                 sys::sceGumMatrixMode(MatrixMode::Model);
                 sys::sceGumLoadIdentity();
-                let sz = if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
-                    (vc[2] - 0.30).min(v.pos[2] + 0.02)
+                let (sx, sy, sz, s_yaw, sscl) = if v.kind == halo_sim::vehicle::VehicleKind::Ghost {
+                    // Project Ghost hover shadow directly onto terrain `v.ground_z` underneath (visible levitation gap!)
+                    let h_above = (v.pos[2] - v.ground_z).clamp(0.0, 3.0);
+                    let h_scl = (1.0 - h_above * 0.14).clamp(0.55, 1.05);
+                    (
+                        v.pos[0] + v.forward[0] * 0.22,
+                        v.pos[1] + v.forward[1] * 0.22,
+                        v.ground_z + 0.025,
+                        v.yaw,
+                        ScePspFVector3 { x: 3.15 * h_scl, y: 2.75 * h_scl, z: 1.0 },
+                    )
+                } else if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
+                    (
+                        vc[0],
+                        vc[1],
+                        (vc[2] - 0.30).min(v.pos[2] + 0.02),
+                        v.yaw,
+                        ScePspFVector3 { x: 2.9, y: 2.9, z: 1.0 },
+                    )
+                } else if v.kind == halo_sim::vehicle::VehicleKind::Scorpion {
+                    (
+                        vc[0],
+                        vc[1],
+                        v.pos[2] + 0.02,
+                        v.yaw,
+                        ScePspFVector3 { x: 4.1, y: 3.4, z: 1.0 },
+                    )
                 } else {
-                    v.pos[2] + 0.02
+                    (
+                        vc[0],
+                        vc[1],
+                        v.pos[2] + 0.02,
+                        v.yaw,
+                        ScePspFVector3 { x: 2.9, y: 2.9, z: 1.0 },
+                    )
                 };
-                let spos = ScePspFVector3 { x: vc[0], y: vc[1], z: sz };
-                let sscl = if v.kind == halo_sim::vehicle::VehicleKind::Scorpion {
-                    ScePspFVector3 { x: 4.1, y: 3.4, z: 1.0 }
-                } else {
-                    ScePspFVector3 { x: 2.9, y: 2.9, z: 1.0 }
-                };
+                let spos = ScePspFVector3 { x: sx, y: sy, z: sz };
                 sys::sceGumTranslate(&spos);
+                sys::sceGumRotateZ(s_yaw);
                 sys::sceGumScale(&sscl);
+                let sq_ptr = if v.kind == halo_sim::vehicle::VehicleKind::Ghost {
+                    GHOST_SHADOW_QUAD.as_ptr() as *const c_void
+                } else {
+                    SHADOW_QUAD.as_ptr() as *const c_void
+                };
                 sys::sceGumDrawArray(
                     GuPrimitive::Triangles,
                     VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
                     SHADOW_QUAD.len() as i32,
                     ptr::null_mut(),
-                    SHADOW_QUAD.as_ptr() as *const c_void,
+                    sq_ptr,
                 );
                 sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
                 sys::sceGuTexScale(32.0, 32.0);
@@ -3718,7 +4110,7 @@ impl SharedAssets {
                     (bpos[2], byaw)
                 };
 
-                // Exact VFPU `Mat4`: Warthog, Scorpion & Banshee riders inherit full 3D `(forward, left, up)` hull roll/pitch!
+                // Exact VFPU `Mat4`: Warthog, Scorpion, Banshee & Ghost riders inherit full 3D `(forward, left, up)` hull roll/pitch!
                 let mut mw = if let Some((vi, seat)) = seated_info {
                     let v = &world.vehicles[vi];
                     if matches!(
@@ -3726,10 +4118,27 @@ impl SharedAssets {
                         halo_sim::vehicle::VehicleKind::Warthog
                             | halo_sim::vehicle::VehicleKind::Scorpion
                             | halo_sim::vehicle::VehicleKind::Banshee
+                            | halo_sim::vehicle::VehicleKind::Ghost
                     ) {
                         let vl = v.left();
+                        // Retail `G-driver` / `W-driver` / `W-gunner` seat animations already place pelvis at `(0,0,0)`!
+                        let has_seat_anim = anims.iter().any(|c| match (v.kind, seat) {
+                            (halo_sim::vehicle::VehicleKind::Ghost, _) => c.clip_kind == pack_format::ANIM_CLIP_SEAT_GHOST,
+                            (halo_sim::vehicle::VehicleKind::Warthog | halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => {
+                                c.clip_kind == pack_format::ANIM_CLIP_SEAT_WARTHOG
+                            }
+                            (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => {
+                                c.clip_kind == pack_format::ANIM_CLIP_SEAT_GUNNER
+                            }
+                            _ => false,
+                        });
                         let (drop, fwd_shift, lean_y) = match (v.kind, seat) {
+                            (halo_sim::vehicle::VehicleKind::Ghost, _) if has_seat_anim => (0.0f32, 0.0f32, 0.0f32),
+                            (halo_sim::vehicle::VehicleKind::Ghost, _) => (0.28f32, 0.0f32, 0.25f32),
+                            (halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) if has_seat_anim => (0.08f32, 0.0f32, 0.0f32),
                             (halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => (0.42f32, 0.0f32, 0.14f32),
+                            (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Driver) if has_seat_anim => (-0.14f32, 0.0f32, 0.0f32),
+                            (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) if has_seat_anim => (-0.18f32, 0.0f32, 0.0f32),
                             (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => (0.12f32, 0.0f32, 0.14f32),
                             (halo_sim::vehicle::VehicleKind::Banshee, _) => (0.24f32, 0.08f32, 0.92f32),
                             _ => (0.18f32, 0.0f32, 0.14f32),
@@ -3881,8 +4290,19 @@ impl SharedAssets {
                     } else {
                         (pack_format::ANIM_CLIP_DIE, b.anim_phase)
                     }
-                } else if seated_info.is_some() {
-                    (pack_format::ANIM_CLIP_IDLE, 0.0)
+                } else if let Some((vi, seat)) = seated_info {
+                    let v = &world.vehicles[vi];
+                    let seat_clip = match (v.kind, seat) {
+                        (halo_sim::vehicle::VehicleKind::Ghost, _) => pack_format::ANIM_CLIP_SEAT_GHOST,
+                        (halo_sim::vehicle::VehicleKind::Warthog | halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => {
+                            pack_format::ANIM_CLIP_SEAT_WARTHOG
+                        }
+                        (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => {
+                            pack_format::ANIM_CLIP_SEAT_GUNNER
+                        }
+                        _ => pack_format::ANIM_CLIP_IDLE,
+                    };
+                    (seat_clip, b.anim_phase)
                 } else {
                     (b.anim_clip, b.anim_phase)
                 };
@@ -4129,9 +4549,14 @@ impl SharedAssets {
                     bip_lit_on = false;
                 }
                 if is_add {
+                    // Authentic Halo CE `schi` additive glowing armor LEDs (`light shield` / `light shield generator`):
+                    // true One+One additive blend with Z-write off so dark background pixels are 100% invisible!
                     sys::sceGuEnable(GuState::Blend);
-                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, 0x00FF_FFFF, 0x00FF_FFFF);
+                    sys::sceGuDepthMask(1);
                 } else {
+                    sys::sceGuDepthMask(0);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                     sys::sceGuDisable(GuState::Blend);
                 }
                 self.bind_texture(bytes, shared_texs, part.texture_index, key_clut, &mut bound_tex, tex_changes);
@@ -4154,7 +4579,7 @@ impl SharedAssets {
                             && part.bones[0] == CYBORG_HEAD_NODE as u8;
                         for slot in 0..run_len {
                             let rm = run_meta[slot];
-                            if is_cyborg_visor_part && rm.helmet > 0 {
+                            if (is_cyborg_visor_part && rm.helmet > 0) || (is_add && rm.camo_alpha > 0) {
                                 continue;
                             }
                             let tint_stock_visor = is_cyborg_visor_part && rm.helmet == 0 && rm.visor_color > 0;
@@ -4262,6 +4687,8 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Lighting);
                 sys::sceGuLightMode(LightMode::SingleColor);
             }
+            sys::sceGuDepthMask(0);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
             sys::sceGuDisable(GuState::Blend);
 
             if any_custom_armor {
@@ -4989,8 +5416,9 @@ impl SharedAssets {
             }
         }
 
-        // 2e. Banshee wingtip thruster glows, canopy beacon, engine core bloom & continuous wingtip contrails!
+        // 2e. Banshee & Ghost thruster glows, antigravity hover lights, and acceleration/wingtip trails!
         tris += draw_banshee_glows_and_trails(world, cam_pos, cam_right, cam_up, fog_abgr);
+        tris += draw_ghost_glows_and_trails(world, cam_pos, cam_right, cam_up, fog_abgr);
 
         // 3. Step 3.10 + V7: Particles (velocity-stretched ricochet spark streaks, soft glow puffs + rocket/needle aura!)
         let mut p_cnt = 0usize;

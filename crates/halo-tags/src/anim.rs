@@ -305,9 +305,9 @@ pub fn extract_character_anims_styled(
         names.push((ai, String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase()));
     }
 
-    let queries: [(u8, bool, usize, &[&str]); 5] = if prefer_unarmed {
+    let queries: &[(u8, bool, usize, &[&str])] = if prefer_unarmed {
         // Relaxed unarmed NPCs (Cryo Bay Crewmen Sam & Tech Officer, Captain): NEVER aim/point a pistol at the player!
-        [
+        &[
             (0, true, 10, &["stand unarmed idle", "alert unarmed idle", "stand talk", "alert pistol idle", "stand idle", "idle"]),
             (1, true, 12, &["stand unarmed move-front", "alert unarmed move-front", "alert pistol move-front", "alert rifle move-front", "move-front"]),
             (2, false, 8, &["stand talk", "alert pistol idle", "fire-1"]),
@@ -317,17 +317,21 @@ pub fn extract_character_anims_styled(
     } else {
         // Combat bipeds (Spartans, Elites, Grunts, Jackals, Marines)
         // Clip 3 = `stand landing-dead` ground collapse; Clip 4 = `stand airborne-dead` iconic arms-flailing explosion flight!
-        [
+        // Clips 5..=7 = authentic retail Halo CE vehicle seat animations (`G-driver`, `W-driver`, `W-gunner`)!
+        &[
             (0, true, 10, &["stand rifle idle", "alert rifle idle", "stand pistol idle", "alert pistol idle", "stand unarmed idle", "idle"]),
             (1, true, 12, &["stand rifle move-front", "alert rifle move-front", "stand pistol move-front", "alert pistol move-front", "flee pistol move-front", "move-front"]),
             (2, false, 8, &["stand rifle idle", "stand pistol idle", "alert rifle idle", "alert pistol idle", "idle"]),
             (3, false, 10, &["stand landing-dead", "stand airborne-dead", "dead"]),
             (4, true, 14, &["stand airborne-dead", "airborne-dead", "h-kill front gut", "s-kill front gut", "dead"]),
+            (5, true, 6, &["g-driver unarmed idle", "g-driver idle"]),
+            (6, true, 6, &["w-driver unarmed idle", "w-driver idle"]),
+            (7, true, 6, &["w-gunner fixed idle", "w-gunner idle"]),
         ]
     };
 
     let mut out = Vec::new();
-    for (kind, looping, max_kf, pats) in queries {
+    for &(kind, looping, max_kf, pats) in queries {
         let mut found_idx = None;
         'pat: for pat in pats {
             for (ai, nm) in &names {

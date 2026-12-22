@@ -445,6 +445,7 @@ pub fn cook_hud_pack_with_extras(
     push_full(&mut items, HudSpriteId::ReticlePlasmaPistol, "ui\\hud\\bitmaps\\combined\\hud_reticles", 1, false, Some((44, 44)), AlphaMode::PureWhiteAlpha);
     push_full(&mut items, HudSpriteId::ReticleWarthog, "ui\\hud\\bitmaps\\combined\\hud_reticles", 4, false, Some((48, 48)), AlphaMode::PureWhiteAlpha);
     push_full(&mut items, HudSpriteId::ReticleBanshee, "ui\\hud\\bitmaps\\combined\\hud_reticles", 6, false, Some((48, 48)), AlphaMode::PureWhiteAlpha);
+    push_full(&mut items, HudSpriteId::ReticleGhost, "ui\\hud\\bitmaps\\combined\\hud_reticles", 11, false, Some((48, 48)), AlphaMode::PureWhiteAlpha);
     push_full(&mut items, HudSpriteId::ScopeMask, "ui\\hud\\bitmaps\\pistol\\pistol_scope_mask", 0, true, Some((96, 96)), AlphaMode::PureWhiteAlpha);
     // Authentic Bungie retail "2x" and "10x" scope magnification overlays (`hud_reticles_scope`)
     push_rect(&mut items, HudSpriteId::ScopeZoom2x, "ui\\hud\\bitmaps\\sniper\\hud_reticles_scope", 0, (0, 0, 31, 24), None, AlphaMode::PureWhiteAlpha);

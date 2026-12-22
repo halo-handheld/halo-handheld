@@ -5862,8 +5862,10 @@ impl World {
                         hit_something = true;
                     } else if let Some(wh) = world_hit {
                         if let Some((vi, vh)) = self.raycast_vehicle(p.pos, dir, max_bt + 0.05, owner_veh) {
+                            let shooter_wk = if owner_idx < MAX_BIPEDS { self.ai[owner_idx].weapon_kind } else { 0 };
                             let v_dmg = match p.kind {
                                 ProjectileKind::OverchargedPlasma => 45.0,
+                                ProjectileKind::Bullet if owner_idx != self.player_index && shooter_wk == 4 => 42.0,
                                 ProjectileKind::Bullet => 12.0,
                                 ProjectileKind::PlasmaBolt => 11.0,
                                 ProjectileKind::Needle => 8.0,
@@ -15360,6 +15362,244 @@ mod tier2_opence_parity_tests {
         assert!(
             gw.particles.iter().any(|pt| pt.active),
             "Online guest must see fireball/smoke explosion particles when vehicle is destroyed!"
+        );
+    }
+
+    #[test]
+    fn ai_smart_anti_air_banshee_detection_and_distribution() {
+        use crate::collision::CollisionWorld;
+        use crate::controls::ControlValues;
+        use crate::vehicle::VehicleKind;
+        use pack_format::campaign::{Difficulty, MpMode, BLOOD_GULCH_MISSION_ID};
+
+        let col = CollisionWorld::from_flat(&[]);
+        let mut w = World::new([0.0, 0.0, 10.0], 0.0);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = MpMode::TeamSlayer;
+        w.difficulty = Difficulty::Normal;
+        w.bipeds[0].team = 0;
+
+        // Player piloting a Banshee hovering 10 wu up in the sky (150 HP)
+        let vi_ban = w.spawn_vehicle(VehicleKind::Banshee, [0.0, 0.0, 10.0], 0.0).unwrap();
+        w.vehicles[vi_ban].seats[0] = 0;
+        w.bipeds[0].pos = [0.0, 0.0, 10.0];
+
+        // 5 enemy bots on the ground 24..28 wu away facing the Banshee: Sniper(4), Rocket(6), AR(0), Pistol(1), Shotgun(7)
+        // Put Sniper & Rocket in open overwatch (`y = +5, +8`), and AR/Pistol/Shotgun brawling ground allies (`y = -4..-10`)!
+        let specs: [(u8, [f32; 3]); 5] = [
+            (4, [24.0, 5.0, 0.0]),
+            (6, [25.0, 8.0, 0.0]),
+            (0, [24.0, -4.0, 0.0]),
+            (1, [25.0, -7.0, 0.0]),
+            (7, [26.0, -10.0, 0.0]),
+        ];
+        let mut enemy_ids = [0usize; 5];
+        for (k, &(wk, pos)) in specs.iter().enumerate() {
+            let bi = w
+                .spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 1, wk, pos, core::f32::consts::PI, 0, 0)
+                .unwrap();
+            enemy_ids[k] = bi;
+        }
+        // Plus 2 friendly ground allies actively engaging the CQB flank (`< 6 wu` from AR/Pistol/Shotgun)!
+        for k in 0..2 {
+            let _ = w
+                .spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 0, 0, [20.5, -5.5 - (k as f32) * 3.5, 0.0], 0.0, 0, 0)
+                .unwrap();
+        }
+
+        let mut max_aa_simultaneous = 0usize;
+        let mut ever_targeted_banshee = false;
+        let mut shotgun_locked_high_flyer = false;
+        for _ in 0..90 {
+            // Keep Banshee hovering smoothly in the sky above the arena
+            w.vehicles[vi_ban].pos = [0.0, 0.0, 10.0];
+            w.vehicles[vi_ban].vel = [0.0, 0.0, 0.0];
+            let av = ai::AiViewParams::from_player(&w);
+            w.tick_controls_world(ControlValues::default(), col);
+            let _ = w.step_ai(col, &[], &[], av, false);
+            let aa_now = enemy_ids
+                .iter()
+                .filter(|&&bi| w.bipeds[bi].active && w.bipeds[bi].health > 0.0 && w.ai[bi].target_idx == 0)
+                .count();
+            if aa_now > 0 {
+                ever_targeted_banshee = true;
+            }
+            if aa_now > max_aa_simultaneous {
+                max_aa_simultaneous = aa_now;
+            }
+            let sg_bi = enemy_ids[4];
+            if w.bipeds[sg_bi].active && w.ai[sg_bi].target_idx == 0 {
+                shotgun_locked_high_flyer = true;
+            }
+        }
+        assert!(ever_targeted_banshee, "AI bots must detect and engage a player-piloted Banshee in the sky!");
+        assert!(
+            max_aa_simultaneous <= 3,
+            "Smart squad AA cap must stop all 5 bots from dogpiling the sky Banshee (peak AA={})",
+            max_aa_simultaneous
+        );
+        assert!(
+            !shotgun_locked_high_flyer,
+            "CQB Shotgun bot must ignore a distant high-altitude Banshee unless strafed!"
+        );
+        assert!(
+            w.vehicles[vi_ban].health < 150.0,
+            "Anti-air bots must actively shoot and damage the overhead Banshee (hp={})",
+            w.vehicles[vi_ban].health
+        );
+
+        // Online `--bot-backfill` (`Duel::sample_bot_movement`) AA parity & capped squad distribution on real Blood Gulch BSP:
+        extern crate std;
+        if let Ok(packs_dir) = std::env::var("HALO_TEST_PACKS") {
+            let bsp_p = std::path::Path::new(&packs_dir).join("bloodgulch/bsp0.hpak");
+            let props_p = std::path::Path::new(&packs_dir).join("bloodgulch/props.hpak");
+            if let (Ok(bsp_bytes), Ok(props_bytes)) = (std::fs::read(&bsp_p), std::fs::read(&props_p)) {
+                let mut mw = World::new([68.0, -120.0, 12.0], 0.0);
+                let rules = halo_net::lobby::Rules {
+                    map: halo_net::lobby::Map::BloodGulch,
+                    mode: MpMode::TeamSlayer,
+                    variant: pack_format::campaign::MpVariant::Classic,
+                    score_limit: 25,
+                    bots: halo_net::lobby::Bots::Off,
+                };
+                // team_mask bit=1 => Blue team (seats 2..=5), bit=0 => Red team (seats 0..=1)
+                let team_mask = 0b0011_1100u8;
+                let mut duel = multiplayer::Duel::from_map_arena(
+                    &mut mw,
+                    rules,
+                    6,
+                    0,
+                    team_mask,
+                    &bsp_bytes,
+                    &props_bytes,
+                )
+                .expect("Blood Gulch Duel arena init");
+                for seat in 2..=5 {
+                    duel.set_seat_bot(seat, true);
+                }
+                {
+                    let wref = duel.world_mut();
+                    // Seat 0 flies one of Blood Gulch's existing Banshees high over central canyon (`z = 11.0`)
+                    let mban = wref
+                        .vehicles
+                        .iter()
+                        .position(|v| v.active && v.kind == VehicleKind::Banshee)
+                        .expect("Blood Gulch Duel must spawn Banshees");
+                    wref.vehicles[mban].pos = [68.0, -120.0, 11.0];
+                    wref.vehicles[mban].vel = [0.0, 0.0, 0.0];
+                    wref.vehicles[mban].seats[0] = 0;
+                    wref.bipeds[0].pos = [68.0, -120.0, 11.0];
+                    // Seat 1 is a friendly Red Spartan on open central grass nearby (above terrain!)
+                    wref.bipeds[1].pos = [68.0, -110.0, 2.2];
+                    // Seats 2..=5 = 4 Blue bots on open central ridge (Sniper, Rocket, AR, Shotgun)
+                    let bot_weaps = [
+                        WeaponKind::SniperRifle,
+                        WeaponKind::RocketLauncher,
+                        WeaponKind::AssaultRifle,
+                        WeaponKind::Shotgun,
+                    ];
+                    for (idx, wk) in bot_weaps.iter().enumerate() {
+                        let seat = idx + 2;
+                        wref.bipeds[seat].pos = [62.0 + (idx as f32) * 3.5, -96.0, 2.5];
+                        wref.bipeds[seat].yaw = -core::f32::consts::FRAC_PI_2;
+                        wref.bipeds[seat].pitch = 0.0;
+                        wref.bipeds[seat].weapons[0] = WeaponSlot {
+                            kind: *wk,
+                            mag_ammo: 12,
+                            reserve_ammo: 48,
+                        };
+                        wref.bipeds[seat].active_weapon = 0;
+                    }
+                }
+                let mut aa_tracking_bots = 0usize;
+                let mut ground_fighting_bots = 0usize;
+                for seat in 2..=5 {
+                    let mut cache = -1i16;
+                    let inp = duel.sample_bot_movement(seat, &[], &mut cache, 10);
+                    // AA-assigned bots slew pitch sharply UPWARD (`+80`) toward the overhead Banshee
+                    if inp.pitch > 40 {
+                        aa_tracking_bots += 1;
+                    } else {
+                        ground_fighting_bots += 1;
+                    }
+                }
+                assert!(
+                    (1..=2).contains(&aa_tracking_bots),
+                    "Online bot-backfill must assign 1..=2 best-armed AA bots to aim up at sky Banshee (got aa={} ground={})",
+                    aa_tracking_bots,
+                    ground_fighting_bots
+                );
+                assert!(ground_fighting_bots >= 2, "Remaining online bots must keep fighting ground threats!");
+            }
+        }
+    }
+
+    #[test]
+    fn ghost_retail_levitation_acceleration_boost_and_seat_parity() {
+        use crate::collision::CollisionWorld;
+        use crate::controls::ControlValues;
+        use crate::vehicle::{SeatRole, VehicleKind};
+        use pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+
+        let col = CollisionWorld::from_flat(&[]);
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        let gi = w.spawn_vehicle(VehicleKind::Ghost, [1.2, 0.0, 0.26], 0.0).unwrap();
+
+        // 1. Parked Ghost settles low (~0.26 wu) with exact ground_z=0.0 tracked underneath
+        for _ in 0..20 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        let parked_z = w.vehicles[gi].pos[2];
+        assert!(
+            parked_z >= 0.20 && parked_z <= 0.34,
+            "Unoccupied Ghost should rest low near terrain (z={:.3})",
+            parked_z
+        );
+
+        // 2. Boarding powers on antigravity -> Ghost visibly levitates up to ~0.58 wu above ground_z!
+        assert!(w.enter_nearest_vehicle(0));
+        assert_eq!(w.biped_vehicle(0), Some((gi, SeatRole::Driver)));
+        for _ in 0..35 {
+            w.tick_controls_world(ControlValues::default(), col);
+        }
+        let hover_z = w.vehicles[gi].pos[2];
+        let hover_clearance = hover_z - w.vehicles[gi].ground_z;
+        assert!(
+            hover_clearance >= 0.50 && hover_clearance <= 0.70,
+            "Piloted Ghost must levitate visibly at retail ~0.58 wu above ground_z (clearance={:.3})",
+            hover_clearance
+        );
+        // Rider sits inside the exact retail `driver` saddle marker (`[-0.075, 0.0, 0.114]` local)
+        let seat_local = w.vehicles[gi].world_to_local(w.bipeds[0].pos);
+        assert!(
+            (seat_local[0] - (-0.075)).abs() < 0.05 && (seat_local[2] - 0.114).abs() < 0.05,
+            "Ghost pilot must sit at exact retail `driver` marker (-0.075,0,0.114), got {:?}",
+            seat_local
+        );
+
+        // 3. Normal forward acceleration hits brisk speed (>6.5 wu/s) and flares engine_rpm & drive_speed
+        let mut cv = ControlValues::default();
+        cv.move_forward = 1.0;
+        for _ in 0..25 {
+            w.tick_controls_world(cv, col);
+        }
+        let normal_spd = w.vehicles[gi].speed_wu();
+        assert!(normal_spd >= 6.5, "Ghost forward acceleration must reach brisk Halo CE cruise speed (got {:.2})", normal_spd);
+        assert!(w.vehicles[gi].engine_rpm >= 0.80 && w.vehicles[gi].drive_speed >= 0.75);
+
+        // 4. Holding L/Jump boost surges speed past 8.5 wu/s with nose-up pitch and live boost flare!
+        cv.throw_grenade = true;
+        for _ in 0..20 {
+            w.tick_controls_world(cv, col);
+        }
+        let boost_spd = w.vehicles[gi].speed_wu();
+        assert!(
+            boost_spd >= 8.5 && w.vehicles[gi].boost_cooldown > 0 && w.vehicles[gi].pitch > 0.06,
+            "Ghost boost must surge speed & pitch nose up (spd={:.2}, pitch={:.3}, boost_cd={})",
+            boost_spd,
+            w.vehicles[gi].pitch,
+            w.vehicles[gi].boost_cooldown
         );
     }
 }

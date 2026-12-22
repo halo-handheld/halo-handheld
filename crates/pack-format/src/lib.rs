@@ -798,6 +798,12 @@ pub const ANIM_CLIP_FIRE: u8 = 2;
 pub const ANIM_CLIP_DIE: u8 = 3;
 /// Retail Bungie `stand airborne-dead` arms-flailing explosion flight animation.
 pub const ANIM_CLIP_AIRBORNE_DEAD: u8 = 4;
+/// Retail Bungie `G-driver unarmed idle` seated Covenant Ghost pilot pose.
+pub const ANIM_CLIP_SEAT_GHOST: u8 = 5;
+/// Retail Bungie `W-driver unarmed idle` seated Warthog/Scorpion driver pose.
+pub const ANIM_CLIP_SEAT_WARTHOG: u8 = 6;
+/// Retail Bungie `W-gunner fixed idle` Warthog LAAG turret gunner pose.
+pub const ANIM_CLIP_SEAT_GUNNER: u8 = 7;
 
 /// PSP GE hardware-lit rigid model vertex (`TEXTURE_16BIT | COLOR_5650 | NORMAL_8BIT | VERTEX_16BIT`, 16 bytes).
 #[repr(C)]

@@ -933,6 +933,42 @@ impl<'a> Duel<'a> {
         } else {
             None
         };
+        // Pre-check whether a close ground threat is right in front of this bot (ground CQB takes priority over sky AA!).
+        let mut has_close_ground = false;
+        for j in 0..self.player_count {
+            if j == seat || (self.active_mask & (1 << j)) == 0 {
+                continue;
+            }
+            let them = &self.world.bipeds[j];
+            if !them.active || them.health <= 0.0 || (mode.is_team() && them.team == me.team) {
+                continue;
+            }
+            if them.active_camo_ticks > 0 && them.fire_anim_ticks == 0 {
+                continue;
+            }
+            let in_ban = self.world.biped_vehicle(j).is_some_and(|(vi, _)| {
+                self.world.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee
+            });
+            if !in_ban {
+                let (dx, dy, dz) = (them.pos[0] - me.pos[0], them.pos[1] - me.pos[1], them.pos[2] - me.pos[2]);
+                if dx * dx + dy * dy + dz * dz <= 10.5 * 10.5 {
+                    has_close_ground = true;
+                    break;
+                }
+            }
+        }
+        let my_wk = me.weapons[(me.active_weapon as usize).min(1)].kind;
+        let aa_w_bonus = |wk: crate::WeaponKind, d: f32| -> f32 {
+            match wk {
+                crate::WeaponKind::SniperRifle | crate::WeaponKind::RocketLauncher => -24.0,
+                crate::WeaponKind::Pistol
+                | crate::WeaponKind::AssaultRifle
+                | crate::WeaponKind::PlasmaRifle => -8.0,
+                _ if d <= 14.0 => 0.0,
+                _ => 32.0,
+            }
+        };
+
         let mut best_target: Option<(usize, f32, f32, bool)> = None;
         for j in 0..self.player_count {
             if j == seat || (self.active_mask & (1 << j)) == 0 {
@@ -945,22 +981,76 @@ impl<'a> Duel<'a> {
             if mode.is_team() && them.team == me.team {
                 continue;
             }
-            let dx = them.pos[0] - me.pos[0];
-            let dy = them.pos[1] - me.pos[1];
-            let dz = them.pos[2] - me.pos[2];
+            let j_ban_vi = self.world.biped_vehicle(j).and_then(|(vi, _)| {
+                (self.world.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee).then_some(vi)
+            });
+            let t_pt = j_ban_vi.map_or(them.eye_pos(), |vi| self.world.vehicles[vi].com_world());
+            let dx = t_pt[0] - me.pos[0];
+            let dy = t_pt[1] - me.pos[1];
+            let dz = t_pt[2] - me.pos[2];
             let d2 = dx * dx + dy * dy + dz * dz;
             // Respect Active Camo stealth identically to Offline bots: cloaked targets
-            // stay hidden beyond close bump range (`3.5 wu`) unless actively firing.
-            if them.active_camo_ticks > 0 && them.fire_anim_ticks == 0 && d2 > 3.5 * 3.5 {
+            // stay hidden beyond close bump range (`3.5 wu`) unless actively firing (Banshee hulls are never cloaked).
+            if j_ban_vi.is_none() && them.active_camo_ticks > 0 && them.fire_anim_ticks == 0 && d2 > 3.5 * 3.5 {
                 continue;
             }
-            let vis = collision::has_line_of_sight(me.eye_pos(), them.eye_pos(), col);
+            let vis = collision::has_line_of_sight(me.eye_pos(), t_pt, col);
             // Objective target priority: enemy CTF flag carrier or KotH hill holder gets strong priority!
             let mut score_d2 = d2;
             if obj_plan.priority_enemy == Some(j) {
                 score_d2 *= 0.20;
             } else if active_hill.is_some_and(|h| h.contains_point(them.pos)) {
                 score_d2 *= 0.35;
+            }
+            // Smart Anti-Air distribution: deterministically assign at most 1-2 best-equipped unobstructed bots
+            // to engage a player-piloted Banshee in the sky so the rest keep playing ground combat & objectives!
+            if j_ban_vi.is_some() {
+                let d_me = crate::sqrtf_approx(d2);
+                let my_aa_score = d_me + aa_w_bonus(my_wk, d_me) + if has_close_ground { 24.0 } else { 0.0 };
+                let mut squad_bots = 1u32;
+                let mut better_aa = 0u32;
+                for k in 0..self.player_count {
+                    if k == seat || (self.bot_mask & (1 << k)) == 0 || (self.active_mask & (1 << k)) == 0 {
+                        continue;
+                    }
+                    let ob = &self.world.bipeds[k];
+                    if !ob.active || ob.health <= 0.0 || (mode.is_team() && ob.team != me.team) {
+                        continue;
+                    }
+                    squad_bots += 1;
+                    if !collision::has_line_of_sight(ob.eye_pos(), t_pt, col) {
+                        continue;
+                    }
+                    let (odx, ody, odz) = (t_pt[0] - ob.pos[0], t_pt[1] - ob.pos[1], t_pt[2] - ob.pos[2]);
+                    let od = crate::sqrtf_approx(odx * odx + ody * ody + odz * odz);
+                    let owk = ob.weapons[(ob.active_weapon as usize).min(1)].kind;
+                    let o_score = od + aa_w_bonus(owk, od);
+                    if o_score + 0.05 < my_aa_score || ((o_score - my_aa_score).abs() <= 0.05 && k < seat) {
+                        better_aa += 1;
+                    }
+                }
+                let max_aa = if squad_bots >= 3 { 2u32 } else { 1u32 };
+                let cqb_only = !matches!(
+                    my_wk,
+                    crate::WeaponKind::SniperRifle
+                        | crate::WeaponKind::RocketLauncher
+                        | crate::WeaponKind::Pistol
+                        | crate::WeaponKind::AssaultRifle
+                        | crate::WeaponKind::PlasmaRifle
+                ) && d_me > 14.0;
+                if vis && better_aa < max_aa && !has_close_ground && !cqb_only && d_me <= 72.0 {
+                    let mult = if matches!(my_wk, crate::WeaponKind::SniperRifle | crate::WeaponKind::RocketLauncher) {
+                        0.10
+                    } else {
+                        0.24
+                    };
+                    score_d2 *= mult;
+                } else if d_me > 14.0 {
+                    // Hard squad AA cap (matches offline `ai.rs`): keep excess & CQB bots focused on ground combat/objectives!
+                    continue;
+                } else {
+                    score_d2 *= 4.50;
+                }
             }
             let better = match best_target {
                 None => true,
@@ -1031,9 +1121,32 @@ impl<'a> Duel<'a> {
 
         // Decouple aim direction (aim at visible threat when shooting, else look along movement route)
         // from movement stick (`forward`/`right` projected into facing frame) so bots can push onto
-        // hills and flags while accurately shooting enemies!
-        let adx = aim_pos[0] - me.pos[0];
-        let ady = aim_pos[1] - me.pos[1];
+        // hills and flags while accurately shooting enemies (including airborne Banshees with lead!).
+        let cur_w = me.weapons[(me.active_weapon as usize).min(1)];
+        let target_ban_vi = best_target.and_then(|(ti, _, _, vis)| {
+            if !vis {
+                return None;
+            }
+            self.world.biped_vehicle(ti).and_then(|(vi, _)| {
+                (self.world.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee).then_some(vi)
+            })
+        });
+        let eff_aim_pos = if let Some(bvi) = target_ban_vi {
+            let v = &self.world.vehicles[bvi];
+            let com = v.com_world();
+            let (bdx, bdy, bdz) = (com[0] - me.pos[0], com[1] - me.pos[1], com[2] - me.pos[2]);
+            let bd = crate::sqrtf_approx(bdx * bdx + bdy * bdy + bdz * bdz);
+            let lead_t = match cur_w.kind {
+                crate::WeaponKind::RocketLauncher | crate::WeaponKind::Needler => (bd / 14.5).clamp(0.0, 0.95) * 0.72,
+                crate::WeaponKind::SniperRifle => (bd / 60.0).clamp(0.0, 0.45) * 0.75,
+                _ => 0.08,
+            };
+            [com[0] + v.vel[0] * lead_t, com[1] + v.vel[1] * lead_t, com[2] + v.vel[2] * lead_t]
+        } else {
+            aim_pos
+        };
+        let adx = eff_aim_pos[0] - me.pos[0];
+        let ady = eff_aim_pos[1] - me.pos[1];
         let adist = crate::sqrtf_approx(adx * adx + ady * ady).max(0.01);
         let mut angle = crate::lib_atan2(ady, adx) - me.yaw;
         while angle > core::f32::consts::PI {
@@ -1042,7 +1155,13 @@ impl<'a> Duel<'a> {
         while angle < -core::f32::consts::PI {
             angle += core::f32::consts::TAU;
         }
-        let desired_pitch = crate::lib_atan2(aim_pos[2] - me.pos[2] - 0.12, adist) - me.pitch;
+        let aim_dz = if target_ban_vi.is_some() {
+            eff_aim_pos[2] - me.eye_pos()[2]
+        } else {
+            eff_aim_pos[2] - me.pos[2] - 0.12
+        };
+        let desired_pitch = crate::lib_atan2(aim_dz, adist) - me.pitch;
+        let dist_3d = crate::sqrtf_approx(adx * adx + ady * ady + aim_dz * aim_dz);
 
         let mdx = move_goal[0] - me.pos[0];
         let mdy = move_goal[1] - me.pos[1];
@@ -1068,12 +1187,12 @@ impl<'a> Duel<'a> {
             let lr = (mdx * sy - mdy * cy) / mdist;
             ((lf * 114.0).clamp(-114.0, 114.0) as i8, (lr * 105.0).clamp(-105.0, 105.0) as i8)
         } else {
-            let strafe: i8 = if visible && adist < 8.0 {
+            let strafe: i8 = if visible && (adist < 8.0 || target_ban_vi.is_some()) {
                 if ((tick / 35 + seat as u32) & 1) == 0 { 80 } else { -80 }
             } else {
                 0
             };
-            let fwd: i8 = if visible && adist < 2.2 {
+            let fwd: i8 = if visible && (adist < 2.2 || target_ban_vi.is_some()) {
                 0
             } else if angle.abs() > 1.1 {
                 32
@@ -1082,17 +1201,33 @@ impl<'a> Duel<'a> {
             };
             (fwd, strafe)
         };
-        let cur_w = me.weapons[(me.active_weapon as usize).min(1)];
         let out_of_ammo = cur_w.mag_ammo == 0 && cur_w.reserve_ammo == 0;
         // Fair Normal-level burst firing (not aimbot laser!)
         let fire_burst = (tick + seat as u32 * 7) % 24 < 14;
+        let max_fire_d = if target_ban_vi.is_some() {
+            match cur_w.kind {
+                crate::WeaponKind::SniperRifle => 85.0f32,
+                crate::WeaponKind::RocketLauncher => 62.0f32,
+                crate::WeaponKind::Pistol | crate::WeaponKind::PlasmaRifle => 44.0f32,
+                crate::WeaponKind::AssaultRifle => 36.0f32,
+                crate::WeaponKind::Shotgun => 14.0f32,
+                _ => 22.0f32,
+            }
+        } else {
+            16.0f32
+        };
+        let fire_ok = if target_ban_vi.is_some() {
+            can_shoot && fire_burst && angle.abs() < 0.24 && desired_pitch.abs() < 0.28 && dist_3d < max_fire_d
+        } else {
+            can_shoot && fire_burst && angle.abs() < 0.18 && adist < max_fire_d
+        };
         Movement {
             yaw: (angle * 850.0).clamp(-96.0, 96.0) as i8,
             pitch: (desired_pitch * 900.0).clamp(-80.0, 80.0) as i8,
             forward: fwd_stick,
             right: right_stick,
             jump: (!visible || (move_goal[2] - me.pos[2]) > 0.5) && tick % 53 == 0,
-            fire: can_shoot && fire_burst && angle.abs() < 0.18 && adist < 16.0,
+            fire: fire_ok,
             melee: if carrying_flag {
                 flag_blocker.is_some() && adist < 1.25 && angle.abs() < 0.45 && me.melee_cooldown == 0
             } else {

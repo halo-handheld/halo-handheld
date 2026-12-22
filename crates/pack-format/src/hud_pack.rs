@@ -75,10 +75,12 @@ pub enum HudSpriteId {
     ScopeZoom10x = 50,
     // Authentic Bungie Retail King of the Hill Forerunner Holo-Pylon Markers (`scenery\hilltop\bitmaps\hilltop`)
     KothHilltop = 51,
+    // Authentic Bungie Retail Covenant Ghost Reticle (`ui\hud\bitmaps\combined\hud_reticles` sub-bitmap 11)
+    ReticleGhost = 52,
 }
 
 impl HudSpriteId {
-    pub const COUNT: usize = 52;
+    pub const COUNT: usize = 53;
 
     pub const fn digit(d: u8) -> Self {
         match d {

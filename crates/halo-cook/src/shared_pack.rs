@@ -170,6 +170,9 @@ pub fn cook_shared_pack_with_extra(
     let shared_banshee_mp = map
         .decode_bitmap_by_path("vehicles\\banshee\\bitmaps\\banshee multi", 0)
         .or_else(|| extra_map.and_then(|em| em.decode_bitmap_by_path("vehicles\\banshee\\bitmaps\\banshee multi", 0)));
+    let shared_ghost_mp = map
+        .decode_bitmap_by_path("vehicles\\ghost\\bitmaps\\ghost multi", 0)
+        .or_else(|| extra_map.and_then(|em| em.decode_bitmap_by_path("vehicles\\ghost\\bitmaps\\ghost multi", 0)));
     for &(id, is_fp_weapon, ref m) in &extracted {
         let mut s_to_t = vec![u16::MAX; m.shaders.len()];
         let mut used_sh = vec![false; m.shaders.len()];
@@ -192,6 +195,8 @@ pub fn cook_shared_pack_with_extra(
                 3u8
             } else if id == ModelId::Banshee {
                 4u8
+            } else if id == ModelId::Ghost {
+                5u8
             } else {
                 0u8
             };
@@ -220,6 +225,36 @@ pub fn cook_shared_pack_with_extra(
                                 px[1] = (176.0 * hi + 10.0).clamp(0.0, 255.0) as u8;
                                 px[2] = (46.0 * hi + 4.0).clamp(0.0, 255.0) as u8;
                                 px[3] = 255;
+                            }
+                            tinted_rgba = Some(buf);
+                        } else if preset == pack_format::SurfacePreset::Additive as u8 || slow.contains("light shield") {
+                            // Retail `light shield` & `light shield generator` (`schi` additive emitter LEDs):
+                            // zero out the surrounding green atlas padding outside the top-right LED box so
+                            // linear filtering / mipmaps NEVER bleed a flat green square onto the Spartan's back!
+                            let bw = bm.width.max(1);
+                            let bh = bm.height.max(1);
+                            for (pi, px) in buf.chunks_exact_mut(4).enumerate() {
+                                let x = (pi as u32) % bw;
+                                let y = (pi as u32) / bw;
+                                let u = (x as f32) / (bw as f32);
+                                let v = (y as f32) / (bh as f32);
+                                if u < 0.875 || v > 0.125 || (px[1] > px[2].saturating_add(8) && px[0] < 120) {
+                                    px[0] = 0;
+                                    px[1] = 0;
+                                    px[2] = 0;
+                                    px[3] = 0;
+                                } else {
+                                    // Keep only genuine bright LED pixels (suppress dark box pixels cleanly for additive blend)
+                                    let mx = px[0].max(px[1]).max(px[2]);
+                                    if mx < 80 {
+                                        px[0] = 0;
+                                        px[1] = 0;
+                                        px[2] = 0;
+                                        px[3] = 0;
+                                    } else {
+                                        px[3] = mx;
+                                    }
+                                }
                             }
                             tinted_rgba = Some(buf);
                         } else if slow.contains("armor") {
@@ -313,6 +348,50 @@ pub fn cook_shared_pack_with_extra(
                             let r = px[0] as f32 * 1.18 + refl * 34.0 + illum * 45.0;
                             let g = px[1] as f32 * 1.10 + refl * 18.0 + illum * 105.0;
                             let b = px[2] as f32 * 1.24 + refl * 52.0 + illum * 125.0;
+                            px[0] = r.clamp(0.0, 255.0) as u8;
+                            px[1] = g.clamp(0.0, 255.0) as u8;
+                            px[2] = b.clamp(0.0, 255.0) as u8;
+                            px[3] = 255;
+                        }
+                        tinted_rgba = Some(buf);
+                    } else if id == ModelId::Ghost {
+                        // Retail `ghost hull metal` / `ghost hull diffuse shine` / `ghost self illuminated`:
+                        // `ghost multi` stores cubemap metallic reflection mask in RED and self-illum vents in GREEN!
+                        // Bake vibrant glossy Covenant royal-purple hull sheen + bright brushed silver-grey inner intake
+                        // wings + glowing cyan-blue plasma vents into 256px CLUT8 (1:1 retail Halo CE Ghost look!).
+                        let mut buf = bm.rgba.clone();
+                        for (pi, px) in buf.chunks_exact_mut(4).enumerate() {
+                            let (mut refl, mut illum) = (0.30f32, 0.0f32);
+                            if let Some(ref mp) = shared_ghost_mp {
+                                if mp.width == bm.width && mp.height == bm.height && pi * 4 + 2 < mp.rgba.len() {
+                                    refl = mp.rgba[pi * 4] as f32 / 255.0;
+                                    illum = mp.rgba[pi * 4 + 1] as f32 / 255.0;
+                                }
+                            }
+                            let br = px[0] as f32;
+                            let bg = px[1] as f32;
+                            let bb = px[2] as f32;
+                            // Distinguish purple Covenant hull panels from brushed silver-grey inner intake wings
+                            let is_purple = bb > bg + 5.0 && br > bg + 2.0;
+                            let (mut r, mut g, mut b) = if is_purple {
+                                (
+                                    br * 1.56 + refl * 62.0 + 6.0,
+                                    bg * 1.06 + refl * 16.0,
+                                    bb * 1.62 + refl * 86.0 + 10.0,
+                                )
+                            } else {
+                                // Brushed metallic silver/gunmetal wings & engine housing
+                                (
+                                    br * 1.38 + refl * 64.0 + 6.0,
+                                    bg * 1.38 + refl * 66.0 + 6.0,
+                                    bb * 1.42 + refl * 72.0 + 8.0,
+                                )
+                            };
+                            if illum > 0.04 {
+                                r += illum * 42.0;
+                                g += illum * 155.0;
+                                b += illum * 225.0;
+                            }
                             px[0] = r.clamp(0.0, 255.0) as u8;
                             px[1] = g.clamp(0.0, 255.0) as u8;
                             px[2] = b.clamp(0.0, 255.0) as u8;

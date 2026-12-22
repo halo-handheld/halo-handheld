@@ -121,6 +121,8 @@ pub struct Vehicle {
     pub flipped_ticks: u8,
     /// Previous-tick tire ground compression `[FL, FR, RL, RR]` for OpenCE `> 0.30` suspension clunk audio.
     pub prev_susp_comp: [f32; 4],
+    /// Terrain elevation directly underneath this vehicle (used for hovering Ghost ground contact shadow!).
+    pub ground_z: f32,
     /// Original spawn transform for MP vehicle respawns (void fall / destruction / 45s abandoned).
     pub spawn_pos: [f32; 3],
     pub spawn_yaw: f32,
@@ -333,6 +335,7 @@ impl Vehicle {
         upending_dir: 0,
         flipped_ticks: 0,
         prev_susp_comp: [0.0; 4],
+        ground_z: 0.0,
         spawn_pos: [0.0; 3],
         spawn_yaw: 0.0,
         respawn_ticks: 0,
@@ -498,6 +501,7 @@ impl World {
                 nv.up = [0.0, 0.0, 1.0];
                 nv.turret_yaw = yaw;
                 nv.hover_center = pos;
+                nv.ground_z = if kind == VehicleKind::Ghost { pos[2] - 0.24 } else { pos[2] };
                 nv.health = kind.max_health();
                 *v = nv;
                 return Ok(i);
@@ -538,6 +542,7 @@ impl World {
         nv.up = [0.0, 0.0, 1.0];
         nv.turret_yaw = yaw;
         nv.hover_center = pos;
+        nv.ground_z = if kind == VehicleKind::Ghost { pos[2] - 0.24 } else { pos[2] };
         nv.health = kind.max_health();
         self.vehicles[vi] = nv;
     }
@@ -825,11 +830,12 @@ impl World {
                 v.local_to_world([-0.18, 0.0, 0.55]),
                 v.local_to_world([-0.18, 0.0, 0.55]),
             ],
-            VehicleKind::Ghost => [
-                [vpos[0] - 0.28 * cy, vpos[1] - 0.28 * sy, vpos[2] + 0.28],
-                [vpos[0], vpos[1], vpos[2] + 0.28],
-                [vpos[0], vpos[1], vpos[2] + 0.28],
-            ],
+            VehicleKind::Ghost => {
+                // Exact retail `vehicles\ghost\ghost.mode`: `frame hull`(0.393,0,0.171) +
+                // `frame seat`(-0.209,0,-0.071) + `marker 'driver'`(-0.259,0,0.014) = (-0.075, 0.0, 0.114)!
+                let seat_pt = v.local_to_world([-0.075, 0.0, 0.114]);
+                [seat_pt, seat_pt, seat_pt]
+            }
             _ => [
                 [vpos[0] + 0.18 * cy - 0.30 * sy, vpos[1] + 0.18 * sy + 0.30 * cy, vpos[2] + 0.28],
                 [vpos[0] - 0.68 * cy, vpos[1] - 0.68 * sy, vpos[2] + 0.52],
@@ -1307,40 +1313,57 @@ impl World {
                                 if !tb.active || tb.health <= 0.0 || tb.team == gteam {
                                     continue;
                                 }
+                                let t_ban = self.biped_vehicle(ti).is_some_and(|(bvi, _)| self.vehicles[bvi].kind == VehicleKind::Banshee);
+                                let eff_r = if t_ban { 38.0f32 } else { gun_r };
                                 let dx = tb.pos[0] - vpos[0];
                                 let dy = tb.pos[1] - vpos[1];
                                 let dz = tb.pos[2] - vpos[2];
                                 let d2 = dx * dx + dy * dy + dz * dz;
-                                if d2 < gun_r * gun_r && best_t.map_or(true, |(_, bd)| d2 < bd) {
-                                    best_t = Some((ti, d2));
+                                let score_d2 = if t_ban { d2 * 0.55 } else { d2 };
+                                if d2 < eff_r * eff_r && best_t.map_or(true, |(_, bd)| score_d2 < bd) {
+                                    best_t = Some((ti, score_d2));
                                 }
                             }
-                            if let Some((ti, d2)) = best_t {
-                                let tpos = self.bipeds[ti].eye_pos();
+                            if let Some((ti, _)) = best_t {
+                                let t_veh = self.biped_vehicle(ti).map(|(bvi, _)| bvi);
+                                let mut tpos = t_veh.map_or(self.bipeds[ti].eye_pos(), |bvi| self.vehicles[bvi].com_world());
                                 let muzzle_z = vpos[2] + 0.85;
+                                let raw_dx = tpos[0] - vpos[0];
+                                let raw_dy = tpos[1] - vpos[1];
+                                let raw_dz = tpos[2] - muzzle_z;
+                                let raw_dist = sqrtf_approx(raw_dx * raw_dx + raw_dy * raw_dy + raw_dz * raw_dz).max(0.1);
+                                if let Some(bvi) = t_veh {
+                                    // Fair predictive lead for fast-flying Banshees & Ghosts!
+                                    let t_lead = (raw_dist / 24.0).clamp(0.0, 0.85) * 0.72;
+                                    let vv = self.vehicles[bvi].vel;
+                                    tpos = [tpos[0] + vv[0] * t_lead, tpos[1] + vv[1] * t_lead, tpos[2] + vv[2] * t_lead];
+                                }
                                 let dx = tpos[0] - vpos[0];
                                 let dy = tpos[1] - vpos[1];
                                 let dz = tpos[2] - muzzle_z;
-                                let dist = sqrtf_approx(d2).max(0.1);
+                                let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
                                 let want_ty = lib_atan2(dy, dx);
-                                let want_tp = (dz / dist).clamp(-0.6, 0.7);
-                                let max_slew = if is_mp { 0.085f32 } else { 0.14f32 };
+                                let want_tp = (dz / dist).clamp(-0.6, 0.95);
+                                let max_slew = if is_mp { 0.095f32 } else { 0.14f32 };
                                 let dyaw = wrap_angle(want_ty - self.vehicles[vi].turret_yaw);
                                 let cur_ty = wrap_angle(self.vehicles[vi].turret_yaw + dyaw.clamp(-max_slew, max_slew));
                                 let dpitch = want_tp - self.vehicles[vi].turret_pitch;
-                                let cur_tp = (self.vehicles[vi].turret_pitch + dpitch.clamp(-0.07, 0.07)).clamp(-0.6, 0.7);
+                                let cur_tp = (self.vehicles[vi].turret_pitch + dpitch.clamp(-0.08, 0.08)).clamp(-0.6, 0.95);
                                 self.vehicles[vi].turret_yaw = cur_ty;
                                 self.vehicles[vi].turret_pitch = cur_tp;
                                 let g_orig = [vpos[0], vpos[1], muzzle_z];
-                                let g_len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
-                                let g_dir = [dx / g_len, dy / g_len, dz / g_len];
-                                let g_blocked = self.raycast_all_blocked_ignoring_vehicle(
-                                    g_orig,
-                                    g_dir,
-                                    (g_len - 0.35).max(0.1),
-                                    col,
-                                    Some(vi),
-                                );
+                                let g_dir = [raw_dx / raw_dist, raw_dy / raw_dist, raw_dz / raw_dist];
+                                let g_blocked = if t_veh.is_some() {
+                                    crate::collision::raycast_blocked_world(g_orig, g_dir, (raw_dist - 0.45).max(0.1), col)
+                                } else {
+                                    self.raycast_all_blocked_ignoring_vehicle(
+                                        g_orig,
+                                        g_dir,
+                                        (raw_dist - 0.35).max(0.1),
+                                        col,
+                                        Some(vi),
+                                    )
+                                };
                                 if !g_blocked && dyaw.abs() < 0.22 && self.vehicles[vi].fire_cooldown == 0 {
                                     let spread = if is_mp {
                                         if self.vehicles[vi].seats[0] == pi as i16 { 0.075f32 } else { 0.125f32 }
@@ -1349,7 +1372,7 @@ impl World {
                                     };
                                     let jx = (self.next_rand_f32() * 2.0 - 1.0) * spread;
                                     let jy = (self.next_rand_f32() * 2.0 - 1.0) * (spread * 0.65);
-                                    self.fire_warthog_chaingun(vi, gi, cur_ty + jx, (cur_tp + jy).clamp(-0.6, 0.7), col);
+                                    self.fire_warthog_chaingun(vi, gi, cur_ty + jx, (cur_tp + jy).clamp(-0.6, 0.95), col);
                                     if is_mp {
                                         self.vehicles[vi].ai_burst_shots = self.vehicles[vi].ai_burst_shots.saturating_add(1);
                                         if self.vehicles[vi].ai_burst_shots >= 4 {
@@ -1748,6 +1771,12 @@ impl World {
                 0
             };
             v.on_ground = kind != VehicleKind::Banshee || sv.pos[2] < 1.2;
+            v.ground_z = if kind == VehicleKind::Ghost {
+                let occupied = v.seats[0] >= 0;
+                sv.pos[2] - if occupied { 0.56 } else { 0.26 }
+            } else {
+                sv.pos[2]
+            };
 
             if sv.firing && !prev_firing {
                 match kind {
@@ -2596,45 +2625,77 @@ impl World {
         let mut v = self.vehicles[vi];
         let mut target_pitch = 0.0f32;
         let mut target_roll = 0.0f32;
+        let mut boosting = false;
+        let mut accel_effort = 0.0f32;
         if let Some(di) = human_driver {
-            // Halo CE Ghost: fast omnidirectional hover craft steering smoothly toward camera look yaw!
+            // Retail Halo CE Ghost (`update_alien_scout_physics`): fast omnidirectional hover craft
+            // steering smoothly toward camera look yaw, with crisp forward acceleration & optional boost surge!
             let want_yaw = self.bipeds[di].yaw;
             let diff = wrap_angle(want_yaw - v.yaw);
-            v.yaw = wrap_angle(v.yaw + diff.clamp(-0.11, 0.11));
+            if (cv.jump || cv.throw_grenade) && cv.move_forward > 0.25 && v.boost_cooldown == 0 {
+                v.boost_cooldown = 30; // 1.0s plasma boost surge (matches Banshee `[JUMP]` boost!)
+            } else if cv.crouch && cv.move_forward > 0.25 {
+                v.boost_cooldown = v.boost_cooldown.max(4);
+            }
+            boosting = v.boost_cooldown > 0 && cv.move_forward > 0.15;
+            let max_turn = if boosting { 0.072 } else { 0.125 };
+            v.yaw = wrap_angle(v.yaw + diff.clamp(-max_turn, max_turn));
             let (sy, cy) = sim_sin_cos(v.yaw);
-            v.forward = [cy, sy, 0.0];
-            v.up = [0.0, 0.0, 1.0];
             let fwd = [cy, sy];
             let right = [sy, -cy];
-            let max_spd = 6.4f32;
-            let accel = 13.0 * DT;
-            v.vel[0] += (fwd[0] * cv.move_forward + right[0] * cv.move_right * 0.85) * accel;
-            v.vel[1] += (fwd[1] * cv.move_forward + right[1] * cv.move_right * 0.85) * accel;
-            v.vel[0] *= 0.93;
-            v.vel[1] *= 0.93;
+            let max_spd = if boosting { 9.8f32 } else { 7.4f32 };
+            let accel = if boosting { 26.0 * DT } else { 18.5 * DT };
+            let f_in = if boosting { 1.0 } else { cv.move_forward };
+            let r_in = if boosting { cv.move_right * 0.45 } else { cv.move_right * 0.88 };
+            let desired_vx = (fwd[0] * f_in + right[0] * r_in) * max_spd;
+            let desired_vy = (fwd[1] * f_in + right[1] * r_in) * max_spd;
+            let dvx = desired_vx - v.vel[0];
+            let dvy = desired_vy - v.vel[1];
+            let dv_len = sqrtf_approx(dvx * dvx + dvy * dvy);
+            if dv_len > accel && dv_len > 1e-4 {
+                let s = accel / dv_len;
+                v.vel[0] += dvx * s;
+                v.vel[1] += dvy * s;
+            } else {
+                v.vel[0] = desired_vx;
+                v.vel[1] = desired_vy;
+            }
             let spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
             if spd > max_spd {
                 let s = max_spd / spd;
                 v.vel[0] *= s;
                 v.vel[1] *= s;
             }
-            let target_rpm = (0.24 + (spd / max_spd).clamp(0.0, 1.0) * 0.72).clamp(0.22, 1.0);
-            v.engine_rpm += (target_rpm - v.engine_rpm) * 0.20;
-            target_pitch = (cv.move_forward * 0.09).clamp(-0.12, 0.12);
-            target_roll = (-cv.move_right * 0.18 - diff.clamp(-0.5, 0.5) * 0.35).clamp(-0.28, 0.28);
+            let fwd_spd = (v.vel[0] * fwd[0] + v.vel[1] * fwd[1]).max(0.0);
+            let throttle_mag = sqrtf_approx(f_in * f_in + r_in * r_in).clamp(0.0, 1.0);
+            accel_effort = if boosting {
+                1.35
+            } else {
+                ((fwd_spd / 7.4).clamp(0.0, 1.0) * 0.65 + throttle_mag * 0.45).clamp(0.0, 1.05)
+            };
+            let target_rpm = if boosting {
+                1.0
+            } else {
+                (0.26 + (spd / 7.4).clamp(0.0, 1.0) * 0.60 + throttle_mag * 0.14).clamp(0.24, 1.0)
+            };
+            v.engine_rpm += (target_rpm - v.engine_rpm) * 0.22;
+            // Nose lifts slightly upward when accelerating/boosting (iconic Halo Ghost hover stance!)
+            // and banks smoothly into turns & lateral strafes.
+            target_pitch = if boosting {
+                0.13
+            } else {
+                (f_in * 0.085).clamp(-0.10, 0.11)
+            };
+            target_roll = (-r_in * 0.20 - diff.clamp(-0.5, 0.5) * 0.36).clamp(-0.30, 0.30);
 
-            // Twin rapid-fire Ghost Plasma Cannons!
-            if cv.fire && allow_proj_fire && v.fire_cooldown == 0 {
+            // Twin rapid-fire Ghost Plasma Cannons (paused during plasma boost)!
+            if cv.fire && !boosting && allow_proj_fire && v.fire_cooldown == 0 {
                 v.fire_cooldown = 5;
                 let (sp, cp) = sim_sin_cos(self.bipeds[di].pitch.clamp(-0.45, 0.45));
                 let dir = [cy * cp, sy * cp, sp];
                 for side in [-0.36f32, 0.36f32] {
-                    let m = [
-                        v.pos[0] + fwd[0] * 0.78 + right[0] * side,
-                        v.pos[1] + fwd[1] * 0.78 + right[1] * side,
-                        v.pos[2] + 0.36,
-                    ];
-                    let gpivot = [v.pos[0] + right[0] * side, v.pos[1] + right[1] * side, v.pos[2] + 0.36];
+                    let m = v.local_to_world([0.78, -side, 0.18]);
+                    let gpivot = v.local_to_world([0.0, -side, 0.18]);
                     if !self.raycast_all_blocked_ignoring_vehicle(gpivot, dir, 0.80, col, Some(vi)) {
                         let _ = self.spawn_projectile(
                             ProjectileKind::PlasmaBolt,
@@ -2653,17 +2714,52 @@ impl World {
             v.vel[0] *= 0.86;
             v.vel[1] *= 0.86;
             v.engine_rpm = (v.engine_rpm - 0.05).max(0.0);
+            v.boost_cooldown = v.boost_cooldown.saturating_sub(1);
         }
+        v.drive_speed += (accel_effort - v.drive_speed) * 0.22;
         v.pitch += (target_pitch - v.pitch) * 0.18;
         v.roll += (target_roll - v.roll) * 0.18;
 
-        // Smooth hover cushion above terrain (`~0.36 wu` hover height; use `raycast_world` so Ghost never hits its own hull!)
+        // Reconstruct full 3D orthonormal `(forward, up)` basis from `(yaw, pitch, roll)`
+        // so both the Ghost hull & seated Spartan pitch and bank cleanly together (and sync over MP!).
+        let (sy, cy) = sim_sin_cos(v.yaw);
+        let (sp, cp) = sim_sin_cos(v.pitch);
+        let (sr, cr) = sim_sin_cos(v.roll);
+        let fwd_3d = [cy * cp, sy * cp, sp];
+        let base_left = [-sy, cy, 0.0];
+        let base_up = [-cy * sp, -sy * sp, cp];
+        let up_3d = [
+            base_up[0] * cr + base_left[0] * sr,
+            base_up[1] * cr + base_left[1] * sr,
+            base_up[2] * cr + base_left[2] * sr,
+        ];
+        v.forward = norm3(fwd_3d, [cy, sy, 0.0]);
+        v.up = norm3(up_3d, [0.0, 0.0, 1.0]);
+
+        // Retail Halo CE `ghost.phys` antigravity levitation (`antigrav_height = 0.75`):
+        // rises visibly to `0.58 wu` (+ gentle hover bob) when piloted, settles gently to `0.26 wu` when parked!
+        // Always track exact `v.ground_z` underneath so the dark ground shadow stays planted on the terrain!
+        let hover_bob = if human_driver.is_some() {
+            let (bs, _) = sim_sin_cos((self.tick_count as f32) * 0.14 + (vi as f32) * 1.7);
+            0.024 * bs + if boosting { 0.06 } else { 0.0 }
+        } else {
+            0.0
+        };
+        let target_hover_h = if human_driver.is_some() { 0.58 + hover_bob } else { 0.26 };
         let probe = [v.pos[0], v.pos[1], v.pos[2] + 1.2];
-        if let Some(gh) = raycast_world(probe, [0.0, 0.0, -1.0], 4.5, col) {
-            let want_z = gh.point[2] + 0.36;
+        if let Some(gh) = raycast_world(probe, [0.0, 0.0, -1.0], 6.0, col) {
+            v.ground_z = gh.point[2];
+            let want_z = gh.point[2] + target_hover_h;
             let dz = want_z - v.pos[2];
-            v.vel[2] = (v.vel[2] + dz * 24.0 * DT) * 0.78;
-            v.on_ground = dz.abs() < 0.55;
+            if dz > -0.35 {
+                // Within antigrav cushion -> smooth damped hover spring
+                v.vel[2] = (v.vel[2] + dz * 26.0 * DT) * 0.78;
+                v.on_ground = dz.abs() < 0.65;
+            } else {
+                // Airborne off a dune crest -> natural gravity arc until back in cushion!
+                v.vel[2] += GRAVITY * DT;
+                v.on_ground = false;
+            }
         } else {
             v.vel[2] += GRAVITY * DT;
             v.on_ground = false;
@@ -2678,13 +2774,15 @@ impl World {
             let res = resolve_biped_collision_world(next_pos, v.vel, 0.72, 0.75, 2, col);
             v.pos[0] = res.pos[0];
             v.pos[1] = res.pos[1];
-            v.pos[2] = res.pos[2].max(next_pos[2] - 0.15);
+            // Never let ground step-down crush the antigravity levitation cushion!
+            v.pos[2] = res.pos[2].max(next_pos[2]);
             v.vel[0] = res.vel[0];
             v.vel[1] = res.vel[1];
         } else {
             v.pos = next_pos;
-            if v.pos[2] < 0.36 {
-                v.pos[2] = 0.36;
+            v.ground_z = 0.0;
+            if v.pos[2] < target_hover_h {
+                v.pos[2] = target_hover_h;
                 v.vel[2] = 0.0;
                 v.on_ground = true;
             }

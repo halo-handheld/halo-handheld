@@ -164,7 +164,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // -----------------------------------------------------------------
         let unarmed_hud = world.fp_weapon.unarmed
             || world.mp_objective.is_carrying_flag(world.player_index).is_some();
-        if !unarmed_hud {
+        // Retail Halo CE (`hud_render_weapon_interface`): hide handheld ammo/grenade visor in non-handheld vehicle seats!
+        if !unarmed_hud && handheld_seat {
         let is_plasma = matches!(w.kind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
         let low_mag = w.mag_ammo == 0
             || (w.kind == WeaponKind::AssaultRifle && w.mag_ammo <= 12)
@@ -648,10 +649,10 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         };
         let (ret_id, r_half) = if !handheld_seat {
             if let Some((vi, _seat)) = in_veh {
-                if world.vehicles[vi].model_id() == 7 {
-                    (HudSpriteId::ReticleBanshee, 20i16)
-                } else {
-                    (HudSpriteId::ReticleWarthog, 20i16)
+                match world.vehicles[vi].kind {
+                    halo_sim::vehicle::VehicleKind::Banshee => (HudSpriteId::ReticleBanshee, 20i16),
+                    halo_sim::vehicle::VehicleKind::Ghost => (HudSpriteId::ReticleGhost, 22i16),
+                    _ => (HudSpriteId::ReticleWarthog, 20i16),
                 }
             } else {
                 (HudSpriteId::ReticleWarthog, 20i16)
@@ -668,7 +669,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 WeaponKind::Shotgun => (HudSpriteId::ReticleWarthog, 24i16),
             }
         };
-        if !unarmed_hud && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
+        let warthog_driver_seat = matches!(
+            in_veh,
+            Some((vi, halo_sim::vehicle::SeatRole::Driver))
+                if world.vehicles[vi].kind == halo_sim::vehicle::VehicleKind::Warthog
+        );
+        if !unarmed_hud && !warthog_driver_seat && (!world.hs_vm.loaded || world.hs_vm.hud_show_crosshair) {
             draw_sprite(ret_id, cx - r_half, cy - r_half, cx + r_half, cy + r_half, ret_col);
             // Crisp 3-tier Halo hitmarker tick: Hit (white-cyan), Shield Break (electric gold-cyan), Kill (crimson double-spoke)!
             if world.hitmarker_ticks > 0 {
@@ -952,7 +958,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     // ---------------------------------------------------------------------
     // 9. Compact Bungie HUD Prompts, Status & Understated Chapter Titles
     // ---------------------------------------------------------------------
-    if !is_mp_dead && !world.fp_weapon.unarmed {
+    if !is_mp_dead && !world.fp_weapon.unarmed && handheld_seat {
         if p.reload_timer > 0 {
             draw_text_hud_compact(12, 46, HALO_AMBER, "Reloading...");
         } else if w.mag_ammo == 0 && w.reserve_ammo == 0 {
@@ -964,45 +970,6 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
 
     if !is_mp_dead && p.max_shield > 0.0 && p.shield < 12.0 && ((world.tick_count / 8) & 1) == 0 {
         draw_text_hud_compact(386, 37, HALO_RED_ALERT, "Shield Low");
-    }
-
-    if let Some((vi, seat)) = in_veh {
-        let v = &world.vehicles[vi];
-        let vname = match v.kind {
-            halo_sim::vehicle::VehicleKind::Warthog => "WARTHOG",
-            halo_sim::vehicle::VehicleKind::Banshee => "BANSHEE",
-            halo_sim::vehicle::VehicleKind::Ghost => "GHOST",
-            halo_sim::vehicle::VehicleKind::Scorpion => "SCORPION",
-            _ => "VEHICLE",
-        };
-        let sname = match (v.kind, seat) {
-            (halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => "TANKER",
-            (halo_sim::vehicle::VehicleKind::Scorpion, _) => "TREAD",
-            (_, halo_sim::vehicle::SeatRole::Driver) => "DRIVER",
-            (_, halo_sim::vehicle::SeatRole::Gunner) => "GUNNER",
-            (_, halo_sim::vehicle::SeatRole::Passenger) => "PASSENGER",
-        };
-        let kmh = (v.speed_wu() * 3.048 * 3.6) as u32;
-        let hp_pct = ((v.health / v.kind.max_health().max(1.0)) * 100.0).clamp(0.0, 100.0) as u32;
-        let mut vline = StackBuf::<48>::new();
-        if v.kind == halo_sim::vehicle::VehicleKind::Scorpion && seat == halo_sim::vehicle::SeatRole::Driver {
-            let shell_st = if v.boost_cooldown > 0 { "RELOAD" } else { "90MM OK" };
-            let _ = write!(vline, "{} [{}] {}% {} KM/H", vname, shell_st, hp_pct, kmh);
-        } else if v.kind == halo_sim::vehicle::VehicleKind::Banshee {
-            let rod_st = if v.boost_cooldown > 0 { "ROD..." } else { "ROD OK" };
-            let _ = write!(vline, "{} [{}] {}% {} KM/H", vname, rod_st, hp_pct, kmh);
-        } else {
-            let _ = write!(vline, "{} [{}] {}% {} KM/H", vname, sname, hp_pct, kmh);
-        }
-        let vcol = if hp_pct < 28 && ((world.tick_count / 6) & 1) == 0 {
-            HALO_RED_ALERT
-        } else if hp_pct < 55 {
-            HALO_AMBER
-        } else {
-            HALO_CYAN_BRIGHT
-        };
-        let vw = ((measure_text(vline.as_str(), false) as f32) * 0.78) as i16;
-        draw_text_hud_compact((468 - vw).max(180), 238, vcol, vline.as_str());
     }
 
     // Authentic understated Halo CE floating chapter/objective text (compact 0.78x Bungie font!)

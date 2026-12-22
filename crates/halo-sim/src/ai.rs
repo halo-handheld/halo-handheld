@@ -1436,9 +1436,33 @@ impl World {
         let mut best_seen: Option<(usize, f32, [f32; 3])> = None;
         let mut los_verified_tid: Option<usize> = None;
         if do_los_scan {
+            // Check whether an immediate close-range ground enemy is threatening this bot so bots
+            // actively brawling on the ground don't blindly stare up at a sky Banshee and get shot!
+            let mut has_close_ground_enemy = false;
+            for gi in 0..MAX_BIPEDS {
+                if gi == idx {
+                    continue;
+                }
+                let gb = &self.bipeds[gi];
+                if !gb.active || gb.health <= 0.0 || gb.team == my_team {
+                    continue;
+                }
+                if gb.active_camo_ticks > 0 && gb.fire_anim_ticks == 0 && gb.hit_flash_ticks == 0 {
+                    continue;
+                }
+                let g_in_ban = self
+                    .biped_vehicle(gi)
+                    .is_some_and(|(vi, _)| self.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee);
+                if !g_in_ban && dist_sq_3(my_pos, gb.pos) <= 8.0 * 8.0 {
+                    has_close_ground_enemy = true;
+                    break;
+                }
+            }
+
             // Utility-scored top-4 target selection:
-            // balances distance, CQB threat urgency, wounded/shield-broken finishing, and anti-dogpile spreading!
-            let mut cands: [(usize, f32, f32, [f32; 3]); 4] = [(usize::MAX, f32::MAX, f32::MAX, [0.0; 3]); 4];
+            // balances distance, CQB threat urgency, wounded/shield-broken finishing, smart AA slots, and anti-dogpile spreading!
+            let mut cands: [(usize, f32, f32, [f32; 3], Option<usize>); 4] =
+                [(usize::MAX, f32::MAX, f32::MAX, [0.0; 3], None); 4];
             for ti in 0..MAX_BIPEDS {
                 if ti == idx {
                     continue;
@@ -1447,14 +1471,18 @@ impl World {
                 if !tb.active || tb.health <= 0.0 || tb.team == my_team {
                     continue;
                 }
-                let t_eye = tb.eye_pos();
+                let t_veh = self.biped_vehicle(ti).map(|(vi, _)| vi);
+                let t_in_banshee = t_veh
+                    .is_some_and(|vi| self.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee);
+                let t_eye = t_veh.map_or(tb.eye_pos(), |vi| self.vehicles[vi].com_world());
                 let dx = t_eye[0] - my_eye[0];
                 let dy = t_eye[1] - my_eye[1];
                 let dz = t_eye[2] - my_eye[2];
                 let d2 = dx * dx + dy * dy + dz * dz;
                 // Authentic Halo CE Active Camo stealth vs. AI: invisible beyond bump range (~2.2 wu)
-                // unless actively firing a weapon or taking damage!
-                if tb.active_camo_ticks > 0
+                // unless actively firing a weapon or taking damage (Banshee hulls are never camouflaged!).
+                if !t_in_banshee
+                    && tb.active_camo_ticks > 0
                     && tb.fire_anim_ticks == 0
                     && tb.hit_flash_ticks == 0
                     && d2 > 2.2 * 2.2
@@ -1462,11 +1490,20 @@ impl World {
                     continue;
                 }
                 let is_elevated_sniper = is_mp_bot
+                    && !t_in_banshee
                     && ((ti == self.player_index && (dz > 1.35 || tb.zoom_level > 0))
                         || (ti != self.player_index && self.ai[ti].weapon_kind == 4 && dz > 1.6));
                 let is_revenge_tgt = has_revenge && ti == self.ai[idx].revenge_idx as usize;
                 let max_d_sq = if is_revenge_tgt {
                     98.0 * 98.0
+                } else if t_in_banshee {
+                    // Weapon-smart anti-air detection radius: Sniper/Rocket spot across the canyon;
+                    // Rifles/Pistols track overhead sweeps; CQB Shotguns ignore high-altitude flyers!
+                    match weapon_kind {
+                        4 | 6 => 88.0 * 88.0,
+                        0 | 1 | 2 => 58.0 * 58.0,
+                        _ => 24.0 * 24.0,
+                    }
                 } else if is_elevated_sniper {
                     82.0 * 82.0
                 } else {
@@ -1477,12 +1514,25 @@ impl World {
                 }
                 let is_magic_tgt = (has_magic_player && ti == self.player_index)
                     || (has_magic_enc && tb.encounter_idx == self.ai[idx].magic_sight_enc);
+                let dist = sqrtf_approx(d2);
+                let already_locked = self.ai[idx].target_idx == ti as i16;
                 // 1:1 OpenCE `actor_perception.c::actor_get_vision_distances` (`a30.map`/`b30.map` actr cones):
                 // - Central ±50° (`dot >= 0.64`): full `sight_range` (40 wu)
                 // - Outer   ±70° (`dot >= 0.34`): 0.75 * `sight_range` (30 wu)
                 // - Periph ±120° (`dot >= -0.50`): 6.0 wu
-                // - Alerted, MP combat bot, or magic-sighted: full 360° awareness!
-                if !is_magic_tgt && !is_mp_bot && self.ai[idx].alert_ticks == 0 && d2 > 4.0 * 4.0 {
+                // - Sky Banshee detection: 360° engine-roar hearing within 30 wu (or 45 wu while firing/revenge/locked);
+                //   beyond 30 wu bots must visually spot the Banshee inside their forward ±75° hemisphere (no map-wide ESP!).
+                if t_in_banshee {
+                    let ban_firing = t_veh.is_some_and(|vi| self.vehicles[vi].fire_cooldown > 0);
+                    let hear_r = if ban_firing { 45.0f32 } else { 30.0f32 };
+                    if !is_magic_tgt && !is_revenge_tgt && !already_locked && dist > hear_r {
+                        let inv_xy = 1.0 / sqrtf_approx(dx * dx + dy * dy + 1e-6);
+                        let dot_fwd = (dx * fwd_xy[0] + dy * fwd_xy[1]) * inv_xy;
+                        if dot_fwd < 0.25 {
+                            continue;
+                        }
+                    }
+                } else if !is_magic_tgt && !is_mp_bot && self.ai[idx].alert_ticks == 0 && d2 > 4.0 * 4.0 {
                     let inv_xy = 1.0 / sqrtf_approx(dx * dx + dy * dy + 1e-6);
                     let dot_fwd = (dx * fwd_xy[0] + dy * fwd_xy[1]) * inv_xy;
                     let cone_max = if dot_fwd >= 0.64 {
@@ -1498,7 +1548,6 @@ impl World {
                         continue;
                     }
                 }
-                let dist = sqrtf_approx(d2);
                 let mut score = dist;
                 if dist < 5.5 {
                     score -= 4.0;
@@ -1506,8 +1555,63 @@ impl World {
                 if (tb.max_shield > 0.0 && tb.shield <= 8.0) || tb.health < tb.max_health * 0.55 {
                     score -= 6.5;
                 }
-                if self.ai[idx].target_idx == ti as i16 {
+                if already_locked {
                     score -= 3.2;
+                }
+                // Smart Anti-Air Squad Distribution (hard cap prevents ALL AIs from staring at the sky while ensuring
+                // 1-2 best-equipped unobstructed bots engage player-piloted Banshees overhead!):
+                if t_in_banshee {
+                    // CQB Shotgun / Needler / Plasma Pistol bots ignore distant high-altitude Banshees unless strafed!
+                    if !is_revenge_tgt && matches!(weapon_kind, 7 | 5 | 3) && dist > 15.0 {
+                        continue;
+                    }
+                    let is_ffa = is_mp_bot && !self.mp_config.mode.is_team();
+                    let mut aa_attackers = 0u32;
+                    let mut aa_heavy_attackers = 0u32;
+                    let mut squad_alive = 1u32; // includes self
+                    for oi in 0..MAX_BIPEDS {
+                        if oi == idx || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 || !self.ai[oi].enabled {
+                            continue;
+                        }
+                        if is_ffa || self.bipeds[oi].team == my_team {
+                            squad_alive += 1;
+                            if self.ai[oi].target_idx == ti as i16 {
+                                aa_attackers += 1;
+                                if matches!(self.ai[oi].weapon_kind, 4 | 6) {
+                                    aa_heavy_attackers += 1;
+                                }
+                            }
+                        }
+                    }
+                    let max_aa: u32 = match self.difficulty {
+                        pack_format::campaign::Difficulty::Easy => 1,
+                        pack_format::campaign::Difficulty::Normal => if squad_alive >= 3 { 2 } else { 1 },
+                        pack_format::campaign::Difficulty::Heroic
+                        | pack_format::campaign::Difficulty::Legendary => {
+                            if squad_alive >= 4 { 3 } else if squad_alive >= 2 { 2 } else { 1 }
+                        }
+                    };
+                    let is_heavy_aa = matches!(weapon_kind, 4 | 6);
+                    if is_revenge_tgt {
+                        // A bot personally strafed by this Banshee fights back immediately!
+                        score -= 18.0;
+                    } else if aa_attackers >= max_aa && dist >= 14.0 {
+                        // Hard squad AA cap: only allow Sniper/Rocket to take over from an AR/Pistol slot (zero oscillation!)
+                        if !(is_heavy_aa && aa_heavy_attackers < max_aa) {
+                            continue;
+                        }
+                        score -= 12.0;
+                    } else {
+                        // Assign best-equipped open-sky bots first (Rocket/Sniper > Pistol/AR/PR)
+                        match weapon_kind {
+                            4 | 6 => score -= 32.0,
+                            0 | 1 | 2 if dist <= 48.0 => score -= 16.0,
+                            _ => {}
+                        }
+                    }
+                    if has_close_ground_enemy && !is_revenge_tgt {
+                        score += 28.0;
+                    }
                 }
                 if is_mp_bot {
                     let mut ally_attackers = 0u32;
@@ -1533,12 +1637,14 @@ impl World {
                         // Actively spot and counter-fire high-ground sniper campers!
                         score -= 5.5;
                     }
-                    if ti == self.player_index {
-                        // Fair balanced threat scoring (allows 2-3 bots to engage a sniper without 7-bot dogpiling!)
-                        let dp_pen = if is_revenge_tgt { 1.5 } else { 3.6 };
-                        score += (ally_attackers as f32) * dp_pen;
-                    } else {
-                        score += (ally_attackers as f32) * 2.4;
+                    if !t_in_banshee {
+                        if ti == self.player_index {
+                            // Fair balanced threat scoring (allows 2-3 bots to engage a sniper without 7-bot dogpiling!)
+                            let dp_pen = if is_revenge_tgt { 1.5 } else { 3.6 };
+                            score += (ally_attackers as f32) * dp_pen;
+                        } else {
+                            score += (ally_attackers as f32) * 2.4;
+                        }
                     }
                 }
                 if score >= cands[3].1 {
@@ -1551,7 +1657,7 @@ impl World {
                             cands[k] = cands[k - 1];
                             k -= 1;
                         }
-                        cands[slot] = (ti, score, dist, t_eye);
+                        cands[slot] = (ti, score, dist, t_eye, t_veh);
                         break;
                     }
                 }
@@ -1563,13 +1669,14 @@ impl World {
             } else {
                 4
             };
-            for &(ti, _score, dist, t_eye) in &cands[..max_probes] {
+            for &(ti, _score, dist, t_eye, t_veh) in &cands[..max_probes] {
                 if ti == usize::MAX {
                     break;
                 }
                 let dir = [(t_eye[0] - my_eye[0]) / dist, (t_eye[1] - my_eye[1]) / dist, (t_eye[2] - my_eye[2]) / dist];
+                // Ignore the target's own vehicle hull (`t_veh`) so Banshee/Scorpion/Ghost OBBs don't blind AI LOS!
                 let blocked = if !los_col.tris.is_empty() || !los_col.prop_bytes.is_empty() {
-                    self.raycast_all_blocked(my_eye, dir, (dist - 0.25).max(0.1), los_col)
+                    self.raycast_all_blocked_ignoring_vehicle(my_eye, dir, (dist - 0.25).max(0.1), los_col, t_veh)
                 } else {
                     false
                 };
@@ -1584,12 +1691,17 @@ impl World {
             if ti < MAX_BIPEDS && self.bipeds[ti].active && self.bipeds[ti].health > 0.0 {
                 let tb = &self.bipeds[ti];
                 let d2 = dist_sq_3(my_pos, tb.pos);
-                let cloaked = tb.active_camo_ticks > 0
+                let t_in_ban = self
+                    .biped_vehicle(ti)
+                    .is_some_and(|(vi, _)| self.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee);
+                let cloaked = !t_in_ban
+                    && tb.active_camo_ticks > 0
                     && tb.fire_anim_ticks == 0
                     && tb.hit_flash_ticks == 0
                     && d2 > 2.2 * 2.2;
                 let d = sqrtf_approx(d2);
-                if !cloaked && d <= eff_sight {
+                let keep_sight = if t_in_ban { 88.0 } else { eff_sight };
+                if !cloaked && d <= keep_sight {
                     best_seen = Some((ti, d, tb.pos));
                 }
             }
@@ -3023,8 +3135,11 @@ impl World {
         self.ai[idx].prev_pos = my_pos;
 
         if let Some((ti, dist, _tpos)) = best_seen {
-            let t_eye = self.bipeds[ti].eye_pos();
-            let t_vel = self.bipeds[ti].vel;
+            let target_veh = self.biped_vehicle(ti).map(|(vi, _)| vi);
+            let target_in_banshee = target_veh
+                .is_some_and(|vi| self.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee);
+            let t_eye = target_veh.map_or(self.bipeds[ti].eye_pos(), |vi| self.vehicles[vi].com_world());
+            let t_vel = target_veh.map_or(self.bipeds[ti].vel, |vi| self.vehicles[vi].vel);
             let vs_player = ti == self.player_index;
 
             // Species/Weapon burst profile:
@@ -3081,10 +3196,15 @@ impl World {
             } else {
                 species_lead * diff_lead
             };
-            let lead_t = (dist / bolt_speed).clamp(0.0, 0.75) * lead_skill;
+            let lead_cap = if target_in_banshee { 1.30f32 } else { 0.75f32 };
+            let lead_t = (dist / bolt_speed).clamp(0.0, lead_cap) * lead_skill;
             let aim_x = t_eye[0] + t_vel[0] * lead_t;
             let aim_y = t_eye[1] + t_vel[1] * lead_t;
-            let aim_z = (t_eye[2] - 0.10) + t_vel[2] * lead_t * 0.5;
+            let aim_z = if target_in_banshee {
+                t_eye[2] + t_vel[2] * lead_t * 0.85
+            } else {
+                (t_eye[2] - 0.10) + t_vel[2] * lead_t * 0.5
+            };
             let dx = aim_x - my_eye[0];
             let dy = aim_y - my_eye[1];
             let dz = aim_z - my_eye[2];
@@ -3368,6 +3488,7 @@ impl World {
                     }
                 }
                 if !ally_near_blast
+                    && !(target_in_banshee && dz > 2.0)
                     && self.bipeds[idx].grenades > 0
                     && self.ai[idx].grenade_cd == 0
                     && self.ai[idx].surprise_ticks == 0
@@ -3421,7 +3542,18 @@ impl World {
                     4 => 180.0f32,    // Retail Sniper Rifle cross-map reach
                     _ => 36.0f32,
                 };
-                let eff_ai_fire_wu = if is_mp_bot && self.ai[idx].revenge_idx == ti as i16 && dz > 1.8 {
+                let eff_ai_fire_wu = if target_in_banshee {
+                    match weapon_kind {
+                        0 => 38.0f32,
+                        1 => 46.0f32,
+                        2 => 44.0f32,
+                        6 => 68.0f32,
+                        4 => 96.0f32,
+                        7 => 14.0f32,
+                        5 => 22.0f32,
+                        _ => 38.0f32,
+                    }
+                } else if is_mp_bot && self.ai[idx].revenge_idx == ti as i16 && dz > 1.8 {
                     max_weapon_fire_wu + 14.0
                 } else {
                     max_weapon_fire_wu
@@ -3549,14 +3681,20 @@ impl World {
                     let z_scale = if is_mp_bot && dz.abs() > 1.0 { 0.42 } else { 0.65 };
                     let spread_z = (self.next_rand_f32() - 0.5) * (spread * z_scale);
                     let horiz_d = sqrtf_approx(dx * dx + dy * dy).max(0.1);
-                    self.bipeds[idx].pitch = lib_atan2(dz, horiz_d).clamp(-1.15, 1.15);
+                    self.bipeds[idx].pitch = lib_atan2(dz, horiz_d).clamp(-1.15, 1.35);
                     let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.01);
                     let true_dir = [dx / len, dy / len, dz / len];
                     // Fresh pre-trigger cover check on non-scan ticks (skips duplicate raycast when
                     // `do_los_scan` already proved unobstructed LOS to this exact target on this tick!).
                     if los_verified_tid != Some(ti)
                         && (!col.tris.is_empty() || !col.prop_bytes.is_empty())
-                        && self.raycast_all_blocked(my_eye, true_dir, (len - 0.25).max(0.1), col)
+                        && self.raycast_all_blocked_ignoring_vehicle(
+                            my_eye,
+                            true_dir,
+                            (len - 0.25).max(0.1),
+                            col,
+                            target_veh,
+                        )
                     {
                         self.ai[idx].seen_target = false;
                         self.ai[idx].burst_rem = 0;
@@ -3580,7 +3718,7 @@ impl World {
                         ProjectileKind::Bullet
                     };
                     let pvel = [dir[0] * bolt_speed, dir[1] * bolt_speed, dir[2] * bolt_speed];
-                    let life_ticks: u16 = ((max_weapon_fire_wu / bolt_speed.max(1.0)) * 30.0).clamp(12.0, 150.0) as u16;
+                    let life_ticks: u16 = ((eff_ai_fire_wu / bolt_speed.max(1.0)) * 30.0).clamp(12.0, 180.0) as u16;
                     let muzzle = match self.safe_muzzle_pos(my_eye, dir, 0.35, 0.08, col) {
                         Ok(m) => {
                             if weapon_kind == 7 {
