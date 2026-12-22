@@ -708,7 +708,7 @@ impl MpObjectiveState {
                     flags: wf,
                 }
             }
-            MpMode::KingOfTheHill => {
+            MpMode::KingOfTheHill | MpMode::CrazyKing => {
                 let mut scores = [0u8; MAX_PLAYERS];
                 let n = player_count.min(MAX_PLAYERS);
                 for i in 0..n {
@@ -723,7 +723,11 @@ impl MpObjectiveState {
                 };
                 ObjectiveState::Koth {
                     hill_index: self.hill_index,
-                    move_secs: ((self.hill_move_ticks + 29) / 30).min(120) as u8,
+                    move_secs: if mode.hill_moves() {
+                        ((self.hill_move_ticks + 29) / 30).min(120) as u8
+                    } else {
+                        0
+                    },
                     owner,
                     scores,
                 }
@@ -736,6 +740,9 @@ impl MpObjectiveState {
 impl World {
     pub fn init_mp_objective(&mut self) {
         self.mp_objective.reset_for_map(self.script_vm.mission_id);
+        if !self.mp_config.mode.hill_moves() {
+            self.mp_objective.hill_move_ticks = 0;
+        }
         if self.mp_config.mode.is_objective() {
             self.mp_scores = [0; 2];
         }
@@ -1027,18 +1034,22 @@ impl World {
                 }
             }
             ObjectiveState::Koth { hill_index, move_secs, owner, scores }
-                if mode == MpMode::KingOfTheHill =>
+                if mode.is_koth() =>
             {
                 let prev_hill = self.mp_objective.hill_index;
                 let prev_owner = self.mp_objective.hill_owner;
                 self.mp_objective.hill_index = hill_index;
-                self.mp_objective.hill_move_ticks = (move_secs as u16) * 30;
+                self.mp_objective.hill_move_ticks = if mode.hill_moves() {
+                    (move_secs as u16) * 30
+                } else {
+                    0
+                };
                 self.mp_objective.hill_owner = owner;
                 for i in 0..MAX_PLAYERS {
                     self.mp_objective.hill_seconds[i] = scores[i] as u16;
                 }
                 if !first {
-                    if hill_index != prev_hill {
+                    if mode.hill_moves() && hill_index != prev_hill {
                         self.mp_objective.set_banner(OBJ_BANNER_HILL_MOVED);
                         self.audio_queue.push_2d(SoundId::AnnHillMoved, 0.90);
                     } else if owner != prev_owner {
@@ -1064,7 +1075,7 @@ impl World {
         }
     }
 
-    /// Authoritative 30 Hz step for Capture the Flag and King of the Hill.
+    /// Authoritative 30 Hz step for Capture the Flag, Classic King of the Hill, and Crazy King.
     /// Runs identically in Local Practice (up to `MAX_BIPEDS`) and Online `Duel` (`2..=6` seats).
     pub fn step_mp_objective(
         &mut self,
@@ -1082,7 +1093,7 @@ impl World {
         let n = participant_count.min(MAX_BIPEDS);
         match self.mp_config.mode {
             MpMode::CaptureTheFlag => self.step_ctf(n, active_mask, col),
-            MpMode::KingOfTheHill => self.step_koth(n, active_mask),
+            MpMode::KingOfTheHill | MpMode::CrazyKing => self.step_koth(n, active_mask),
             _ => {}
         }
     }
@@ -1273,16 +1284,22 @@ impl World {
     }
 
     fn step_koth(&mut self, n: usize, active_mask: u64) {
-        let hills = koth_hills(self.script_vm.mission_id);
-        let hlen = hills.len().max(1);
-        if self.mp_objective.hill_move_ticks <= 1 {
-            self.mp_objective.hill_index = ((self.mp_objective.hill_index as usize + 1) % hlen) as u8;
-            self.mp_objective.hill_move_ticks = KOTH_HILL_MOVE_TICKS;
-            self.mp_objective.hill_owner = HILL_NEUTRAL;
-            self.mp_objective.set_banner(OBJ_BANNER_HILL_MOVED);
-            self.audio_queue.push_2d(SoundId::AnnHillMoved, 0.92);
+        if self.mp_config.mode.hill_moves() {
+            let hills = koth_hills(self.script_vm.mission_id);
+            let hlen = hills.len().max(1);
+            if self.mp_objective.hill_move_ticks <= 1 {
+                self.mp_objective.hill_index = ((self.mp_objective.hill_index as usize + 1) % hlen) as u8;
+                self.mp_objective.hill_move_ticks = KOTH_HILL_MOVE_TICKS;
+                self.mp_objective.hill_owner = HILL_NEUTRAL;
+                if hlen > 1 {
+                    self.mp_objective.set_banner(OBJ_BANNER_HILL_MOVED);
+                    self.audio_queue.push_2d(SoundId::AnnHillMoved, 0.92);
+                }
+            } else {
+                self.mp_objective.hill_move_ticks -= 1;
+            }
         } else {
-            self.mp_objective.hill_move_ticks -= 1;
+            self.mp_objective.hill_move_ticks = 0;
         }
         let hill = self.mp_objective.active_hill(self.script_vm.mission_id);
         let mut inside_cnt = 0usize;
@@ -1725,7 +1742,7 @@ impl World {
                     }
                 }
             }
-            MpMode::KingOfTheHill => {
+            MpMode::KingOfTheHill | MpMode::CrazyKing => {
                 let hill = self.mp_objective.active_hill(self.script_vm.mission_id);
                 // Priority enemy = closest living enemy currently inside the active hill (break hill control!).
                 let mut hill_enemy: Option<(usize, f32)> = None;

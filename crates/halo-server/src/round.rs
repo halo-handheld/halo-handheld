@@ -243,7 +243,7 @@ impl<'a> Round<'a> {
             return false;
         }
         // Lock out JIP in the final stretch so late joiners never load directly into Game Over.
-        let lock_margin = if self.mode == MpMode::CaptureTheFlag { 1 } else if self.mode == MpMode::KingOfTheHill { 10 } else { 2 };
+        let lock_margin = if self.mode == MpMode::CaptureTheFlag { 1 } else if self.mode.is_koth() { 10 } else { 2 };
         let lock_at = self.score_limit.saturating_sub(lock_margin);
         if lock_at > 0 {
             let w = self.duel.world();
@@ -252,7 +252,7 @@ impl<'a> Round<'a> {
                 if w.mp_objective.ctf_scores[0] >= lock_at || w.mp_objective.ctf_scores[1] >= lock_at {
                     return false;
                 }
-            } else if self.mode == MpMode::KingOfTheHill {
+            } else if self.mode.is_koth() {
                 if (0..self.player_count).any(|i| w.mp_objective.hill_seconds[i] >= lock_at) {
                     return false;
                 }

@@ -1076,7 +1076,7 @@ impl<'a> Duel<'a> {
         let mode = self.world.mp_config.mode;
         let obj_plan = self.world.mp_objective_bot_plan(seat);
         let obj_active = obj_plan.role != crate::objective::BotObjectiveRole::None;
-        let active_hill = if mode == MpMode::KingOfTheHill {
+        let active_hill = if mode.is_koth() {
             Some(self.world.mp_objective.active_hill(self.world.script_vm.mission_id))
         } else {
             None
@@ -1947,8 +1947,8 @@ impl<'a> Duel<'a> {
         if n == 0 {
             return out;
         }
-        // 1. MVP: top objective score in KotH (`hill_seconds`), else top kills (tie-break fewest deaths)
-        let is_koth = self.world.mp_config.mode == MpMode::KingOfTheHill;
+        // 1. MVP: top objective score in KotH / Crazy King (`hill_seconds`), else top kills (tie-break fewest deaths)
+        let is_koth = self.world.mp_config.mode.is_koth();
         let mut mvp = (winner as usize).min(n - 1);
         for i in 0..n {
             let a = &self.world.bipeds[i];

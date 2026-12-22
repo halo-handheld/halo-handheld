@@ -412,14 +412,16 @@ pub enum MpMode {
     SlayerFfa = 1,
     CaptureTheFlag = 2,
     KingOfTheHill = 3,
+    CrazyKing = 4,
 }
 
 impl MpMode {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::SlayerFfa,
         Self::TeamSlayer,
         Self::CaptureTheFlag,
         Self::KingOfTheHill,
+        Self::CrazyKing,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -428,6 +430,7 @@ impl MpMode {
             Self::SlayerFfa => "SLAYER (FFA)",
             Self::CaptureTheFlag => "CAPTURE THE FLAG",
             Self::KingOfTheHill => "KING OF THE HILL",
+            Self::CrazyKing => "CRAZY KING",
         }
     }
 
@@ -437,6 +440,7 @@ impl MpMode {
             Self::SlayerFfa => "SLAYER",
             Self::CaptureTheFlag => "CTF",
             Self::KingOfTheHill => "KING OF HILL",
+            Self::CrazyKing => "CRAZY KING",
         }
     }
 
@@ -445,14 +449,24 @@ impl MpMode {
     }
 
     pub const fn is_objective(self) -> bool {
-        matches!(self, Self::CaptureTheFlag | Self::KingOfTheHill)
+        matches!(self, Self::CaptureTheFlag | Self::KingOfTheHill | Self::CrazyKing)
+    }
+
+    /// True for both Classic King of the Hill (stationary) and Crazy King (rotating hill).
+    pub const fn is_koth(self) -> bool {
+        matches!(self, Self::KingOfTheHill | Self::CrazyKing)
+    }
+
+    /// True when the active hill rotates on a 60-second timer (`CrazyKing`); Classic King stays put.
+    pub const fn hill_moves(self) -> bool {
+        matches!(self, Self::CrazyKing)
     }
 
     pub const fn score_limits(self) -> [u16; 3] {
         match self {
             Self::SlayerFfa | Self::TeamSlayer => [15, 25, 50],
             Self::CaptureTheFlag => [3, 5, 10],
-            Self::KingOfTheHill => [60, 120, 180],
+            Self::KingOfTheHill | Self::CrazyKing => [60, 120, 180],
         }
     }
 
@@ -460,7 +474,7 @@ impl MpMode {
         match self {
             Self::SlayerFfa | Self::TeamSlayer => 25,
             Self::CaptureTheFlag => 3,
-            Self::KingOfTheHill => 60,
+            Self::KingOfTheHill | Self::CrazyKing => 120,
         }
     }
 
@@ -468,7 +482,7 @@ impl MpMode {
         match self {
             Self::SlayerFfa | Self::TeamSlayer => "KILLS",
             Self::CaptureTheFlag => "CAPTURES",
-            Self::KingOfTheHill => "SECS",
+            Self::KingOfTheHill | Self::CrazyKing => "SECS",
         }
     }
 
@@ -482,16 +496,18 @@ impl MpMode {
             Self::SlayerFfa => Self::TeamSlayer,
             Self::TeamSlayer => Self::CaptureTheFlag,
             Self::CaptureTheFlag => Self::KingOfTheHill,
-            Self::KingOfTheHill => Self::SlayerFfa,
+            Self::KingOfTheHill => Self::CrazyKing,
+            Self::CrazyKing => Self::SlayerFfa,
         }
     }
 
     pub const fn prev(self) -> Self {
         match self {
-            Self::SlayerFfa => Self::KingOfTheHill,
+            Self::SlayerFfa => Self::CrazyKing,
             Self::TeamSlayer => Self::SlayerFfa,
             Self::CaptureTheFlag => Self::TeamSlayer,
             Self::KingOfTheHill => Self::CaptureTheFlag,
+            Self::CrazyKing => Self::KingOfTheHill,
         }
     }
 
@@ -500,7 +516,8 @@ impl MpMode {
             Self::TeamSlayer => Self::SlayerFfa,
             Self::SlayerFfa => Self::TeamSlayer,
             Self::CaptureTheFlag => Self::KingOfTheHill,
-            Self::KingOfTheHill => Self::SlayerFfa,
+            Self::KingOfTheHill => Self::CrazyKing,
+            Self::CrazyKing => Self::SlayerFfa,
         }
     }
 
@@ -509,7 +526,7 @@ impl MpMode {
         match self {
             Self::TeamSlayer | Self::SlayerFfa => crate::hud_pack::HudSpriteId::MpIconSlayer,
             Self::CaptureTheFlag => crate::hud_pack::HudSpriteId::MpIconCtf,
-            Self::KingOfTheHill => crate::hud_pack::HudSpriteId::MpIconKoth,
+            Self::KingOfTheHill | Self::CrazyKing => crate::hud_pack::HudSpriteId::MpIconKoth,
         }
     }
 }

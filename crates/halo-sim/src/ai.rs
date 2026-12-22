@@ -1824,7 +1824,7 @@ impl World {
                                 score -= 14.0;
                             }
                         }
-                    } else if self.mp_config.mode == pack_format::campaign::MpMode::KingOfTheHill
+                    } else if self.mp_config.mode.is_koth()
                         && self.mp_objective.active_hill(self.script_vm.mission_id).contains_point(tb.pos)
                     {
                         score -= 12.0;

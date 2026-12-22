@@ -700,7 +700,7 @@ impl MenuState {
                             let step = if delta < 0 { -1 } else { 1 };
                             let c = ((self.profile.ffa_color as i32) + step).rem_euclid(MP_COLOR_COUNT as i32) as u8;
                             self.profile.ffa_color = c;
-                            if self.mp_config.mode == MpMode::SlayerFfa {
+                            if !self.mp_config.mode.is_team() {
                                 self.mp_config.team1_color = c;
                             }
                             self.profile_dirty = true;
@@ -1420,13 +1420,20 @@ mod phase9_menu_tests {
         // and locks rows 7..=8 so CTF players can never accidentally spawn White!
         m.profile.ffa_color = 7; // White
         m.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+        m.mp_config.score_limit = 25;
         m.mp_config.team1_color = 7;
         m.cursor = 0;
-        tap(&mut m, &mut cfg, btn::LEFT, false); // SlayerFfa -> KingOfTheHill (still FFA -> White)
-        assert_eq!(m.mp_config.mode, pack_format::campaign::MpMode::KingOfTheHill);
+        tap(&mut m, &mut cfg, btn::LEFT, false); // SlayerFfa -> CrazyKing (still FFA -> White, defaults to 120s!)
+        assert_eq!(m.mp_config.mode, pack_format::campaign::MpMode::CrazyKing);
+        assert_eq!(m.mp_config.score_limit, 120);
         assert_eq!(m.mp_config.team1_color, 7);
-        tap(&mut m, &mut cfg, btn::LEFT, false); // KingOfTheHill -> CaptureTheFlag (forces Red/Blue!)
+        tap(&mut m, &mut cfg, btn::LEFT, false); // CrazyKing -> KingOfTheHill (still FFA -> White, keeps 120s!)
+        assert_eq!(m.mp_config.mode, pack_format::campaign::MpMode::KingOfTheHill);
+        assert_eq!(m.mp_config.score_limit, 120);
+        assert_eq!(m.mp_config.team1_color, 7);
+        tap(&mut m, &mut cfg, btn::LEFT, false); // KingOfTheHill -> CaptureTheFlag (forces Red/Blue, 3 captures!)
         assert_eq!(m.mp_config.mode, pack_format::campaign::MpMode::CaptureTheFlag);
+        assert_eq!(m.mp_config.score_limit, 3);
         assert_eq!((m.mp_config.team1_color, m.mp_config.team2_color), (0, 1));
         m.cursor = 6;
         tap(&mut m, &mut cfg, btn::DOWN, false); // Skips locked CTF team-color rows 7..=8 -> 9 (START MATCH)

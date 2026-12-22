@@ -1692,7 +1692,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --require-version ALPHA:1.0.0, --banlist FILE, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --require-version ALPHA:1.0.0, --banlist FILE, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
@@ -1739,8 +1739,9 @@ fn run() -> Result<(), String> {
                     "ffa" | "slayer" => MpMode::SlayerFfa,
                     "team" | "teamslayer" => MpMode::TeamSlayer,
                     "ctf" | "flag" => MpMode::CaptureTheFlag,
-                    "koth" | "hill" => MpMode::KingOfTheHill,
-                    _ => return Err("Mode must be ffa, team, ctf, or koth".into()),
+                    "koth" | "hill" | "king" => MpMode::KingOfTheHill,
+                    "crazy" | "crazyking" | "crazy-king" | "ckoth" => MpMode::CrazyKing,
+                    _ => return Err("Mode must be ffa, team, ctf, koth, or crazy".into()),
                 };
                 if !cfg.rules.mode.valid_score_limit(cfg.rules.score_limit) {
                     cfg.rules.score_limit = cfg.rules.mode.default_score_limit();

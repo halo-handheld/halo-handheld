@@ -160,14 +160,16 @@ impl Info {
                 | ((self.playing as u8) << 1)
                 | ((self.open as u8) << 2)
                 | ((self.mode.is_objective() as u8) << 3)
-                | ((self.variant as u8) << 4),
+                | ((self.variant as u8) << 4)
+                | ((self.mode.hill_moves() as u8) << 7),
         ]);
         out[21..25].copy_from_slice(&self.minimum.to_wire());
         out[25..29].copy_from_slice(&self.simulation.to_be_bytes());
     }
     fn read(b: &[u8]) -> Option<Self> {
         use pack_format::campaign::MpMode;
-        let variant = pack_format::campaign::MpVariant::from_u8(b.get(20).copied()? >> 4)?;
+        let flags = *b.get(20)?;
+        let variant = pack_format::campaign::MpVariant::from_u8((flags >> 4) & 0x07)?;
         if b.len() != INFO
             || !b[..16].iter().all(|c| (32..=126).contains(c))
             || b[..16].iter().all(|&c| c == 32)
@@ -177,13 +179,16 @@ impl Info {
         {
             return None;
         }
-        let team = b[20] & 1 != 0;
-        let objective = b[20] & 8 != 0;
-        let mode = match (team, objective) {
-            (false, false) => MpMode::SlayerFfa,
-            (true, false) => MpMode::TeamSlayer,
-            (true, true) => MpMode::CaptureTheFlag,
-            (false, true) => MpMode::KingOfTheHill,
+        let team = flags & 1 != 0;
+        let objective = flags & 8 != 0;
+        let moving_hill = flags & 0x80 != 0;
+        let mode = match (team, objective, moving_hill) {
+            (false, false, false) => MpMode::SlayerFfa,
+            (true, false, false) => MpMode::TeamSlayer,
+            (true, true, false) => MpMode::CaptureTheFlag,
+            (false, true, false) => MpMode::KingOfTheHill,
+            (false, true, true) => MpMode::CrazyKing,
+            _ => return None,
         };
         Some(Self {
             name: b[..16].try_into().ok()?,
@@ -192,8 +197,8 @@ impl Info {
             players: b[18],
             capacity: b[19],
             mode,
-            playing: b[20] & 2 != 0,
-            open: b[20] & 4 != 0,
+            playing: flags & 2 != 0,
+            open: flags & 4 != 0,
             variant,
             minimum: GameVersion::from_wire(b[21..25].try_into().ok()?)?,
             simulation: u32::from_be_bytes(b[25..29].try_into().ok()?),
@@ -381,6 +386,14 @@ mod tests {
             assert_eq!(decode(wire), Some((123, msg)));
             for n in 0..wire.len() {
                 assert!(decode(&wire[..n]).is_none());
+            }
+        }
+        // Every MpMode (including stationary Classic King vs moving Crazy King) x MpVariant round-trips cleanly.
+        for mode in pack_format::campaign::MpMode::ALL {
+            for variant in MpVariant::ALL {
+                let m_info = Info { mode, variant, ..info };
+                let wire = encode(&mut buf, 777, Register(m_info));
+                assert_eq!(decode(wire), Some((777, Register(m_info))));
             }
         }
         assert!(notice.update_available());

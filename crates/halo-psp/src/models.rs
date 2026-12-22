@@ -6606,7 +6606,7 @@ pub unsafe fn draw_mp_objectives_3d(world: &World) -> u32 {
                 tris += (vi / 3) as u32;
             }
         }
-    } else if mode == MpMode::KingOfTheHill {
+    } else if mode.is_koth() {
         // Authentic Halo CE King of the Hill perimeter (`ChupathingyCE/source/game/game_engine_king.c:243-325`):
         // Renders upright glowing Bungie Forerunner notched-shield holographic markers
         // (`scenery\hilltop\bitmaps\hilltop`) tiled cleanly around EVERY edge of the exact retail

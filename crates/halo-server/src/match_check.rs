@@ -855,7 +855,7 @@ fn pre_beta_six_map_multi_round_jip_disconnect_bot_backfill_mtu_and_tick_headroo
         rules.variant = *variant;
         rules.score_limit = match mode {
             MpMode::CaptureTheFlag => 3,
-            MpMode::KingOfTheHill => 60,
+            MpMode::KingOfTheHill | MpMode::CrazyKing => 120,
             _ => 15,
         };
         assert!(rules.valid(), "Rules for {code} must be valid");

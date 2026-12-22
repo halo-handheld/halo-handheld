@@ -2464,6 +2464,68 @@ fn online_vs_offline_vehicle_kills_camo_bots_hud_timers_teleport_and_koth_mvp_pa
         halo_net::lobby::ACCOLADE_MVP,
         "In King of the Hill, top hill_seconds (45s) must win ACCOLADE_MVP over higher slayer kills!"
     );
+
+    // 5. Classic King vs Crazy King online snapshot parity (stationary vs 60s rotating hill, 120s default win)
+    let mut w_ck_srv = World::new([0.0; 3], 0.0);
+    let mut w_ck_cli = World::new([0.0; 3], 0.0);
+    let ck_rules = Rules {
+        map: Map::BloodGulch,
+        mode: pack_format::campaign::MpMode::CrazyKing,
+        score_limit: pack_format::campaign::MpMode::CrazyKing.default_score_limit(),
+        ..Rules::DUEL
+    };
+    assert_eq!(ck_rules.score_limit, 120);
+    assert!(ck_rules.valid());
+    let ck_ticket_srv = LoadTicket {
+        session: 403, attempt: 1, revision: 1, round: 1, seat: Seat::Host, rules: ck_rules, digest: 0x4343,
+    };
+    let ck_ticket_cli = LoadTicket { seat: Seat::Guest, ..ck_ticket_srv };
+    let ck_srv = Duel::start_rows_inner(
+        &mut w_ck_srv, ck_rules, 2, 0, 0, true,
+        [at(-10.0), at(10.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    ).unwrap();
+    let ck_cli_duel = Duel::start_rows_inner(
+        &mut w_ck_cli, ck_rules, 2, 0, 0, true,
+        [at(-10.0), at(10.0)].into_iter(),
+        CollisionWorld::from_flat(&tris),
+    ).unwrap();
+    let mut ck_client = PreparedDuel { duel: ck_cli_duel, ticket: ck_ticket_cli }.into_network();
+    ck_client.enable_dedicated_starts();
+
+    // Classic King server must NEVER rotate hill even after 1850 ticks; Crazy King rotates cleanly to Hill 1!
+    for _ in 0..1850 {
+        srv.world.step_mp_objective(3, 0b111, None);
+    }
+    assert_eq!(srv.world.mp_objective.hill_index, 0, "Online Classic King must stay on Hill 0!");
+    assert_eq!(srv.world.mp_objective.hill_move_ticks, 0);
+
+    // Send initial Crazy King snapshot (`first = true`), then rotate hill on server and send second snapshot!
+    let b1 = ck_srv.arena_snapshot_body(0, None, [25; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+    ck_client.receive(100, play::Packet { start: 1, tick: 0, body: b1 });
+    assert_eq!(ck_client.world().mp_objective.hill_index, 0);
+    assert!(ck_client.world().mp_objective.hill_move_ticks > 0);
+
+    ck_srv.world.mp_objective.hill_move_ticks = 1;
+    ck_srv.world.step_mp_objective(2, 0b11, None);
+    assert_eq!(ck_srv.world.mp_objective.hill_index, 1, "Online Crazy King must rotate to Hill 1!");
+    let b2 = ck_srv.arena_snapshot_body(0, None, [25; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+    ck_client.receive(166, play::Packet { start: 1, tick: 2, body: b2 });
+    assert_eq!(ck_client.world().mp_objective.hill_index, 1, "Crazy King client must sync rotated Hill 1!");
+    assert_eq!(ck_client.world().mp_objective.banner, crate::objective::OBJ_BANNER_HILL_MOVED);
+    assert!(
+        ck_client.world().audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::AnnHillMoved),
+        "Crazy King hill rotation must trigger AnnHillMoved on online client!"
+    );
+    ck_srv.world.bipeds[0].kills = 15;
+    ck_srv.world.bipeds[1].kills = 1;
+    ck_srv.world.mp_objective.hill_seconds[0] = 10;
+    ck_srv.world.mp_objective.hill_seconds[1] = 80;
+    assert_eq!(
+        ck_srv.compute_accolades(1)[1],
+        halo_net::lobby::ACCOLADE_MVP,
+        "In Crazy King, top hill_seconds must win ACCOLADE_MVP!"
+    );
 }
 
 #[test]

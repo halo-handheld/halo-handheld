@@ -832,7 +832,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                         draw_obj_wp([mf.pos[0], mf.pos[1], mf.pos[2] + 1.45], alert_col, 10);
                     }
                 }
-                pack_format::campaign::MpMode::KingOfTheHill => {
+                pack_format::campaign::MpMode::KingOfTheHill
+                | pack_format::campaign::MpMode::CrazyKing => {
                     let obj = &world.mp_objective;
                     let hill = obj.active_hill(world.script_vm.mission_id);
                     let hpos = hill.nav_target;
@@ -994,7 +995,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     let obj = if is_mp {
                         match world.mp_config.mode {
                             pack_format::campaign::MpMode::CaptureTheFlag => "CAPTURE THE ENEMY FLAG",
-                            pack_format::campaign::MpMode::KingOfTheHill => "CONTROL THE HILL",
+                            pack_format::campaign::MpMode::KingOfTheHill
+                            | pack_format::campaign::MpMode::CrazyKing => "CONTROL THE HILL",
                             pack_format::campaign::MpMode::SlayerFfa => "SLAYER - SCORE KILLS TO WIN",
                             pack_format::campaign::MpMode::TeamSlayer => world.script_vm.current_objective_text(),
                         }
@@ -1197,9 +1199,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                         cfg.score_limit
                     );
                 }
-                pack_format::campaign::MpMode::KingOfTheHill => {
-                    let my_s = world.mp_objective.hill_seconds[world.player_index];
-                    let move_s = (world.mp_objective.hill_move_ticks + 29) / 30;
+                pack_format::campaign::MpMode::KingOfTheHill
+                | pack_format::campaign::MpMode::CrazyKing => {
                     let status = if world.mp_objective.hill_owner == world.player_index as i8 {
                         ticker_col = 0xFF68_FF88;
                         "CONTROLLED"
@@ -1212,11 +1213,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     } else {
                         "NEUTRAL"
                     };
-                    let _ = write!(
-                        &mut sbuf,
-                        "HILL {}s/{}s  |  {}  |  MOVE {}s",
-                        my_s, cfg.score_limit, status, move_s
-                    );
+                    if cfg.mode.hill_moves() {
+                        let move_s = (world.mp_objective.hill_move_ticks + 29) / 30;
+                        let _ = write!(&mut sbuf, "{}  |  MOVE {}s", status, move_s);
+                    } else {
+                        let _ = write!(&mut sbuf, "{}", status);
+                    }
                 }
                 pack_format::campaign::MpMode::SlayerFfa => {
                     let _ = write!(&mut sbuf, "SLAYER  K:{}  D:{}  (TO {})", world.bipeds[world.player_index].kills, world.bipeds[world.player_index].deaths, cfg.score_limit);
@@ -1720,7 +1722,7 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
     }
 
     let cfg = world.mp_config;
-    let is_koth = cfg.mode == MpMode::KingOfTheHill;
+    let is_koth = cfg.mode.is_koth();
     let score_of = |bi: usize| -> u16 {
         if is_koth {
             world.mp_objective.hill_seconds[bi]
@@ -1931,7 +1933,7 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
             rcnt += 1;
         }
     }
-    let is_koth_sb = world.mp_config.mode == MpMode::KingOfTheHill;
+    let is_koth_sb = world.mp_config.mode.is_koth();
     for a in 1..rcnt {
         let key = rows[a];
         let ks = if is_koth_sb { world.mp_objective.hill_seconds[key] } else { world.bipeds[key].kills };
@@ -2004,13 +2006,14 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
                 );
             }
         }
-        MpMode::KingOfTheHill => {
+        MpMode::KingOfTheHill | MpMode::CrazyKing => {
+            let title = cfg.mode.name();
             if world.mp_winner >= 0 {
                 let widx = world.mp_winner as usize;
                 let wn = mp_seat_name(widx, is_ad_hoc_duel, world.player_index, world.bipeds[widx].name_id);
-                let _ = write!(hdr, "KING OF THE HILL: {} WINS ({}s)", wn, world.mp_objective.hill_seconds[widx]);
+                let _ = write!(hdr, "{}: {} WINS ({}s)", title, wn, world.mp_objective.hill_seconds[widx]);
             } else {
-                let _ = write!(hdr, "KING OF THE HILL   SCORE LIMIT: {} SECS", cfg.score_limit);
+                let _ = write!(hdr, "{}   SCORE LIMIT: {} SECS", title, cfg.score_limit);
             }
         }
         MpMode::TeamSlayer => {

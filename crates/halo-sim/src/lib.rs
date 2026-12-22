@@ -1795,7 +1795,8 @@ impl World {
         let start_voice = match self.mp_config.mode {
             pack_format::campaign::MpMode::TeamSlayer => pack_format::SoundId::AnnTeamSlayer,
             pack_format::campaign::MpMode::CaptureTheFlag => pack_format::SoundId::AnnCtf,
-            pack_format::campaign::MpMode::KingOfTheHill => pack_format::SoundId::AnnKoth,
+            pack_format::campaign::MpMode::KingOfTheHill
+            | pack_format::campaign::MpMode::CrazyKing => pack_format::SoundId::AnnKoth,
             pack_format::campaign::MpMode::SlayerFfa => pack_format::SoundId::AnnSlayer,
         };
         self.queue_announcer(start_voice);
@@ -1813,7 +1814,8 @@ impl World {
         let start_voice = match self.mp_config.mode {
             pack_format::campaign::MpMode::TeamSlayer => pack_format::SoundId::AnnTeamSlayer,
             pack_format::campaign::MpMode::CaptureTheFlag => pack_format::SoundId::AnnCtf,
-            pack_format::campaign::MpMode::KingOfTheHill => pack_format::SoundId::AnnKoth,
+            pack_format::campaign::MpMode::KingOfTheHill
+            | pack_format::campaign::MpMode::CrazyKing => pack_format::SoundId::AnnKoth,
             pack_format::campaign::MpMode::SlayerFfa => pack_format::SoundId::AnnSlayer,
         };
         self.queue_announcer(start_voice);
@@ -14187,16 +14189,18 @@ mod tier2_opence_parity_tests {
         assert_eq!(client.mp_objective.ctf_scores, [3, 0]);
         assert_eq!(client.mp_winner, 0);
 
-        // --- 2. King of the Hill on Blood Gulch ---
+        // --- 2. Classic King of the Hill (STATIONARY, 120s default win) on Blood Gulch ---
         let mut k = World::new([0.0; 3], 0.0);
         k.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
         k.mp_config.mode = MpMode::KingOfTheHill;
-        k.mp_config.score_limit = 60;
+        k.mp_config.score_limit = MpMode::KingOfTheHill.default_score_limit();
+        assert_eq!(k.mp_config.score_limit, 120, "Classic FFA King of the Hill must default to 120s win");
         k.mp_config.team1_bots = 1;
         k.mp_config.team2_bots = 0;
         let _ = k.spawn_bloodgulch_bots();
         let h0 = k.mp_objective.active_hill(BLOOD_GULCH_MISSION_ID).nav_target;
         assert_eq!(k.mp_objective.hill_owner, HILL_NEUTRAL);
+        assert_eq!(k.mp_objective.hill_move_ticks, 0, "Classic King has no hill-move countdown");
 
         // Sole player stands in hill for 90 ticks (3 seconds) -> +3 hill seconds
         k.bipeds[0].pos = h0;
@@ -14215,10 +14219,49 @@ mod tier2_opence_parity_tests {
         assert_eq!(k.mp_objective.hill_owner, HILL_CONTESTED);
         assert_eq!(k.mp_objective.hill_seconds[0], 3, "Contested hill must pause scoring");
 
-        // Hill rotation after 1800 ticks advances hill_index!
-        k.mp_objective.hill_move_ticks = 1;
+        // Classic King MUST remain stationary on Hill 0 even past 60s (1800+ ticks)!
+        for _ in 0..1900 {
+            k.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        }
+        assert_eq!(k.mp_objective.hill_index, 0, "Classic King hill must stay stationary on Hill 0");
+        assert_eq!(k.mp_objective.hill_move_ticks, 0);
+        assert_ne!(k.mp_objective.banner, crate::objective::OBJ_BANNER_HILL_MOVED);
+
+        // Reaching 120s wins Classic FFA King of the Hill!
+        k.bipeds[1].pos = [0.0, 0.0, 0.0];
+        k.mp_objective.hill_seconds[0] = 119;
+        k.mp_objective.hill_sub_ticks[0] = 29;
         k.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
-        assert_eq!(k.mp_objective.hill_index, 1, "Hill must rotate cleanly to next retail zone");
+        assert_eq!(k.mp_objective.hill_seconds[0], 120);
+        assert_eq!(k.mp_winner, 0, "Reaching 120s must win Classic FFA King of the Hill");
+
+        // --- 3. Crazy King (MOVING every 60s, 120s default win) on Blood Gulch ---
+        let mut ck = World::new([0.0; 3], 0.0);
+        ck.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        ck.mp_config.mode = MpMode::CrazyKing;
+        ck.mp_config.score_limit = MpMode::CrazyKing.default_score_limit();
+        assert_eq!(ck.mp_config.score_limit, 120, "Crazy King FFA must default to 120s win");
+        ck.mp_config.team1_bots = 1;
+        ck.mp_config.team2_bots = 0;
+        let _ = ck.spawn_bloodgulch_bots();
+        assert_eq!(ck.mp_objective.hill_move_ticks, crate::objective::KOTH_HILL_MOVE_TICKS);
+        ck.mp_objective.hill_move_ticks = 1;
+        ck.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        assert_eq!(ck.mp_objective.hill_index, 1, "Crazy King must rotate cleanly to next retail zone");
+        assert_eq!(ck.mp_objective.hill_move_ticks, crate::objective::KOTH_HILL_MOVE_TICKS);
+        assert_eq!(ck.mp_objective.banner, crate::objective::OBJ_BANNER_HILL_MOVED);
+
+        // Wire sync round-trip for Crazy King preserves hill_index, move_secs, and triggers client HILL MOVED!
+        let ck_wire = ck.mp_objective.to_wire(MpMode::CrazyKing, 4);
+        let mut ck_cli = World::new([0.0; 3], 0.0);
+        ck_cli.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        ck_cli.mp_config.mode = MpMode::CrazyKing;
+        ck_cli.mp_config.score_limit = 120;
+        ck_cli.init_mp_objective();
+        ck_cli.apply_wire_objective(false, ck_wire);
+        assert_eq!(ck_cli.mp_objective.hill_index, 1);
+        assert_eq!(ck_cli.mp_objective.banner, crate::objective::OBJ_BANNER_HILL_MOVED);
+        assert_eq!(ck_cli.mp_objective.hill_move_ticks, 60 * 30);
     }
 
     #[test]
