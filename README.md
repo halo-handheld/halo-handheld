@@ -2,11 +2,15 @@
 
 A native Rust game engine and dedicated multiplayer server targeting the Sony PlayStation Portable (PSP-2000/3000/Go, 64 MB RAM mode), written from scratch to run **Halo: Combat Evolved** map data natively on PSP hardware.
 
-| Blood Gulch (MP) | Battle Creek (MP) | The Silent Cartographer (Campaign) |
+| Server Lobby & Chat | Player Profile (8 Helmets) | Chill Out — M90 Shotgun |
 | :---: | :---: | :---: |
-| ![Blood Gulch](docs/screenshots/bloodgulch.png) | ![Battle Creek](docs/screenshots/battlecreek.png) | ![The Silent Cartographer](docs/screenshots/silent_cartographer.png) |
+| ![Server Lobby & Chat](docs/screenshots/server_lobby.png) | ![Player Profile](docs/screenshots/player_profile.png) | ![Chill Out — M90 Shotgun](docs/screenshots/chillout_shotgun.png) |
 
-*Native 480×272 PSP captures running on user-supplied original Xbox Halo CE map data.*
+| Chill Out — Active Camo | Blood Gulch (MP & Vehicles) | Battle Creek (MP) |
+| :---: | :---: | :---: |
+| ![Chill Out — Active Camo](docs/screenshots/chillout_camo.png) | ![Blood Gulch](docs/screenshots/bloodgulch.png) | ![Battle Creek](docs/screenshots/battlecreek.png) |
+
+*Native 480×272 PSP captures from `ALPHA 1.1.0` running on user-supplied original Xbox Halo CE map data. Also includes campaign support ([The Silent Cartographer screenshot](docs/screenshots/silent_cartographer.png)).*
 
 ---
 
