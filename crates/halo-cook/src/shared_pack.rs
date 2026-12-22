@@ -167,6 +167,9 @@ pub fn cook_shared_pack_with_extra(
 
     let shared_cyborg_mp = map.decode_bitmap_by_path("characters\\cyborg\\bitmaps\\cyborg multipurpose", 0);
     let shared_crewman_mp = map.decode_bitmap_by_path("characters\\crewman\\bitmaps\\crewman_body_multipurpose", 0);
+    let shared_banshee_mp = map
+        .decode_bitmap_by_path("vehicles\\banshee\\bitmaps\\banshee multi", 0)
+        .or_else(|| extra_map.and_then(|em| em.decode_bitmap_by_path("vehicles\\banshee\\bitmaps\\banshee multi", 0)));
     for &(id, is_fp_weapon, ref m) in &extracted {
         let mut s_to_t = vec![u16::MAX; m.shaders.len()];
         let mut used_sh = vec![false; m.shaders.len()];
@@ -181,7 +184,17 @@ pub fn cook_shared_pack_with_extra(
                 continue;
             }
             let is_human_marine = matches!(id, ModelId::Marine | ModelId::MarineUnarmored | ModelId::SergeantJohnson | ModelId::Captain);
-            let tint_tag = if id == ModelId::Cyborg { 1u8 } else if id == ModelId::Crewman { 2u8 } else if is_human_marine { 3u8 } else { 0u8 };
+            let tint_tag = if id == ModelId::Cyborg {
+                1u8
+            } else if id == ModelId::Crewman {
+                2u8
+            } else if is_human_marine {
+                3u8
+            } else if id == ModelId::Banshee {
+                4u8
+            } else {
+                0u8
+            };
             let cache_k = (sh.path.to_ascii_lowercase(), tint_tag);
             if !cache_k.0.is_empty() {
                 if let Some(&existing_ti) = shared_tex_cache.get(&cache_k) {
@@ -285,6 +298,27 @@ pub fn cook_shared_pack_with_extra(
                             }
                             tinted_rgba = Some(buf);
                         }
+                    } else if id == ModelId::Banshee {
+                        // Retail `banshee.soso` layers `banshee multi` (green=self-illum cockpit/vents, blue=metallic violet reflection)
+                        // over the base hull albedo; bake the iridescent Covenant purple lift + glowing plasma accents cleanly into 256px CLUT8!
+                        let mut buf = bm.rgba.clone();
+                        for (pi, px) in buf.chunks_exact_mut(4).enumerate() {
+                            let (mut illum, mut refl) = (0.0f32, 0.35f32);
+                            if let Some(ref mp) = shared_banshee_mp {
+                                if mp.width == bm.width && mp.height == bm.height && pi * 4 + 2 < mp.rgba.len() {
+                                    illum = mp.rgba[pi * 4 + 1] as f32 / 255.0;
+                                    refl = mp.rgba[pi * 4 + 2] as f32 / 255.0;
+                                }
+                            }
+                            let r = px[0] as f32 * 1.18 + refl * 34.0 + illum * 45.0;
+                            let g = px[1] as f32 * 1.10 + refl * 18.0 + illum * 105.0;
+                            let b = px[2] as f32 * 1.24 + refl * 52.0 + illum * 125.0;
+                            px[0] = r.clamp(0.0, 255.0) as u8;
+                            px[1] = g.clamp(0.0, 255.0) as u8;
+                            px[2] = b.clamp(0.0, 255.0) as u8;
+                            px[3] = 255;
+                        }
+                        tinted_rgba = Some(buf);
                     }
                     let src_rgba = tinted_rgba.as_deref().unwrap_or(&bm.rgba);
                     // V6A: Upgrade primary hero hull/armor texture to 256x256 mipmapped PsmT8 on Spartans, Elites, Warthogs & Ghosts!
@@ -451,25 +485,42 @@ pub fn cook_shared_pack_with_extra(
         }
         let is_skinned = !anim_clips.is_empty() && !m.nodes.is_empty();
 
-        // Group triangles by (shader, turret_group), then split each group by <= 8 bones (Step 3.3!).
-        // For `ModelId::Scorpion`, separate hull (`0`), turret (`1`: nodes 7..=8), and 90mm cannon/MG (`2`: nodes 9..=10)
-        // so the PSP renderer can rotate the 3D turret yaw & barrel pitch independently with zero skinning cost!
-        let scorpion_group = |t: &ModelTriangle| -> u8 {
-            if *id != ModelId::Scorpion {
-                return 0;
-            }
-            let n0 = t.verts[0].node0;
-            if n0 == 9 || n0 == 10 {
-                2
-            } else if n0 == 7 || n0 == 8 {
-                1
+        // Group triangles by (shader, articulated_group), then split each group by <= 8 bones (Step 3.3!).
+        // - `ModelId::Scorpion`: hull (`0`), turret (`1`: nodes 7..=8), and 90mm cannon/MG (`2`: nodes 9..=10)
+        // - `ModelId::Banshee`: hull (`0`), hinged canopy `frame cab` (`1`: node 1), left rudder (`2`: node 2),
+        //   and right rudder (`3`: node 3) for exact retail `stand closing`/`opening` + ±30° `vehicle steering`!
+        let part_group = |t: &ModelTriangle| -> u8 {
+            if *id == ModelId::Scorpion {
+                let n0 = t.verts[0].node0;
+                if n0 == 9 || n0 == 10 {
+                    2
+                } else if n0 == 7 || n0 == 8 {
+                    1
+                } else {
+                    0
+                }
+            } else if *id == ModelId::Banshee {
+                let mut n = t.verts[0].node0;
+                if n == 0 {
+                    let n1 = t.verts[1].node0;
+                    let n2 = t.verts[2].node0;
+                    if n1 != 0 && n1 == n2 {
+                        n = n1;
+                    }
+                }
+                match n {
+                    1 => 1,
+                    2 => 2,
+                    3 => 3,
+                    _ => 0,
+                }
             } else {
                 0
             }
         };
         let mut by_shader: BTreeMap<(usize, u8), Vec<&ModelTriangle>> = BTreeMap::new();
         for t in &filtered_tris {
-            by_shader.entry((t.shader_index, scorpion_group(t))).or_default().push(t);
+            by_shader.entry((t.shader_index, part_group(t))).or_default().push(t);
         }
 
         let mut parts = Vec::new();
@@ -483,6 +534,7 @@ pub fn cook_shared_pack_with_extra(
             let extra_flag = match tgroup {
                 1 => PART_FLAG_TURRET,
                 2 => PART_FLAG_CANNON,
+                3 => PART_FLAG_TURRET | PART_FLAG_CANNON,
                 _ => 0,
             };
             let split = split_tris_by_max_bones(&tris, MAX_GE_BONES_PER_PART);
@@ -658,7 +710,7 @@ pub fn cook_shared_pack_with_extra(
             };
             let mut lod1_by_sh: BTreeMap<(usize, u8), Vec<&ModelTriangle>> = BTreeMap::new();
             for t in &simp_tris {
-                lod1_by_sh.entry((t.shader_index, scorpion_group(t))).or_default().push(t);
+                lod1_by_sh.entry((t.shader_index, part_group(t))).or_default().push(t);
             }
             let mut lod1_parts: Vec<PackModelPart> = Vec::new();
             for ((sh_idx, tgroup), tris_list) in lod1_by_sh {
@@ -667,6 +719,7 @@ pub fn cook_shared_pack_with_extra(
                 let l1_extra_flag = match tgroup {
                     1 => PART_FLAG_TURRET,
                     2 => PART_FLAG_CANNON,
+                    3 => PART_FLAG_TURRET | PART_FLAG_CANNON,
                     _ => 0,
                 };
                 let subparts = if is_skinned {

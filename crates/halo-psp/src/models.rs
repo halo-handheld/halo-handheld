@@ -1691,6 +1691,342 @@ pub struct SharedAssets {
     slab_cap: usize,
 }
 
+const BANSHEE_TRAIL_LEN: usize = 18;
+
+#[derive(Clone, Copy)]
+struct BansheeFxSlot {
+    canopy: f32,
+    initialized: bool,
+    count: u8,
+    head: u8,
+    last_tick: u32,
+    left: [[f32; 3]; BANSHEE_TRAIL_LEN],
+    right: [[f32; 3]; BANSHEE_TRAIL_LEN],
+    width: [f32; BANSHEE_TRAIL_LEN],
+}
+
+impl BansheeFxSlot {
+    const ZERO: Self = Self {
+        canopy: 0.0,
+        initialized: false,
+        count: 0,
+        head: 0,
+        last_tick: 0,
+        left: [[0.0; 3]; BANSHEE_TRAIL_LEN],
+        right: [[0.0; 3]; BANSHEE_TRAIL_LEN],
+        width: [0.0; BANSHEE_TRAIL_LEN],
+    };
+}
+
+/// Zero-init `.bss` per-slot Banshee canopy animation & twin wingtip contrail ring buffers (zero binary bloat).
+static mut BANSHEE_FX: [BansheeFxSlot; halo_sim::vehicle::MAX_VEHICLES] =
+    [BansheeFxSlot::ZERO; halo_sim::vehicle::MAX_VEHICLES];
+
+unsafe fn update_banshee_fx_state(world: &World) {
+    let tick = world.tick_count;
+    for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
+        let v = &world.vehicles[vi];
+        let st = &mut BANSHEE_FX[vi];
+        if !v.active || v.kind != halo_sim::vehicle::VehicleKind::Banshee {
+            st.initialized = false;
+            st.count = 0;
+            st.canopy = 0.0;
+            continue;
+        }
+        if !st.initialized {
+            st.initialized = true;
+            st.canopy = if v.seats[0] >= 0 { 1.0 } else { 0.0 };
+            st.count = 0;
+            st.head = 0;
+            st.last_tick = tick;
+            // Seed initial wingtip anchor so first flight tick emits a trail immediately
+            let lt = v.local_to_world([0.034, 1.120, 0.099]);
+            let rt = v.local_to_world([0.034, -1.120, 0.099]);
+            st.left[0] = lt;
+            st.right[0] = rt;
+            st.width[0] = 0.068;
+            st.count = 1;
+            continue;
+        }
+        if tick == st.last_tick {
+            continue;
+        }
+        let dt_ticks = tick.wrapping_sub(st.last_tick).min(4) as f32;
+        st.last_tick = tick;
+        // Exact retail `banshee.antr` `stand closing` / `stand opening` (22 frames = 0.73s)
+        if v.seats[0] >= 0 {
+            st.canopy = (st.canopy + 0.0455 * dt_ticks).min(1.0);
+        } else {
+            st.canopy = (st.canopy - 0.0455 * dt_ticks).max(0.0);
+        }
+        let lt = v.local_to_world([0.034, 1.120, 0.099]);
+        let rt = v.local_to_world([0.034, -1.120, 0.099]);
+        if st.count > 0 {
+            let prev = st.left[st.head as usize];
+            let dx = lt[0] - prev[0];
+            let dy = lt[1] - prev[1];
+            let dz = lt[2] - prev[2];
+            if dx * dx + dy * dy + dz * dz > 25.0 {
+                st.count = 0;
+            }
+        }
+        let spd = v.speed_wu();
+        if spd > 0.85 || v.seats[0] >= 0 {
+            let nh = ((st.head as usize + 1) % BANSHEE_TRAIL_LEN) as u8;
+            st.head = nh;
+            st.left[nh as usize] = lt;
+            st.right[nh as usize] = rt;
+            st.width[nh as usize] = 0.058 + (spd / 9.5).clamp(0.0, 1.0) * 0.070;
+            if (st.count as usize) < BANSHEE_TRAIL_LEN {
+                st.count += 1;
+            }
+        } else if st.count > 0 {
+            st.count -= 1;
+        }
+    }
+}
+
+/// Draw retail Halo CE Banshee additive wingtip glows, under-hull antigravity exhaust bloom,
+/// moving canopy cockpit beacon, and continuous twin luminous wingtip contrail ribbons!
+unsafe fn draw_banshee_glows_and_trails(
+    world: &World,
+    cam_pos: [f32; 3],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+    fog_abgr: u32,
+) -> u32 {
+    let mut any_banshee = false;
+    for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
+        let v = &world.vehicles[vi];
+        if v.active && v.kind == halo_sim::vehicle::VehicleKind::Banshee {
+            any_banshee = true;
+            break;
+        }
+    }
+    if !any_banshee {
+        return 0;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BanFxVert {
+        u: f32,
+        v: f32,
+        color: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    }
+
+    ensure_shield_plasma_textures();
+    sys::sceGuDisable(GuState::Lighting);
+    sys::sceGuLightMode(LightMode::SingleColor);
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
+    sys::sceGuTexFilter(TextureFilter::Linear, TextureFilter::Linear);
+    sys::sceGuTexWrap(GuTexWrapMode::Clamp, GuTexWrapMode::Clamp);
+    sys::sceGuTexFunc(TextureEffect::Modulate, TextureColorComponent::Rgba);
+    sys::sceGuTexScale(1.0, 1.0);
+    sys::sceGuTexOffset(0.0, 0.0);
+    sys::sceGuTexImage(MipmapLevel::None, 32, 32, 32, particle_glow_ptr());
+    sys::sceGuTexFlush();
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Dither);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+    sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
+    sys::sceGuDepthMask(1);
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+
+    let mut tris = 0u32;
+    let pulse = 0.88 + 0.12 * psp_math::sin_cos_approx(world.tick_count as f32 * 0.42).0;
+
+    for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
+        let v = &world.vehicles[vi];
+        if !v.active || v.kind != halo_sim::vehicle::VehicleKind::Banshee {
+            continue;
+        }
+        let dx = v.pos[0] - cam_pos[0];
+        let dy = v.pos[1] - cam_pos[1];
+        let dz = v.pos[2] - cam_pos[2];
+        if dx * dx + dy * dy + dz * dz > 120.0 * 120.0 {
+            continue;
+        }
+
+        let st = &BANSHEE_FX[vi];
+        let piloted = v.seats[0] >= 0;
+        let rpm = if piloted {
+            v.engine_rpm.max(0.38)
+        } else {
+            v.engine_rpm.clamp(0.0, 0.25)
+        };
+        let boost_f = ((v.speed_wu() - 5.2) / 4.2).clamp(0.0, 1.0);
+
+        // 1. Wingtip pod thruster glows (`winglight back` + `winglight front`), engine bloom, and canopy beacon.
+        // Parked unoccupied Banshees show a subtle idle purple-cyan shimmer; piloting fires up full blazing thrusters!
+        let idle_s = if piloted { 1.0f32 } else { 0.42f32 };
+        let wing_r_out = (0.20 + 0.24 * rpm + 0.16 * boost_f) * pulse * idle_s;
+        let wing_r_in = (0.10 + 0.12 * rpm + 0.09 * boost_f) * pulse * idle_s;
+        let eng_r_out = if piloted { (0.28 + 0.28 * rpm + 0.20 * boost_f) * pulse } else { 0.11 * pulse };
+        let eng_r_in = if piloted { (0.14 + 0.13 * rpm + 0.09 * boost_f) * pulse } else { 0.05 * pulse };
+        let alpha_scale = |col: u32, s: f32| -> u32 {
+            let a = ((((col >> 24) & 0xFF) as f32) * s).clamp(0.0, 255.0) as u32;
+            (a << 24) | (col & 0x00FF_FFFF)
+        };
+        let eng_a = if piloted { 1.0 } else { 0.35 };
+        // Rotate retail `cockpit light` `(0.217, 0, 0.895)` with `frame cab` around `(0.417, 0, 0.641)`
+        let (sc, cc) = psp_math::sin_cos_approx(-0.4625 * st.canopy);
+        let cl_dx = 0.217 - 0.417;
+        let cl_dz = 0.895 - 0.641;
+        let cab_local = [0.417 + cl_dx * cc + cl_dz * sc, 0.0, 0.641 - cl_dx * sc + cl_dz * cc];
+
+        let orbs: [([f32; 3], f32, u32); 9] = [
+            // Rear left & right wingtip thruster pods (violet halo + electric-cyan core)
+            (v.local_to_world([-0.135, 1.035, 0.099]), wing_r_out, alpha_scale(0xCCFF_44CC, if piloted { 1.0 } else { 0.55 })),
+            (v.local_to_world([-0.135, 1.035, 0.099]), wing_r_in, alpha_scale(0xF6FF_E860, if piloted { 1.0 } else { 0.60 })),
+            (v.local_to_world([-0.135, -1.035, 0.099]), wing_r_out, alpha_scale(0xCCFF_44CC, if piloted { 1.0 } else { 0.55 })),
+            (v.local_to_world([-0.135, -1.035, 0.099]), wing_r_in, alpha_scale(0xF6FF_E860, if piloted { 1.0 } else { 0.60 })),
+            // Front wingtip running lights
+            (v.local_to_world([0.213, 1.041, 0.099]), (0.11 + 0.08 * rpm) * pulse * idle_s, alpha_scale(0xDCFF_D458, if piloted { 1.0 } else { 0.55 })),
+            (v.local_to_world([0.213, -1.041, 0.099]), (0.11 + 0.08 * rpm) * pulse * idle_s, alpha_scale(0xDCFF_D458, if piloted { 1.0 } else { 0.55 })),
+            // Rear fuselage antigravity engine core (magenta bloom + bright cyan-white center)
+            (v.local_to_world([-0.42, 0.0, 0.38]), eng_r_out, alpha_scale(0xD4FF_4ED0, eng_a)),
+            (v.local_to_world([-0.42, 0.0, 0.38]), eng_r_in, alpha_scale(0xF4FF_E878, eng_a)),
+            // Canopy cockpit beacon
+            (v.local_to_world(cab_local), 0.11 * pulse, 0xE0FF_F060),
+        ];
+
+        let gv = sys::sceGuGetMemory((orbs.len() * 6 * core::mem::size_of::<BanFxVert>()) as i32)
+            as *mut BanFxVert;
+        if !gv.is_null() {
+            for (oi, &(p, rad, col)) in orbs.iter().enumerate() {
+                let rx = cam_right[0] * rad;
+                let ry = cam_right[1] * rad;
+                let rz = cam_right[2] * rad;
+                let ux = cam_up[0] * rad;
+                let uy = cam_up[1] * rad;
+                let uz = cam_up[2] * rad;
+                let v0 = BanFxVert { u: 0.0, v: 0.0, color: col, x: p[0] - rx - ux, y: p[1] - ry - uy, z: p[2] - rz - uz };
+                let v1 = BanFxVert { u: 1.0, v: 0.0, color: col, x: p[0] + rx - ux, y: p[1] + ry - uy, z: p[2] + rz - uz };
+                let v2 = BanFxVert { u: 1.0, v: 1.0, color: col, x: p[0] + rx + ux, y: p[1] + ry + uy, z: p[2] + rz + uz };
+                let v3 = BanFxVert { u: 0.0, v: 1.0, color: col, x: p[0] - rx + ux, y: p[1] - ry + uy, z: p[2] - rz + uz };
+                let b = oi * 6;
+                *gv.add(b) = v0;
+                *gv.add(b + 1) = v1;
+                *gv.add(b + 2) = v2;
+                *gv.add(b + 3) = v0;
+                *gv.add(b + 4) = v2;
+                *gv.add(b + 5) = v3;
+            }
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                (orbs.len() * 6) as i32,
+                ptr::null_mut(),
+                gv as *const c_void,
+            );
+            tris += (orbs.len() * 2) as u32;
+        }
+
+        // 2. Twin continuous camera-aligned wingtip contrail ribbons (retail `banshee wingtip contrail`)!
+        let n = st.count as usize;
+        if n >= 2 {
+            let max_verts = (n - 1) * 12;
+            let rv = sys::sceGuGetMemory((max_verts * core::mem::size_of::<BanFxVert>()) as i32)
+                as *mut BanFxVert;
+            if !rv.is_null() {
+                let mut wi = 0usize;
+                let head = st.head as usize;
+                let trail_alpha = (0.45 + 0.55 * (v.speed_wu() / 4.5).clamp(0.0, 1.0)).clamp(0.45, 1.0);
+                for side_arr in [&st.left, &st.right] {
+                    let mut prev_top = [0.0f32; 3];
+                    let mut prev_bot = [0.0f32; 3];
+                    let mut prev_col = 0u32;
+                    let mut has_prev = false;
+                    for k in 0..n {
+                        let idx = (head + BANSHEE_TRAIL_LEN - k) % BANSHEE_TRAIL_LEN;
+                        let p = side_arr[idx];
+                        let age = (k as f32) / ((n - 1) as f32);
+                        let tang = if k == 0 {
+                            let idx_n = (head + BANSHEE_TRAIL_LEN - 1) % BANSHEE_TRAIL_LEN;
+                            let pn = side_arr[idx_n];
+                            [p[0] - pn[0], p[1] - pn[1], p[2] - pn[2]]
+                        } else {
+                            let idx_p = (head + BANSHEE_TRAIL_LEN - (k - 1)) % BANSHEE_TRAIL_LEN;
+                            let pp = side_arr[idx_p];
+                            [pp[0] - p[0], pp[1] - p[1], pp[2] - p[2]]
+                        };
+                        let tlen2 = tang[0] * tang[0] + tang[1] * tang[1] + tang[2] * tang[2];
+                        if tlen2 < 1e-6 {
+                            continue;
+                        }
+                        let to_c = [cam_pos[0] - p[0], cam_pos[1] - p[1], cam_pos[2] - p[2]];
+                        let sx = tang[1] * to_c[2] - tang[2] * to_c[1];
+                        let sy = tang[2] * to_c[0] - tang[0] * to_c[2];
+                        let sz = tang[0] * to_c[1] - tang[1] * to_c[0];
+                        let sl = psp_math::sqrtf_approx(sx * sx + sy * sy + sz * sz);
+                        let (nx, ny, nz) = if sl > 1e-4 {
+                            let inv = 1.0 / sl;
+                            (sx * inv, sy * inv, sz * inv)
+                        } else {
+                            (cam_up[0], cam_up[1], cam_up[2])
+                        };
+                        let hw = (st.width[idx] * 1.22) * (1.0 - 0.62 * age);
+                        let top = [p[0] + nx * hw, p[1] + ny * hw, p[2] + nz * hw];
+                        let bot = [p[0] - nx * hw, p[1] - ny * hw, p[2] - nz * hw];
+                        let inv_a = 1.0 - age;
+                        let a = (inv_a * (0.45 + 0.55 * inv_a) * 245.0 * trail_alpha).clamp(0.0, 255.0) as u32;
+                        let cr = (155.0 + 95.0 * (age * 1.8).min(1.0)).clamp(0.0, 255.0) as u32;
+                        let cg = (210.0 * (1.0 - age * 0.68)).clamp(0.0, 255.0) as u32;
+                        let cb = (255.0 * (1.0 - age * 0.10)).clamp(0.0, 255.0) as u32;
+                        let col = (a << 24) | (cb << 16) | (cg << 8) | cr;
+                        if has_prev && wi + 6 <= max_verts {
+                            let v0 = BanFxVert { u: 0.5, v: 0.0, color: prev_col, x: prev_bot[0], y: prev_bot[1], z: prev_bot[2] };
+                            let v1 = BanFxVert { u: 0.5, v: 1.0, color: prev_col, x: prev_top[0], y: prev_top[1], z: prev_top[2] };
+                            let v2 = BanFxVert { u: 0.5, v: 1.0, color: col, x: top[0], y: top[1], z: top[2] };
+                            let v3 = BanFxVert { u: 0.5, v: 0.0, color: col, x: bot[0], y: bot[1], z: bot[2] };
+                            *rv.add(wi) = v0;
+                            *rv.add(wi + 1) = v1;
+                            *rv.add(wi + 2) = v2;
+                            *rv.add(wi + 3) = v0;
+                            *rv.add(wi + 4) = v2;
+                            *rv.add(wi + 5) = v3;
+                            wi += 6;
+                        }
+                        prev_top = top;
+                        prev_bot = bot;
+                        prev_col = col;
+                        has_prev = true;
+                    }
+                }
+                if wi >= 3 {
+                    sys::sceGumDrawArray(
+                        GuPrimitive::Triangles,
+                        VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                        wi as i32,
+                        ptr::null_mut(),
+                        rv as *const c_void,
+                    );
+                    tris += (wi / 3) as u32;
+                }
+            }
+        }
+    }
+
+    // Strictly restore neutral GE state on exit (Real PSP-3000 Rule §1c!)
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+    sys::sceGuDepthMask(0);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::Dither);
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
+    sys::sceGuTexScale(32.0, 32.0);
+    sys::sceGuTexOffset(0.0, 0.0);
+    sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
+    tris
+}
+
 impl SharedAssets {
     /// Initialize `SharedAssets` backed by a caller-owned VRAM slab (`mission_vram` partition)
     /// so `SharedAssets` and BSP textures share the full 1,016 KB eDRAM pool dynamically!
@@ -2128,6 +2464,7 @@ impl SharedAssets {
     unsafe fn draw_model_env_map(
         &self,
         model: &PackModel,
+        want_turret_bits: Option<u32>,
         cam_right: [f32; 3],
         cam_up: [f32; 3],
         env_tint: u32,
@@ -2164,7 +2501,13 @@ impl SharedAssets {
         *tex_changes += 1;
 
         let mut tris = 0u32;
+        let tmask = pack_format::PART_FLAG_TURRET | pack_format::PART_FLAG_CANNON;
         for part in parts {
+            if let Some(want) = want_turret_bits {
+                if (part.flags & tmask) != want {
+                    continue;
+                }
+            }
             if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_NORMALS) == 0 {
                 continue;
             }
@@ -2214,6 +2557,8 @@ impl SharedAssets {
         let Some(hdr) = parse_shared_header(bytes) else { return 0 };
         let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
         let Some(parts) = model_parts(bytes, model) else { return 0 };
+        sys::sceGuTexScale(32.0, 32.0);
+        sys::sceGuTexOffset(0.0, 0.0);
         sys::sceGuDisable(GuState::Lighting);
         sys::sceGuLightMode(LightMode::SingleColor);
         let mut tris = 0u32;
@@ -2269,6 +2614,8 @@ impl SharedAssets {
         let Some(hdr) = parse_shared_header(bytes) else { return 0 };
         let textures = shared_textures(bytes, hdr).unwrap_or(&[]);
         let Some(parts) = model_parts(bytes, model) else { return 0 };
+        sys::sceGuTexScale(32.0, 32.0);
+        sys::sceGuTexOffset(0.0, 0.0);
         sys::sceGuDisable(GuState::Lighting);
         sys::sceGuLightMode(LightMode::SingleColor);
         let mut tris = 0u32;
@@ -2701,6 +3048,7 @@ impl SharedAssets {
         let scorpion_m = self.find_model(ModelId::Scorpion);
 
         // 0. Phase 6 + Wave 4: Draw active vehicles (Warthog, Ghost, Banshee, Scorpion, Dropships) + blob shadows!
+        update_banshee_fx_state(world);
         let mut veh_env_used = false;
         for (vi, v) in world.vehicles.iter().enumerate() {
             if !v.active {
@@ -2821,6 +3169,93 @@ impl SharedAssets {
                         &mut bound_tex,
                         tex_changes,
                     );
+                } else if v.kind == halo_sim::vehicle::VehicleKind::Banshee {
+                    // Authentic 4-pass articulated Covenant Banshee (hull + hinged canopy `frame cab` + ±30° dual tail rudders!)
+                    let vl = v.left();
+                    let m_ban = Mat4 {
+                        cols: [
+                            [v.forward[0], v.forward[1], v.forward[2], 0.0],
+                            [vl[0], vl[1], vl[2], 0.0],
+                            [v.up[0], v.up[1], v.up[2], 0.0],
+                            [v.pos[0], v.pos[1], v.pos[2], 1.0],
+                        ],
+                    };
+                    let psp_m = mat4_to_psp_m(m_ban);
+                    let use_l1 = vlod > 0 && m.lod1_part_count > 0;
+                    let do_env = !use_l1 && vd2 <= 28.0 * 28.0;
+                    let ban_env_tint = 0x0062_365C; // Iridescent Covenant royal-violet metallic sheen!
+
+                    // Pass 1: Main hull + sweeping gull wings (`frame hull`)
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    tris += self.draw_model_filtered(m, use_l1, Some(0), &mut bound_tex, tex_changes);
+                    if do_env {
+                        tris += self.draw_model_env_map(
+                            m, Some(0), cam_right, cam_up, ban_env_tint, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
+                        );
+                    }
+
+                    // Pass 2: Hinged canopy hatch (`frame cab`) smoothly closing `-26.5°` over pilot (`banshee.antr`)
+                    let canopy_ang = -0.4625 * BANSHEE_FX[vi].canopy;
+                    let piv_cab = ScePspFVector3 { x: 0.417, y: 0.0, z: 0.641 };
+                    let piv_cab_inv = ScePspFVector3 { x: -0.417, y: 0.0, z: -0.641 };
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    sys::sceGumTranslate(&piv_cab);
+                    sys::sceGumRotateY(canopy_ang);
+                    sys::sceGumTranslate(&piv_cab_inv);
+                    let cab_tris = self.draw_model_filtered(
+                        m,
+                        use_l1,
+                        Some(pack_format::PART_FLAG_TURRET),
+                        &mut bound_tex,
+                        tex_changes,
+                    );
+                    tris += cab_tris;
+                    if do_env && cab_tris > 0 {
+                        tris += self.draw_model_env_map(
+                            m,
+                            Some(pack_format::PART_FLAG_TURRET),
+                            cam_right,
+                            cam_up,
+                            ban_env_tint,
+                            fog_abgr,
+                            dyn_lights,
+                            &mut bound_tex,
+                            tex_changes,
+                        );
+                    }
+
+                    // Pass 3 & 4: Dynamic ±30° vertical steering tail rudders (`frame left/right rudder`)
+                    let rudder_ang = v.steer_angle.clamp(-0.5236, 0.5236);
+                    let piv_lr = ScePspFVector3 { x: -0.621, y: 0.239, z: 0.682 };
+                    let piv_lr_inv = ScePspFVector3 { x: 0.621, y: -0.239, z: -0.682 };
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    sys::sceGumTranslate(&piv_lr);
+                    sys::sceGumRotateZ(rudder_ang);
+                    sys::sceGumTranslate(&piv_lr_inv);
+                    tris += self.draw_model_filtered(
+                        m,
+                        use_l1,
+                        Some(pack_format::PART_FLAG_CANNON),
+                        &mut bound_tex,
+                        tex_changes,
+                    );
+                    let piv_rr = ScePspFVector3 { x: -0.621, y: -0.241, z: 0.682 };
+                    let piv_rr_inv = ScePspFVector3 { x: 0.621, y: 0.241, z: -0.682 };
+                    sys::sceGumMatrixMode(MatrixMode::Model);
+                    sys::sceGumLoadMatrix(&psp_m);
+                    sys::sceGumTranslate(&piv_rr);
+                    sys::sceGumRotateZ(rudder_ang);
+                    sys::sceGumTranslate(&piv_rr_inv);
+                    tris += self.draw_model_filtered(
+                        m,
+                        use_l1,
+                        Some(pack_format::PART_FLAG_TURRET | pack_format::PART_FLAG_CANNON),
+                        &mut bound_tex,
+                        tex_changes,
+                    );
                 } else if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
                     let vl = v.left();
                     if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
@@ -2846,7 +3281,7 @@ impl SharedAssets {
                             if !veh_env_used && vd2 <= 12.0 * 12.0 {
                                 veh_env_used = true;
                                 tris += self.draw_model_env_map(
-                                    m, cam_right, cam_up, 0x0024_2822, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
+                                    m, None, cam_right, cam_up, 0x0024_2822, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
                                 );
                             }
                         }
@@ -2871,7 +3306,7 @@ impl SharedAssets {
                             veh_env_used = true;
                             let v_env_tint = if v.model_id() == 16 { 0x0046_2438 } else { 0x0040_2838 };
                             tris += self.draw_model_env_map(
-                                m, cam_right, cam_up, v_env_tint, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
+                                m, None, cam_right, cam_up, v_env_tint, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
                             );
                         }
                     }
@@ -3265,7 +3700,7 @@ impl SharedAssets {
                         let (drop, fwd_shift, lean_y) = match (v.kind, seat) {
                             (halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => (0.42f32, 0.0f32, 0.14f32),
                             (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => (0.12f32, 0.0f32, 0.14f32),
-                            (halo_sim::vehicle::VehicleKind::Banshee, _) => (0.04f32, -0.22f32, 1.05f32),
+                            (halo_sim::vehicle::VehicleKind::Banshee, _) => (0.14f32, 0.04f32, 1.24f32),
                             _ => (0.18f32, 0.0f32, 0.14f32),
                         };
                         let sx = bpos[0] + v.forward[0] * fwd_shift - v.up[0] * drop;
@@ -4517,6 +4952,9 @@ impl SharedAssets {
                 sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
             }
         }
+
+        // 2e. Banshee wingtip thruster glows, canopy beacon, engine core bloom & continuous wingtip contrails!
+        tris += draw_banshee_glows_and_trails(world, cam_pos, cam_right, cam_up, fog_abgr);
 
         // 3. Step 3.10 + V7: Particles (velocity-stretched ricochet spark streaks, soft glow puffs + rocket/needle aura!)
         let mut p_cnt = 0usize;

@@ -2744,6 +2744,9 @@ impl World {
             v.yaw = wrap_angle(v.yaw + ydiff.clamp(-0.095, 0.095));
             v.pitch += (want_pitch - v.pitch) * 0.18;
             target_roll = (-cv.move_right * 0.36 - ydiff.clamp(-0.6, 0.6) * 0.65).clamp(-0.48, 0.48);
+            // Sync retail `vehicle steering` (±30° dual tail rudders) through existing `steer_angle` wire field!
+            let want_rudder = (-cv.move_right * 0.65 - ydiff.clamp(-0.6, 0.6) * 0.95).clamp(-1.0, 1.0) * WARTHOG_MAX_TURN_RAD;
+            v.steer_angle += (want_rudder - v.steer_angle) * 0.28;
 
             let (sy, cy) = sim_sin_cos(v.yaw);
             let (sp, cp) = sim_sin_cos(v.pitch);
@@ -2781,9 +2784,12 @@ impl World {
             let spd = v.speed_wu();
             let target_rpm = (0.30 + (spd / 9.5).clamp(0.0, 1.0) * 0.70).clamp(0.28, 1.0);
             v.engine_rpm += (target_rpm - v.engine_rpm) * 0.18;
-            if cv.jump && (self.tick_count & 1) == 0 {
-                let tail = [v.pos[0] - dir[0] * 1.1, v.pos[1] - dir[1] * 1.1, v.pos[2] + 0.35 - dir[2] * 0.8];
-                self.spawn_particle(tail, [-dir[0] * 2.0, -dir[1] * 2.0, 0.1], 0xE0FF_60D8, 0.14, 7);
+            // Retail `antigravity particles`: luminous violet-cyan thruster wisps trailing rear engine & boost!
+            if (cv.jump && (self.tick_count & 1) == 0) || (spd > 3.2 && (self.tick_count % 3) == 0) {
+                let tail = [v.pos[0] - dir[0] * 0.85, v.pos[1] - dir[1] * 0.85, v.pos[2] + 0.36 - dir[2] * 0.65];
+                let col_p = if cv.jump { 0xF0FF_88E8 } else { 0xC8FF_60D4 };
+                let sz = if cv.jump { 0.16 } else { 0.10 };
+                self.spawn_particle(tail, [-dir[0] * 2.2, -dir[1] * 2.2, 0.08], col_p, sz, if cv.jump { 9 } else { 6 });
             }
 
             // Primary Fire (`[R]`): Twin rapid-fire wingtip Plasma Cannons!
@@ -2852,6 +2858,7 @@ impl World {
             v.vel[0] *= 0.85;
             v.vel[1] *= 0.85;
             v.pitch *= 0.86;
+            v.steer_angle *= 0.80;
             v.engine_rpm = (v.engine_rpm - 0.05).max(0.0);
             if !v.on_ground {
                 v.vel[2] += GRAVITY * DT;
