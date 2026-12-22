@@ -136,19 +136,32 @@ def check_tools_detail(need_eboot: bool) -> dict:
     rust_ok = shutil.which("cargo") is not None and shutil.which("rustc") is not None
     cargo_psp_ok = shutil.which("cargo-psp") is not None
     pspdev_ok = shutil.which("mksfo") is not None and shutil.which("pack-pbp") is not None
-    missing = core.check_tools(need_eboot=need_eboot)
+    prebuilt = core.auto_find_eboot() if need_eboot else None
+    need_compile = need_eboot and prebuilt is None
+    missing = core.check_tools(need_eboot=need_compile)
+    tools = [
+        {"name": "Rust (cargo / rustc)", "ok": rust_ok, "required": True, "fix": "https://rustup.rs"},
+    ]
+    if prebuilt is not None:
+        tools.append({
+            "name": f"Prebuilt EBOOT ({prebuilt.name})",
+            "ok": True,
+            "required": True,
+            "fix": "",
+        })
+    tools.extend([
+        {"name": "cargo-psp", "ok": cargo_psp_ok, "required": need_compile, "fix": "cargo install cargo-psp"},
+        {
+            "name": "PSPDEV (mksfo / pack-pbp)",
+            "ok": pspdev_ok,
+            "required": need_compile,
+            "fix": "https://pspdev.github.io/installation.html",
+        },
+    ])
     return {
         "ok": len(missing) == 0,
-        "tools": [
-            {"name": "Rust (cargo / rustc)", "ok": rust_ok, "required": True, "fix": "https://rustup.rs"},
-            {"name": "cargo-psp", "ok": cargo_psp_ok, "required": need_eboot, "fix": "cargo install cargo-psp"},
-            {
-                "name": "PSPDEV (mksfo / pack-pbp)",
-                "ok": pspdev_ok,
-                "required": need_eboot,
-                "fix": "https://pspdev.github.io/installation.html",
-            },
-        ],
+        "tools": tools,
+        "prebuilt_eboot": str(prebuilt) if prebuilt is not None else "",
         "missing_text": "\n\n".join(missing),
         "platform": platform.system(),
     }
@@ -255,11 +268,9 @@ def build_worker(
             maps_files[name] = found
 
         STATE.set_status("Building asset converter (halo-cook)...")
-        STATE.log("=== Building halo-cook (first build takes a few minutes) ===")
-        run_step(["cargo", "build", "--release", "-p", "halo-cook"])
-        cook_bin = core.ROOT / "target" / "release" / "halo-cook"
-        if platform.system() == "Windows":
-            cook_bin = cook_bin.with_suffix(".exe")
+        STATE.log("=== Building halo-cook (isolated host build, skips rust-psp) ===")
+        cook_bin = core.build_halo_cook_isolated()
+        STATE.log(f"Ready: {cook_bin}")
 
         packs_dir = out_dir / "packs"
         ui_out = packs_dir / "ui"
@@ -298,15 +309,22 @@ def build_worker(
                 run_step([str(cook_bin), str(maps_files[name]), "--scripts", "--out", str(m_out)])
 
         if not packs_only:
-            STATE.set_status("Building PSP game file (EBOOT.PBP)...")
-            STATE.log("\n=== Building EBOOT.PBP ===")
-            run_step([str(core.ROOT / "tools" / "build-eboot.sh")])
-            built = core.ROOT / "target" / "mipsel-sony-psp" / "release" / "EBOOT.PBP"
-            if not built.is_file():
-                raise RuntimeError(f"Expected EBOOT.PBP at {built}, but it was not found.")
-            out_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(built, out_dir / "EBOOT.PBP")
-            STATE.log(f"Copied EBOOT.PBP -> {out_dir / 'EBOOT.PBP'}")
+            prebuilt = core.auto_find_eboot()
+            if prebuilt is not None:
+                STATE.set_status("Adding prebuilt EBOOT.PBP...")
+                STATE.log(f"\n=== Extracting/copying prebuilt EBOOT.PBP ({prebuilt.name}) ===")
+                dst = core.install_prebuilt_eboot(prebuilt, out_dir)
+                STATE.log(f"Copied prebuilt EBOOT.PBP -> {dst}")
+            else:
+                STATE.set_status("Building PSP game file (EBOOT.PBP)...")
+                STATE.log("\n=== Building EBOOT.PBP ===")
+                run_step([str(core.ROOT / "tools" / "build-eboot.sh")])
+                built = core.ROOT / "target" / "mipsel-sony-psp" / "release" / "EBOOT.PBP"
+                if not built.is_file():
+                    raise RuntimeError(f"Expected EBOOT.PBP at {built}, but it was not found.")
+                out_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(built, out_dir / "EBOOT.PBP")
+                STATE.log(f"Copied EBOOT.PBP -> {out_dir / 'EBOOT.PBP'}")
 
         if master_val:
             out_dir.mkdir(parents=True, exist_ok=True)
