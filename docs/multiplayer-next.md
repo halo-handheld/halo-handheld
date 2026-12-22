@@ -197,6 +197,17 @@ ALL             SLAYER          [X] JOIN LOBBY
 - [ ] **Banshee (`banshee`)** — Authoritative 3D flight physics, dual plasma cannons + fuel rod secondary, boost/pitch/roll controls, and `<=1,200 B` network sync on Blood Gulch.
 - [ ] **Scorpion Tank (`scorpion`)** — Authoritative tread drive, turret yaw/pitch aiming, main 90mm cannon + coaxial MG, passenger treads, and `<=1,200 B` network sync on Blood Gulch.
 
+#### Pre-Beta Reliability, Performance & Gameplay Hardening (Must-Haves)
+- [ ] **High-RTT & Packet-Loss Combat Verification (100–180 ms RTT, 2–5% loss):** Stress-test hitscan, projectiles, melee, and vehicle boarding/exit (`pair server-check` / `pair crossing-check` + WAN playtest) — zero rubberbanding or phantom hits.
+- [ ] **Mid-Match JIP, Disconnect & Multi-Round Rematch Stability:** Verify 5+ consecutive rounds across map rotations with JIP, disconnects, and bot-backfill handoffs — zero stuck loads, ghost seats, or lost carnage scores.
+- [ ] **Real-PSP Wi-Fi Reconnect & Cold-DNS Fallback:** Prove stale-link recovery, hotspot/router reconnects, and `master_cache.txt` fallback on physical PSP hardware.
+- [ ] **Snapshot MTU (`<= 1,200 B`) & Server Tick Headroom:** Keep worst-case 6-player snapshots within MTU as modes/vehicles expand, with zero server tick stalls (`< 33 ms`).
+- [ ] **Real PSP-3000 6-Player 30 FPS Frame Pacing:** Profile Blood Gulch & Chill Out with 6 Spartans (modular helmets + shoulders) + vehicles + explosions on real hardware (`<= 33.3 ms` CPU/GE, zero mid-frame VRAM stalls).
+- [ ] **Map-Reload Memory, VRAM & File-Handle Hygiene:** Verify zero RAM/VRAM fragmentation, zero leaked `ms0:`/`ef0:` handles (staying safely under the ~9-handle PSP ceiling), and zero FPU trap crashes across repeated map swaps.
+- [ ] **Spawn Safety & Anti-Spawn-Trap:** Audit spawn scoring on tight maps (Battle Creek, Chill Out, Hang 'Em High) to avoid spawning into active fire, blasts, or vehicles.
+- [ ] **Local vs Online Combat, Pickup & Vehicle Sync Parity:** Verify Active Camo/Overshield timers & visuals, Shotgun/Rocket/Sniper hit-reg, grenade stick/splash, and Warthog/Ghost gunner/passenger + rollover recovery match cleanly online and offline.
+- [ ] **AI Pathfinding & Zero-Wall-Clip Sanity:** Confirm `wall_crossings == 0`, zero ledge/ramp stalls across all MP maps, and fair finite-ammo bot behavior in Local Practice and `--bot-backfill`.
+
 #### Release Sequence
 1. **Closed Alpha (`ALPHA 1.1.0` → `ALPHA 1.2.0`):** Playtest `ALPHA 1.2.0` (`SIMULATION_REVISION = 17`) locally on PPSSPP/PSP (Wave 1 QoL + Juice + authentic Halo CE audio), then tag/publish & deploy to US/EU servers once verified.
 2. **Beta Content & Hardening (Waves 2–4 + Remaining Gates):** Implement Wizard + Damnation, Slayer Presets, CTF/KotH, and Banshee/Scorpion as desired for `BETA 1.0.0`, and complete the 48–72h real-PSP soak test (`MP-3A.06`).
