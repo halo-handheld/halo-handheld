@@ -13,6 +13,17 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ## [Unreleased]
 
+### Bug fixes:
+
+### New features:
+
+### Improvements:
+
+---
+
+## [ALPHA 2.0.1] — 2026-12-22
+*Tag: `alpha-v2.0.1` | `SIMULATION_REVISION = 18` (wire-compatible)*
+
 ### New features:
 
 ### Improvements:
@@ -20,7 +31,6 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ### Bug fixes:
 - Decoupled the on-screen FPS/debug overlay from `debug_log.flag` (`crates/halo-psp/src/main.rs`; zero wire changes) so turning `DEBUG OVERLAY` OFF in Settings always hides the overlay cleanly even when `debug_log.flag` is present on the Memory Stick for CSV logging.
-
 ---
 
 ## [ALPHA 2.0.0] — 2026-12-22

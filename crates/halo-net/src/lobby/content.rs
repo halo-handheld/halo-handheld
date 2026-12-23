@@ -47,13 +47,18 @@ pub const GAME_VERSION: GameVersion = GameVersion {
     phase: ReleasePhase::Alpha,
     major: 2,
     minor: 0,
-    patch: 0,
+    patch: 1,
 };
 
 /// Minimum game version compatible with the current `SIMULATION_REVISION`.
 /// Non-breaking cuts bump only `GAME_VERSION`; breaking net/sim cuts bump
 /// `GAME_VERSION`, `MIN_COMPAT_VERSION`, and `SIMULATION_REVISION` together.
-pub const MIN_COMPAT_VERSION: GameVersion = GAME_VERSION;
+pub const MIN_COMPAT_VERSION: GameVersion = GameVersion {
+    phase: ReleasePhase::Alpha,
+    major: 2,
+    minor: 0,
+    patch: 0,
+};
 
 impl GameVersion {
     pub const fn to_wire(self) -> [u8; 4] {
