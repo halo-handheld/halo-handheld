@@ -156,6 +156,9 @@ def cmd_build(_args, destination=None):
     shutil.copy2(src, dst)
     h1, h2 = sha256(src), sha256(dst)
     assert h1 == h2, "SHA-256 mismatch after staging EBOOT.PBP!"
+    err_doc = os.path.join(REPO, "docs", "ERROR_CODES.txt")
+    if os.path.isfile(err_doc):
+        shutil.copy2(err_doc, os.path.join(destination or HALO_DIR, "ERROR_CODES.txt"))
     print(f"[build] OK EBOOT.PBP ({sz/1024:.0f} KB, MEMSIZE=1) SHA256={h1[:16]}... staged -> {dst}")
 
 def cmd_cook(args, destination=None):
