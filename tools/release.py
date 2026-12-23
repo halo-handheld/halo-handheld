@@ -37,7 +37,7 @@ DOCKERFILE = ROOT / "deploy" / "Dockerfile.server"
 GROUP_VARS = ROOT / "deploy" / "ansible" / "group_vars" / "all.yml"
 HOST_VARS_DIR = ROOT / "deploy" / "ansible" / "host_vars"
 
-SECTIONS = ("### Bug fixes:", "### New features:", "### Improvements:")
+SECTIONS = ("### New features:", "### Improvements:", "### Bug fixes:")
 
 # Ops/internal keywords that must NEVER appear in public GitHub or Discord release notes.
 PRIVATE_KEYWORDS = (

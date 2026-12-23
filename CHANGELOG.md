@@ -2,9 +2,9 @@
 
 Persistent cache of changes across version increments. Keep new work under **`## [Unreleased]`** using these exact sections:
 
-- `### Bug fixes:`
 - `### New features:`
 - `### Improvements:`
+- `### Bug fixes:`
 
 Roll `## [Unreleased]` into a stamped version section whenever cutting a release with `python3 tools/bump_version.py`.
 For **Discord / public announcements**, use the same 3-section template and omit all Ansible, deployment, monitoring/Grafana, VPS hostnames/IPs, internal paths, and other sensitive/infra-only info.
@@ -13,11 +13,11 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ## [Unreleased]
 
-### Bug fixes:
-
 ### New features:
 
 ### Improvements:
+
+### Bug fixes:
 
 ---
 
