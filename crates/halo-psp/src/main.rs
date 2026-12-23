@@ -5139,10 +5139,10 @@ unsafe fn psp_main_inner() {
         let cpu_list_ms = us_to_ms(elapsed_us(t_list_start, t_list_end));
         let arena_hw_kb = boot_mem.mission_arena.high_water_kb();
 
-        let debug_overlay_on = controls_cfg.debug_overlay || debug_log_flag || show_debug_overlay;
+        let debug_overlay_on = controls_cfg.debug_overlay || show_debug_overlay;
         let fps_est = if last_vblanks > 0 { 60.0f32 / (last_vblanks as f32) } else { 30.0f32 };
         let pstats = persist::end_frame();
-        if debug_overlay_on {
+        if debug_overlay_on || debug_log_flag {
             let active_bipeds_cnt = world.bipeds.iter().filter(|b| b.active && b.health > 0.0).count();
             use core::fmt::Write;
             let w_short = match sim_w.kind {
@@ -5155,7 +5155,7 @@ unsafe fn psp_main_inner() {
                 WeaponKind::RocketLauncher => "RL",
                 WeaponKind::Shotgun => "SG",
             };
-            if !menu.is_open() && !trailer_hide_hud {
+            if debug_overlay_on && !menu.is_open() && !trailer_hide_hud {
                 let is_mp_dbg = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);
                 let dbg_x1 = if is_mp_dbg { 302 } else { 366 };
                 draw_debug_banner_bg(102, 0, dbg_x1, 19, 0xC008_1018);

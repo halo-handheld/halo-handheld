@@ -16,8 +16,10 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ### New features:
 
 ### Improvements:
+- Increased combat vehicle durability across Local Practice and Online Multiplayer (`halo-sim/src/vehicle.rs`; zero wire changes, fits `ArenaVehicle::health` `u8 * 2.0 <= 510`): raised max HP (`Banshee 150→240`, `Ghost 230→340`, `Warthog 320→450`, `Scorpion 480→510`) and hardened small-arms/explosive armor scaling (`Banshee 0.45×/0.90×`, `Ghost 0.35×/0.85×`, `Warthog 0.25×/0.72×`, `Scorpion 0.12×/0.48×`).
 
 ### Bug fixes:
+- Decoupled the on-screen FPS/debug overlay from `debug_log.flag` (`crates/halo-psp/src/main.rs`; zero wire changes) so turning `DEBUG OVERLAY` OFF in Settings always hides the overlay cleanly even when `debug_log.flag` is present on the Memory Stick for CSV logging.
 
 ---
 

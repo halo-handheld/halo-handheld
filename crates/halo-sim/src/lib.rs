@@ -15009,11 +15009,11 @@ mod tier2_opence_parity_tests {
         use pack_format::SoundId;
         use vehicle::VehicleKind;
 
-        // 1. Halo CE health parity & destructible flags (fits u8 * 2.0 <= 510 wire field cleanly!)
-        assert_eq!(VehicleKind::Banshee.max_health(), 150.0);
-        assert_eq!(VehicleKind::Ghost.max_health(), 230.0);
-        assert_eq!(VehicleKind::Warthog.max_health(), 320.0);
-        assert_eq!(VehicleKind::Scorpion.max_health(), 480.0);
+        // 1. Durable vehicle health & destructible flags (fits u8 * 2.0 <= 510 wire field cleanly!)
+        assert_eq!(VehicleKind::Banshee.max_health(), 240.0);
+        assert_eq!(VehicleKind::Ghost.max_health(), 340.0);
+        assert_eq!(VehicleKind::Warthog.max_health(), 450.0);
+        assert_eq!(VehicleKind::Scorpion.max_health(), 510.0);
         assert!(VehicleKind::Banshee.is_destructible());
         assert!(VehicleKind::Ghost.is_destructible());
         assert!(VehicleKind::Warthog.is_destructible());
@@ -15028,7 +15028,7 @@ mod tier2_opence_parity_tests {
         w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
         w.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
         let vi_hog = w.spawn_vehicle(VehicleKind::Warthog, [8.0, 0.0, 0.0], 0.0).unwrap();
-        assert_eq!(w.vehicles[vi_hog].health, 320.0);
+        assert_eq!(w.vehicles[vi_hog].health, 450.0);
         w.bipeds[0].pos = [0.0, 0.0, 0.0];
         w.bipeds[0].yaw = 0.0;
         w.bipeds[0].pitch = -0.04;
@@ -15036,7 +15036,7 @@ mod tier2_opence_parity_tests {
         w.bipeds[0].active_weapon = 0;
         w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
         assert!(
-            w.vehicles[vi_hog].health < 320.0,
+            w.vehicles[vi_hog].health < 450.0,
             "Hitscan Pistol fire must damage Warthog hull, got hp={}",
             w.vehicles[vi_hog].health
         );
@@ -15049,13 +15049,13 @@ mod tier2_opence_parity_tests {
             w.tick_controls_world(ControlValues::default(), col);
         }
         assert!(
-            w.vehicles[vi_hog].health < hp_before_sniper - 30.0,
-            "Sniper bullet must significantly damage Warthog hull (before={}, after={})",
+            w.vehicles[vi_hog].health < hp_before_sniper - 10.0,
+            "Sniper bullet must damage Warthog hull (before={}, after={})",
             hp_before_sniper,
             w.vehicles[vi_hog].health
         );
         // Smoke/sparks emit when hull < 55% HP
-        w.vehicles[vi_hog].health = 80.0; // 25% critical!
+        w.vehicles[vi_hog].health = 100.0; // ~22% critical!
         w.particles = [Particle::EMPTY; MAX_PARTICLES];
         for _ in 0..6 {
             w.tick_controls_world(ControlValues::default(), col);
@@ -15065,8 +15065,12 @@ mod tier2_opence_parity_tests {
             "Critically damaged vehicle (<28% HP) must emit smoke & fire sparks"
         );
 
-        // 3. Direct Rocket 1-shots Banshee (150), Ghost (230), Warthog (320) & kills seated occupants with kill credit!
-        for kind in [VehicleKind::Banshee, VehicleKind::Ghost, VehicleKind::Warthog] {
+        // 3. Direct Rockets: 1-shots Banshee (240 HP), 2-shots Ghost (340 HP) & Warthog (450 HP), killing occupants!
+        for (kind, rockets_needed) in [
+            (VehicleKind::Banshee, 1usize),
+            (VehicleKind::Ghost, 2usize),
+            (VehicleKind::Warthog, 2usize),
+        ] {
             let mut rw = World::new([0.0, 0.0, 0.0], 0.0);
             rw.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
             rw.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
@@ -15076,15 +15080,20 @@ mod tier2_opence_parity_tests {
             rw.bipeds[0].pos = [0.0, 0.0, 0.0];
             rw.bipeds[0].yaw = 0.0;
             rw.bipeds[0].pitch = 0.0;
-            let _ = rw.spawn_projectile(ProjectileKind::Rocket, 0, [6.0, 0.0, 0.45], [14.5, 0.0, 0.0], 60);
             let mut saw_boom = false;
-            for _ in 0..20 {
-                rw.tick_controls_world(ControlValues::default(), col);
-                if rw.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::FragExplode) {
-                    saw_boom = true;
+            for shot in 0..rockets_needed {
+                let _ = rw.spawn_projectile(ProjectileKind::Rocket, 0, [6.0, 0.0, 0.45], [14.5, 0.0, 0.0], 60);
+                for _ in 0..20 {
+                    rw.tick_controls_world(ControlValues::default(), col);
+                    if rw.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::FragExplode) {
+                        saw_boom = true;
+                    }
+                }
+                if shot + 1 < rockets_needed {
+                    assert!(rw.vehicles[vi].active, "{:?} must survive {} direct Rocket(s)!", kind, shot + 1);
                 }
             }
-            assert!(!rw.vehicles[vi].active, "{:?} must be destroyed by 1 direct Rocket!", kind);
+            assert!(!rw.vehicles[vi].active, "{:?} must be destroyed after {} direct Rocket(s)!", kind, rockets_needed);
             assert!(saw_boom, "{:?} destruction must emit explosion audio!", kind);
             assert!(
                 rw.bipeds[occ].health <= 0.0,
@@ -15105,37 +15114,39 @@ mod tier2_opence_parity_tests {
             );
         }
 
-        // 4. Scorpion (480 HP) survives 1 direct Rocket (~140 HP, smoking) and explodes on the 2nd Rocket,
-        //    then respawns cleanly at spawn_pos with full 480 HP after 20s (600 ticks)!
+        // 4. Scorpion (510 HP, 0.48x explosive) survives 3 direct Rockets and explodes on the 4th,
+        //    then respawns cleanly at spawn_pos with full 510 HP after 20s (600 ticks)!
         let mut sw = World::new([0.0, 0.0, 0.0], 0.0);
         sw.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
         sw.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
         let vi_tank = sw.spawn_vehicle(VehicleKind::Scorpion, [12.0, 0.0, 0.0], 0.0).unwrap();
-        let _ = sw.spawn_projectile(ProjectileKind::Rocket, 0, [8.0, 0.0, 0.55], [14.5, 0.0, 0.0], 60);
-        for _ in 0..20 {
-            sw.tick_controls_world(ControlValues::default(), col);
+        for shot in 0..3 {
+            let _ = sw.spawn_projectile(ProjectileKind::Rocket, 0, [8.0, 0.0, 0.55], [14.5, 0.0, 0.0], 60);
+            for _ in 0..20 {
+                sw.tick_controls_world(ControlValues::default(), col);
+            }
+            assert!(sw.vehicles[vi_tank].active, "Scorpion (510 HP) must survive {} direct Rocket(s)!", shot + 1);
         }
-        assert!(sw.vehicles[vi_tank].active, "Scorpion (480 HP) must survive 1 direct Rocket!");
         assert!(
-            sw.vehicles[vi_tank].health > 100.0 && sw.vehicles[vi_tank].health < 200.0,
-            "Scorpion after 1 direct Rocket should be ~140 HP, got {}",
+            sw.vehicles[vi_tank].health > 5.0 && sw.vehicles[vi_tank].health < 100.0,
+            "Scorpion after 3 direct Rockets should be critically damaged, got {}",
             sw.vehicles[vi_tank].health
         );
         let _ = sw.spawn_projectile(ProjectileKind::Rocket, 0, [8.0, 0.0, 0.55], [14.5, 0.0, 0.0], 60);
         for _ in 0..20 {
             sw.tick_controls_world(ControlValues::default(), col);
         }
-        assert!(!sw.vehicles[vi_tank].active, "Scorpion must explode on the 2nd direct Rocket!");
+        assert!(!sw.vehicles[vi_tank].active, "Scorpion must explode on the 4th direct Rocket!");
         assert!(sw.vehicles[vi_tank].respawn_ticks > 0);
-        // Advance 610 ticks -> Scorpion respawns cleanly at original spawn_pos with full 480 HP!
+        // Advance 610 ticks -> Scorpion respawns cleanly at original spawn_pos with full 510 HP!
         for _ in 0..610 {
             sw.tick_controls_world(ControlValues::default(), col);
         }
         assert!(sw.vehicles[vi_tank].active, "Destroyed MP Scorpion must respawn after 20s!");
-        assert_eq!(sw.vehicles[vi_tank].health, 480.0);
+        assert_eq!(sw.vehicles[vi_tank].health, 510.0);
         assert!((sw.vehicles[vi_tank].pos[0] - 12.0).abs() < 0.25);
 
-        // 5. Plasma Grenade sticks to a moving Ghost, rides along with it, and destroys it on detonation!
+        // 5. Plasma Grenade sticks to a moving Ghost, rides along with it, heavily damages it, and a 2nd destroys it!
         let mut pw = World::new([0.0, 0.0, 0.0], 0.0);
         pw.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
         let vi_ghost = pw.spawn_vehicle(VehicleKind::Ghost, [6.0, 0.0, 0.36], 0.0).unwrap();
@@ -15151,7 +15162,13 @@ mod tier2_opence_parity_tests {
             }
         }
         assert!(stuck_to_ghost, "Plasma Grenade must stick onto moving Ghost chassis!");
-        assert!(!pw.vehicles[vi_ghost].active, "Stuck Plasma Grenade (260 dmg) must destroy Ghost (230 HP)!");
+        assert!(pw.vehicles[vi_ghost].active && pw.vehicles[vi_ghost].health < 160.0, "1 stuck Plasma Grenade must heavily damage Ghost (340 HP), got {}", pw.vehicles[vi_ghost].health);
+        let gp = pw.vehicles[vi_ghost].pos;
+        let _ = pw.spawn_projectile(ProjectileKind::PlasmaGrenade, 0, [gp[0] - 1.2, gp[1], gp[2] + 0.15], [6.0, 0.0, 0.3], 60);
+        for _ in 0..80 {
+            pw.tick_controls_world(ControlValues::default(), col);
+        }
+        assert!(!pw.vehicles[vi_ghost].active, "2nd stuck Plasma Grenade must destroy Ghost (340 HP)!");
 
         // 6. Campaign Dropships stay indestructible; Online guest restore_arena_vehicles plays explosion FX on destroy!
         let mut cw = World::new([0.0, 0.0, 0.0], 0.0);

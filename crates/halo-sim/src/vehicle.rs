@@ -24,18 +24,18 @@ pub enum VehicleKind {
 }
 
 impl VehicleKind {
-    /// Retail Halo CE vehicle hull+shield vitality (fits `ArenaVehicle::health` `u8 * 2.0 <= 510` with zero wire changes):
-    /// - `Banshee`: `150.0` (exact retail Xbox `a30`/`b30`/`b40` `vehicles\banshee\banshee.coll`: `100` body + `50` shield)
-    /// - `Ghost`: `230.0` (exact retail Xbox `b30`/`b40` `vehicles\ghost\ghost.coll`: `160` body + `70` shield)
-    /// - `Warthog`: `320.0` (1 direct Rocket / 2 close Grenades / sustained fire; near-miss rocket splash flips at smoking HP)
-    /// - `Scorpion`: `480.0` (2 direct Rockets / 2 Scorpion 90mm shells / 2 Plasma Grenades)
+    /// Durable Halo CE vehicle hull+shield vitality (fits `ArenaVehicle::health` `u8 * 2.0 <= 510` with zero wire changes):
+    /// - `Banshee`: `240.0` (1 direct Rocket destroys; resists sustained small-arms fire)
+    /// - `Ghost`: `340.0` (2 direct Rockets or 2 Plasma sticks; 1 stick leaves critical smoking HP)
+    /// - `Warthog`: `450.0` (2 direct Rockets or 3 Plasma sticks; shrugs off light rifle fire)
+    /// - `Scorpion`: `510.0` (4 direct Rockets or 5 Plasma sticks; true main battle tank)
     #[inline]
     pub const fn max_health(self) -> f32 {
         match self {
-            VehicleKind::Banshee => 150.0,
-            VehicleKind::Ghost => 230.0,
-            VehicleKind::Warthog => 320.0,
-            VehicleKind::Scorpion => 480.0,
+            VehicleKind::Banshee => 240.0,
+            VehicleKind::Ghost => 340.0,
+            VehicleKind::Warthog => 450.0,
+            VehicleKind::Scorpion => 510.0,
             VehicleKind::Pelican | VehicleKind::CovenantDropship => 600.0,
         }
     }
@@ -656,15 +656,22 @@ impl World {
                 return false;
             }
         }
-        // Armor scaling: explosives/rockets/grenades/shells deal full 1.0x damage; small-arms deal scaled hull damage.
+        // Armor scaling: heavy vehicles resist small-arms fire strongly and absorb extra explosive splash
+        // so vehicles feel durable in MP firefights while still being destructible by rockets/grenades.
         let armor_scale = if is_explosive {
-            1.0
+            match v.kind {
+                VehicleKind::Scorpion => 0.48,
+                VehicleKind::Warthog => 0.72,
+                VehicleKind::Ghost => 0.85,
+                VehicleKind::Banshee => 0.90,
+                _ => 0.0,
+            }
         } else {
             match v.kind {
-                VehicleKind::Scorpion => 0.50,
-                VehicleKind::Warthog => 0.75,
-                VehicleKind::Ghost => 0.90,
-                VehicleKind::Banshee => 1.00,
+                VehicleKind::Scorpion => 0.12,
+                VehicleKind::Warthog => 0.25,
+                VehicleKind::Ghost => 0.35,
+                VehicleKind::Banshee => 0.45,
                 _ => 0.0,
             }
         };
