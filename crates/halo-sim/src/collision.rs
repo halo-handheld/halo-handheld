@@ -200,15 +200,16 @@ pub fn resolve_biped_collision(
                 let dist_sq = dot(diff, diff);
                 if dist_sq < r2 && dist_sq > 1e-10 {
                     let dist = sqrtf_approx(dist_sq);
-                    let up_n = if tri.normal[2] < 0.0 {
-                        [-tri.normal[0], -tri.normal[1], -tri.normal[2]]
-                    } else {
-                        tri.normal
-                    };
-                    // Feet sphere on a walkable floor/slope triangle while standing or falling:
-                    // NEVER shove the biped DOWN through a single-sided floor triangle!
+                    // In CW-wound retail Halo CE BSPs (`FrontFaceDirection::Clockwise`), `tri.normal`
+                    // points INTO the solid, so walkable floors have `tri.normal[2] <= -0.55` while
+                    // ceilings / overhanging rock banks have `tri.normal[2] >= +0.55`.
+                    // Only rescue feet upward on true floor/slope triangles (`tri.normal[2] <= -0.55`);
+                    // NEVER flip an overhang/ceiling normal into an upward elevator that shoves
+                    // crouching players or bots up through canyon walls!
                     let is_feet = z_off <= radius + 1e-3;
-                    let (n, pen) = if is_feet && up_n[2] >= 0.55 && vel[2] <= 0.1 && dot(diff, up_n) < 0.0 {
+                    let is_cw_floor = tri.normal[2] <= -0.55;
+                    let up_n = [-tri.normal[0], -tri.normal[1], -tri.normal[2]];
+                    let (n, pen) = if is_feet && is_cw_floor && vel[2] <= 0.1 && dot(diff, up_n) < 0.0 {
                         let signed_up = dot(sub(center, tri.v0), up_n);
                         (up_n, (radius - signed_up).clamp(0.0, radius * 2.0))
                     } else {
@@ -681,15 +682,16 @@ pub fn resolve_biped_collision_world(
                         let dist_sq = dot(diff, diff);
                         if dist_sq < r2 && dist_sq > 1e-10 {
                             let dist = sqrtf_approx(dist_sq);
-                            let up_n = if tri.normal[2] < 0.0 {
-                                [-tri.normal[0], -tri.normal[1], -tri.normal[2]]
-                            } else {
-                                tri.normal
-                            };
-                            // Feet sphere on a walkable floor/slope triangle while standing or falling:
-                            // NEVER shove the biped DOWN through a single-sided floor triangle!
+                            // In CW-wound retail Halo CE BSPs (`FrontFaceDirection::Clockwise`), `tri.normal`
+                            // points INTO the solid, so walkable floors have `tri.normal[2] <= -0.55` while
+                            // ceilings / overhanging rock banks have `tri.normal[2] >= +0.55`.
+                            // Only rescue feet upward on true floor/slope triangles (`tri.normal[2] <= -0.55`);
+                            // NEVER flip an overhang/ceiling normal into an upward elevator that shoves
+                            // crouching players or bots up through canyon walls!
                             let is_feet = z_off <= radius + 1e-3;
-                            let (n, pen) = if is_feet && up_n[2] >= 0.55 && vel[2] <= 0.1 && dot(diff, up_n) < 0.0 {
+                            let is_cw_floor = tri.normal[2] <= -0.55;
+                            let up_n = [-tri.normal[0], -tri.normal[1], -tri.normal[2]];
+                            let (n, pen) = if is_feet && is_cw_floor && vel[2] <= 0.1 && dot(diff, up_n) < 0.0 {
                                 let signed_up = dot(sub(center, tri.v0), up_n);
                                 (up_n, (radius - signed_up).clamp(0.0, radius * 2.0))
                             } else {
@@ -804,6 +806,67 @@ mod tests {
         assert!(res.on_ground);
         assert!(res.pos[2] >= -1e-3, "fell through floor: z={}", res.pos[2]);
         assert!(res.pos[0] <= 2.0 - 0.23, "passed through wall: x={}", res.pos[0]);
+    }
+
+    #[test]
+    fn beavercreek_creek_crouch_walls_never_clip_or_fall_under_map() {
+        extern crate std;
+        let bsp_path = "<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/beavercreek/bsp0.hpak";
+        let Ok(bsp_bytes) = std::fs::read(bsp_path) else { return };
+        let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
+        let (chdr, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
+        let col = CollisionWorld::from_pack(chdr, cells, tris);
+
+        // Start strictly on true CW playable floor (`tri.normal[2] < -0.55`) in the creek bed
+        // and walk straight into BOTH canyon walls across the entire playable width.
+        let mut issues = 0usize;
+        for crouch in [false, true] {
+            let h = if crouch { 0.48 } else { 0.70 };
+            for dir_y in [-1.0f32, 1.0f32] {
+                for xi in 0..=88 {
+                    let x = 3.0 + xi as f32 * 0.25;
+                    let start_y = 13.5f32;
+                    let Some(fh) = raycast_world([x, start_y, 0.5], [0.0, 0.0, -1.0], 3.0, col) else {
+                        continue;
+                    };
+                    // Skip starting positions inside solid rock/under ceilings.
+                    let raw_n = tris[fh.tri_idx as usize].normal;
+                    if raw_n[2] > -0.55 {
+                        continue;
+                    }
+                    let mut pos = [x, start_y, fh.point[2]];
+                    let mut vel = [0.0f32; 3];
+                    for step in 0..240 {
+                        let prev = pos;
+                        vel[0] = 0.0;
+                        vel[1] = dir_y * 2.1;
+                        vel[2] -= 10.0 * (1.0 / 30.0);
+                        let next = [
+                            pos[0] + vel[0] * (1.0 / 30.0),
+                            pos[1] + vel[1] * (1.0 / 30.0),
+                            pos[2] + vel[2] * (1.0 / 30.0),
+                        ];
+                        let (res, _blk) = sweep_and_resolve_biped_world(pos, next, vel, 0.24, h, 2, col);
+                        // Overhang teleport check: walking straight into a rock wall must never
+                        // suddenly warp upward > 0.30 wu in 1 tick or fall below the creek bed (-1.45).
+                        if res.pos[2] - prev[2] > 0.30 || res.pos[2] < -1.45 {
+                            std::println!(
+                                "CLIP crouch={crouch} dir_y={dir_y:+.0} x={x:.2} step={step}: ({:.2},{:.2},{:.2}) -> ({:.2},{:.2},{:.2}) gnd={}",
+                                prev[0], prev[1], prev[2], res.pos[0], res.pos[1], res.pos[2], res.on_ground
+                            );
+                            issues += 1;
+                            break;
+                        }
+                        pos = res.pos;
+                        vel = res.vel;
+                        if res.on_ground {
+                            vel[2] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(issues, 0, "Battle Creek canyon walls had {issues} crouch/walk clipping failures!");
     }
 }
 

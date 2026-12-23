@@ -287,7 +287,6 @@ impl ScriptVm {
         allow_legacy_autosave: bool,
         audio_queue: &mut crate::audio::AudioQueue,
     ) -> (bool, bool) {
-        let m = pack_format::campaign::mission_by_id(self.mission_id);
         self.mission_ticks = self.mission_ticks.wrapping_add(1);
         if self.banner_ticks > 0 {
             self.banner_ticks -= 1;
@@ -295,6 +294,12 @@ impl ScriptVm {
                 self.banner_kind = BANNER_NONE;
             }
         }
+        // Multiplayer maps use `mp_winner` / `mp_objective` — never run campaign wave logic,
+        // autosave checkpoints, campaign music/dialog, or `MISSION COMPLETE` -> MainMenu handoffs!
+        if pack_format::campaign::MpMatchConfig::is_mp_mission(self.mission_id) {
+            return (false, false);
+        }
+        let m = pack_format::campaign::mission_by_id(self.mission_id);
         if living_hostiles > 0 {
             self.saw_enemies = true;
         }
@@ -552,9 +557,11 @@ impl World {
         let allow_legacy_autosave = !self.hs_vm.loaded && self.bipeds[self.player_index].health > 20.0;
         let (do_chk, adv_next) = self.script_vm.step_campaign_timings(hostiles, allow_legacy_autosave, &mut self.audio_queue);
         let mut out = res;
-        out.trigger_checkpoint = do_chk;
-        out.advance_next_mission = adv_next;
-        out.mission_won = out.mission_won || self.script_vm.mission_won;
+        if !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) {
+            out.trigger_checkpoint = do_chk;
+            out.advance_next_mission = adv_next;
+            out.mission_won = out.mission_won || self.script_vm.mission_won;
+        }
         out
     }
 }
@@ -600,6 +607,46 @@ mod phase9_campaign_timing_tests {
         assert!(w.script_vm.mission_won);
         assert!(handed_off, "victory countdown must hand off to next campaign mission (a10 -> a30)");
         assert_eq!(pack_format::campaign::mission_by_id(0).next_mission_id, Some(1));
+    }
+
+    #[test]
+    fn mp_bot_wipeout_never_triggers_mission_complete_or_checkpoint() {
+        for mid in [
+            pack_format::campaign::BLOOD_GULCH_MISSION_ID,
+            pack_format::campaign::BATTLE_CREEK_MISSION_ID,
+            pack_format::campaign::HANG_EM_HIGH_MISSION_ID,
+            pack_format::campaign::CHILL_OUT_MISSION_ID,
+            pack_format::campaign::WIZARD_MISSION_ID,
+            pack_format::campaign::DAMNATION_MISSION_ID,
+        ] {
+            let mut w = World::new([0.0, 0.0, 0.1], 0.0);
+            w.script_vm.mission_id = mid;
+            // Wave 1: Team 1 bot alive -> then killed (all team 1 dead)
+            w.bipeds[1].active = true;
+            w.bipeds[1].team = crate::ai::TEAM_COVENANT;
+            w.bipeds[1].health = 75.0;
+            for _ in 0..10 {
+                let r = w.step_scripts(false, &[], &[], &[], &[], &[], &[], &[], &[]);
+                assert!(!r.mission_won && !r.advance_next_mission && !r.trigger_checkpoint);
+            }
+            w.bipeds[1].health = 0.0;
+            for _ in 0..120 {
+                let r = w.step_scripts(false, &[], &[], &[], &[], &[], &[], &[], &[]);
+                assert!(!r.mission_won && !r.advance_next_mission && !r.trigger_checkpoint);
+            }
+            // Wave 2: Team 1 bot respawns -> killed again (previously triggered MISSION COMPLETE -> MainMenu!)
+            w.bipeds[1].health = 75.0;
+            let _ = w.step_scripts(false, &[], &[], &[], &[], &[], &[], &[], &[]);
+            w.bipeds[1].health = 0.0;
+            for _ in 0..160 {
+                let r = w.step_scripts(false, &[], &[], &[], &[], &[], &[], &[], &[]);
+                assert!(!r.mission_won && !r.advance_next_mission && !r.trigger_checkpoint);
+                assert_ne!(w.script_vm.banner_kind, BANNER_MISSION_COMPLETE);
+                assert_ne!(w.script_vm.banner_kind, BANNER_CHECKPOINT);
+                assert_ne!(w.script_vm.banner_kind, BANNER_CHAPTER);
+            }
+            assert!(w.script_vm.mission_ticks >= 290, "MP pause timer ticks must keep advancing");
+        }
     }
 }
 

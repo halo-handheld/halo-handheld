@@ -2924,7 +2924,7 @@ unsafe fn psp_main_inner() {
                 pending_mission_load = target;
             }
         }
-        if script_res.advance_next_mission && !automated_run {
+        if !is_mp_active && script_res.advance_next_mission && !automated_run {
             let m = mission_by_id(active_mission_id);
             if let Some(nid) = m.next_mission_id {
                 if (installed_mask & (1u16 << nid)) != 0 {

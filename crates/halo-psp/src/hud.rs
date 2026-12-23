@@ -1015,9 +1015,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 }
             }
             BANNER_MISSION_COMPLETE => {
-                let txt = "MISSION COMPLETE";
-                let tw = ((measure_text(txt, false) as f32) * 0.78) as i16;
-                draw_text_hud_compact(240 - tw / 2, 120, HALO_AMBER, txt);
+                let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
+                if !is_mp {
+                    let txt = "MISSION COMPLETE";
+                    let tw = ((measure_text(txt, false) as f32) * 0.78) as i16;
+                    draw_text_hud_compact(240 - tw / 2, 120, HALO_AMBER, txt);
+                }
             }
             _ => {}
         }
