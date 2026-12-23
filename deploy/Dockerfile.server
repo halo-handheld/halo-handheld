@@ -27,7 +27,7 @@ FROM debian:bookworm-slim AS runtime
 
 LABEL org.opencontainers.image.title="halo-server" \
       org.opencontainers.image.description="Authoritative headless multiplayer server & UDP directory for Halo Handheld PSP (no game assets included)" \
-      org.opencontainers.image.version="alpha-2.0.2"
+      org.opencontainers.image.version="alpha-2.0.3"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \

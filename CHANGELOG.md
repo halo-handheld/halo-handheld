@@ -13,6 +13,17 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ## [Unreleased]
 
+### Bug fixes:
+
+### New features:
+
+### Improvements:
+
+---
+
+## [ALPHA 2.0.3] — 2026-12-23
+*Tag: `alpha-v2.0.3` | `SIMULATION_REVISION = 18` (wire-compatible)*
+
 ### New features:
 
 ### Improvements:
@@ -20,7 +31,6 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ### Bug fixes:
 - Stopped remaining campaign-only scripts, music/dialogue cues, and enemy weapon drops from triggering during multiplayer bot matches (including team-1 bots previously dropping Plasma weapons or throwing Plasma Grenades at Warthogs).
 - Fully isolated multiplayer matches from campaign script loading, checkpoints, and chapter/objective text banners.
-
 ---
 
 ## [ALPHA 2.0.2] — 2026-12-23
