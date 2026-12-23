@@ -1620,17 +1620,94 @@ const HTML_PAGE: &str = r#"<!doctype html>
     }
     .hint { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
     .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); cursor: pointer; margin-top: 8px; }
+    .head-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+    .guide-toggle {
+      font-size: 12.5px; padding: 7px 12px; border-color: rgba(76,210,255,0.45);
+      background: var(--cyan-dim); color: var(--cyan); white-space: nowrap;
+    }
+    .guide-toggle:hover:not(:disabled) { background: rgba(76,210,255,0.22); }
+    .guide-panel {
+      display: none; background: var(--panel); border: 1px solid rgba(76,210,255,0.35);
+      border-radius: 14px; padding: 18px; margin-bottom: 14px; line-height: 1.55; font-size: 13px;
+    }
+    .guide-panel.open { display: block; }
+    .guide-panel h2 { margin: 0 0 8px; font-size: 15.5px; color: var(--cyan); }
+    .guide-panel h3 { margin: 14px 0 6px; font-size: 13.5px; color: var(--text); }
+    .guide-panel p { margin: 4px 0 8px; color: var(--muted); }
+    .guide-panel ul, .guide-panel ol { margin: 4px 0 8px 18px; padding: 0; color: var(--muted); }
+    .guide-panel li { margin-bottom: 4px; }
+    .guide-panel strong { color: var(--text); }
+    .guide-panel code {
+      font-family: var(--mono); font-size: 11.5px; color: #dff3ff;
+      background: #070d16; border: 1px solid var(--border); border-radius: 5px; padding: 1px 5px;
+    }
+    .guide-panel pre {
+      background: #050a11; border: 1px solid var(--border); border-radius: 9px;
+      padding: 10px 12px; font-family: var(--mono); font-size: 11.5px;
+      color: #c7d9ee; overflow-x: auto; margin: 6px 0 8px; line-height: 1.45;
+    }
+    .guide-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 8px; }
+    .guide-box { background: var(--soft); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+    .guide-box h3 { margin-top: 0; }
     .footer-note { font-size: 12px; color: var(--muted); text-align: center; margin-top: 14px; }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <div class="eyebrow">Halo Handheld Setup</div>
-    <h1>Install Halo Handheld</h1>
-    <p class="sub">Pick your own Xbox Halo CE <code>.iso</code> or <code>maps</code> folder. Your saves stay safe.</p>
+    <div class="head-row">
+      <div>
+        <div class="eyebrow">Halo Handheld Setup</div>
+        <h1>Install Halo Handheld</h1>
+        <p class="sub">Pick your own Xbox Halo CE <code>.iso</code> or <code>maps</code> folder. Your saves stay safe.</p>
+      </div>
+      <button id="guideToggleBtn" class="guide-toggle" type="button" aria-expanded="false" aria-controls="guidePanel">Show Instructions</button>
+    </div>
+
+    <div id="guidePanel" class="guide-panel" aria-hidden="true">
+      <h2>Halo Handheld (PSP) — Install Guide</h2>
+      <p>No Halo game files are included. Supply your own legal copy of <strong>original Xbox Halo: Combat Evolved</strong> (<code>.iso</code> or <code>maps</code> folder — PC maps will not work). Campaign is locked during testing (Multiplayer only).</p>
+      <div class="safe-note" style="margin-bottom:10px;">
+        <strong>Already installed and updating?</strong> Just re-run the newest Installer zip for your OS — it updates <code>EBOOT.PBP</code>, <code>ERROR_CODES.txt</code>, and <code>packs/</code> automatically while keeping your saves untouched.
+      </div>
+      <div class="guide-grid">
+        <div class="guide-box">
+          <h3>What You Need</h3>
+          <ul>
+            <li><strong>PSP-2000, PSP-3000, or PSP Go</strong> (64 MB RAM required — PSP-1000 will not work), or PPSSPP set to PSP-2000/3000.</li>
+            <li><strong>Custom Firmware:</strong> ARK-4 / ARK-5 recommended (built-in WPA2).</li>
+            <li><strong>2.4 GHz Wi-Fi</strong> passing <em>Network Settings → Infrastructure Mode → Test Connection</em> (PSP cannot use 5 GHz).</li>
+            <li>Your legal <strong>original Xbox Halo CE</strong> <code>.iso</code> or unpacked <code>maps/</code> folder.</li>
+            <li>No Rust, Python, WSL2, or <code>extract-xiso</code> needed.</li>
+          </ul>
+        </div>
+        <div class="guide-box">
+          <h3>Easy Setup (This Wizard)</h3>
+          <ol>
+            <li>Unzip the Installer for your OS:<br />
+              <code>halo-handheld-installer-*-windows-x64.zip</code><br />
+              <code>halo-handheld-installer-*-macos-arm64.zip</code><br />
+              <code>halo-handheld-installer-*-linux-x64.zip</code>
+            </li>
+            <li>Launch <code>Setup Halo Handheld.bat</code> (Windows), <code>Setup Halo Handheld.command</code> (Mac — right-click → Open once if blocked), or <code>./setup-gui.sh</code> (Linux).</li>
+            <li>Pick your Xbox <strong>Halo.iso</strong> or <code>maps/</code> folder, pick your USB-connected PSP (or a folder), and click <strong>Build &amp; Install</strong>.</li>
+            <li>Eject, launch <strong>Game → Memory Stick → Halo Handheld</strong>, and open <strong>Multiplayer → Server Browser</strong>.</li>
+          </ol>
+        </div>
+      </div>
+      <h3>If You Saved to a Folder</h3>
+      <p>Copy the entire <code>HALO</code> folder into <code>PSP/GAME/</code> on your PSP so it looks like:</p>
+      <pre>PSP/GAME/HALO/EBOOT.PBP
+PSP/GAME/HALO/packs/...</pre>
+      <h3>Advanced / Terminal Usage (Optional)</h3>
+      <pre>./halo-cook --wizard --no-open                  # open manually (optional: --port 8080)
+./halo-cook --extract-iso Halo.iso --out ./maps # extract Xbox maps from an .iso
+./halo-cook ./maps/bloodgulch.map --out ./packs/bloodgulch
+./setup.sh --maps "/path/to/maps" --mode mp     # full CLI setup (uses Python)</pre>
+      <p style="margin-bottom:0;">On Windows, use <code>halo-cook.exe</code> instead of <code>./halo-cook</code>. Need help? Post a screenshot in <strong>#installation-help</strong> with your OS, PSP model, and any error code (<code>E1xx</code>–<code>E4xx</code>).</p>
+    </div>
 
     <div id="ebootWarn" class="warn-note" style="display:none;margin-bottom:14px;">
-      <code>EBOOT.PBP</code> not found. Use the full Setup zip or check <strong>Server packs only</strong>.
+      <code>EBOOT.PBP</code> not found. Use the full Installer zip or check <strong>Server packs only</strong>.
     </div>
 
     <div class="card">
@@ -1685,6 +1762,16 @@ const HTML_PAGE: &str = r#"<!doctype html>
 
   <script>
     const TOKEN = "__TOKEN__";
+    const guideBtn = document.getElementById("guideToggleBtn");
+    const guidePanel = document.getElementById("guidePanel");
+    if (guideBtn && guidePanel) {
+      guideBtn.addEventListener("click", () => {
+        const open = guidePanel.classList.toggle("open");
+        guideBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        guidePanel.setAttribute("aria-hidden", open ? "false" : "true");
+        guideBtn.textContent = open ? "Hide Instructions" : "Show Instructions";
+      });
+    }
     let logCursor = 0;
     let selectedTarget = "folder";
     let detectedTargets = [];
