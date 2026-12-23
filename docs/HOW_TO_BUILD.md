@@ -1,14 +1,43 @@
-# How to Build Halo Handheld for PSP (Beginner Guide)
+# How to Setup Halo Handheld (PSP & PPSSPP)
 
-This guide walks you through turning **your own legal copy of Halo: Combat Evolved (original Xbox)** into a playable PSP game folder (`HALO/`).
-
-No coding experience is needed. Just copy and paste the commands one step at a time.
-
-> **Important Legal Note:** This project does **not** include, link to, or download any Halo game files. You must own a legal copy of the **original Xbox** version of *Halo: Combat Evolved*. Everything happens privately on your own computer.
+> **Important Legal Note:** This project does **not** include, link to, or download any Halo game files. You must own a legal copy of the **original Xbox** version of *Halo: Combat Evolved* (**Xbox version 5** `.map` files — PC maps will not work). Everything happens privately on your own computer.
 
 ---
 
-## How this works (in plain English)
+## Quick Start — 3 Easy Steps (No Rust / Python / `extract-xiso` / WSL2 Needed!)
+
+### First Time Installing
+1. **Requirements:** PSP-2000, PSP-3000, or PSP Go (**64 MB RAM**, ARK-4 + 2.4 GHz Wi-Fi) — or **PPSSPP** set to **PSP-2000/3000** — plus your own **original Xbox Halo CE `.iso` or `.map` files** (PC maps will not work).
+2. **Download the Installer zip** for your OS from the latest GitHub Release (`halo-handheld-installer-<ver>-windows-x64.zip`, `macos-arm64.zip`, or `linux-x64.zip`) and unzip it. *(Already includes the prebuilt `halo-cook` converter with built-in `.iso` extraction and `EBOOT.PBP` — no coding tools required!)*
+3. **Launch the Wizard & Install:**
+   - **Windows:** Double-click **`Setup Halo Handheld.bat`**
+   - **macOS:** Double-click **`Setup Halo Handheld.command`** *(if macOS blocks it: right-click → **Open** → **Open** once)*
+   - **Linux:** Run `./setup-gui.sh`
+   - Opens a simple browser page with a **Show Instructions** toggle right at the top. Pick your Xbox **`Halo.iso`** directly *(or unpacked `maps/` folder)*, choose your USB-connected PSP *(or a folder)*, and click **Build & Install**. *(MP needs `ui`, `a30`, `beavercreek`, `bloodgulch`, `hangemhigh`, `chillout`, `wizard`, and `damnation`.)*
+4. **If You Saved to a Folder:** Copy the generated **`HALO/`** folder into **`PSP/GAME/HALO/`** on your PSP (`ms0:/PSP/GAME/` or `ef0:/PSP/GAME/`, CategoryLite subfolders work!) or PPSSPP and launch **Halo Handheld**.
+
+### Updating Later
+Just download the newest **Installer zip** for your OS and re-run it — it refreshes **`EBOOT.PBP`**, **`ERROR_CODES.txt`**, and **`packs/`** automatically while keeping your saves, callsign, armor, stats, and controls intact.
+
+### Advanced / Terminal Usage *(Optional)*
+```bash
+./halo-cook --wizard --no-open                   # open manually (optional: --port 8080)
+./halo-cook --extract-iso "/path/to/Halo.iso" --out "./maps"
+./halo-cook "./maps/bloodgulch.map" --out "./packs/bloodgulch"
+./setup.sh --maps "/path/to/maps" --mode mp      # full CLI setup (uses Python)
+```
+*(On Windows, use `halo-cook.exe` instead of `./halo-cook`.)*
+
+### Want to Host Your Own Dedicated Server?
+See **[docs/dedicated-server.md](dedicated-server.md#quick-start-host-your-own-dedicated-server)** for step-by-step LAN, port-forwarding, playlist, and server-browser instructions.
+
+---
+
+## Advanced: Build from Source (Developers Only)
+
+If you want to compile `halo-cook` or `EBOOT.PBP` yourself from source (instead of using the prebuilt Release Setup zip), follow the full steps below.
+
+### How this works (in plain English)
 
 1. This repo is an open-source game engine written from scratch in Rust. We do **not** decompile or pirate Halo's original code.
 2. You copy the `.map` files from **your own original Xbox Halo: Combat Evolved disc/backup**.
@@ -53,12 +82,15 @@ When it finishes, remember where that extracted folder is — you'll pick it in 
 
 ### Which `.map` files do you need?
 
-**For Multiplayer only (recommended to start — faster & smaller, ~35 MB):**
+**For Multiplayer only (recommended to start — faster & smaller, ~45 MB):**
 - `ui.map`
+- `a30.map` *(used to extract the retail Banshee for Blood Gulch)*
 - `beavercreek.map` *(Battle Creek)*
 - `bloodgulch.map` *(Blood Gulch)*
 - `hangemhigh.map` *(Hang 'Em High)*
 - `chillout.map` *(Chill Out)*
+- `wizard.map` *(Wizard)*
+- `damnation.map` *(Damnation)*
 
 **If you also want the playable Campaign missions (~180 MB total), also include:**
 - `a10.map` *(The Pillar of Autumn)*
@@ -196,14 +228,13 @@ When `./setup.sh` finishes, you will have a folder at **`dist/HALO/`** containin
 
 ---
 
-## Step 5 (Optional): Online Multiplayer Server Browser
+## Step 5 (Optional): Override the Server Browser Directory
 
-To browse online lobbies without typing IP addresses:
-1. Ask the server host for their directory address (format: `HOST:27450`).
-2. Save that single line inside a plain text file named `master.txt` inside `PSP/GAME/HALO/` (or pass `--master HOST:27450` to `./setup.sh`).
-3. In the game, go to **Multiplayer → Dedicated Server**.
+Public servers are discovered automatically via the built-in default directory. Only create `master.txt` if you want to point at a **custom or self-hosted** directory:
+1. Save a single line (`HOST:27450` or `IP:27450`) inside `PSP/GAME/HALO/master.txt` (or pass `--master HOST:27450` to `./setup.sh`).
+2. In the game, go to **Multiplayer → Dedicated Server** and press **Triangle**.
 
-*(No public server IP is hardcoded into the open-source repository.)*
+To turn discovery off completely, put `off` in `PSP/GAME/HALO/discovery.txt`.
 
 ---
 

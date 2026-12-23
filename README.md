@@ -2,7 +2,7 @@
 
 A native Rust game engine and dedicated multiplayer server targeting the Sony PlayStation Portable (PSP-2000/3000/Go, 64 MB RAM mode), written from scratch to run **Halo: Combat Evolved** map data natively on PSP hardware.
 
-| Server Lobby & Chat | Player Profile (8 Helmets) | Chill Out — M90 Shotgun |
+| Server Lobby & Chat | Player Profile (11 Helmets) | Chill Out — M90 Shotgun |
 | :---: | :---: | :---: |
 | ![Server Lobby & Chat](docs/screenshots/server_lobby.png) | ![Player Profile](docs/screenshots/player_profile.png) | ![Chill Out — M90 Shotgun](docs/screenshots/chillout_shotgun.png) |
 
@@ -10,7 +10,14 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 | :---: | :---: | :---: |
 | ![Chill Out — Active Camo](docs/screenshots/chillout_camo.png) | ![Blood Gulch](docs/screenshots/bloodgulch.png) | ![Battle Creek](docs/screenshots/battlecreek.png) |
 
-*Native 480×272 PSP captures from `ALPHA 1.1.0` running on user-supplied original Xbox Halo CE map data. Also includes campaign support ([The Silent Cartographer screenshot](docs/screenshots/silent_cartographer.png)).*
+*Native 480×272 PSP captures running on user-supplied original Xbox Halo CE map data. Also includes campaign support ([The Silent Cartographer screenshot](docs/screenshots/silent_cartographer.png)).*
+
+### Multiplayer Highlights
+- **6 Classic Maps:** Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, Wizard, and Damnation
+- **4 Modes + 5 Slayer Variants:** FFA Slayer, Team Slayer, Capture the Flag (retail 1P flag rig), King of the Hill (60s moving hills), plus *Classic, Shotty Snipers, Rockets, Pistols Only,* and *SWAT*
+- **Full Classic Sandbox:** All **8 retail Xbox Halo CE weapons** + all **4 MP vehicles** (8 Blood Gulch spawns: 2× Warthog, 2× Ghost, 2× Banshee, 2× M808B Scorpion)
+- **Dedicated Servers, Bots & Ad Hoc:** Up to 6 players online (JIP, Quick Join, map voting, live ping, Vote-to-Kick, auto-reconnecting discovery), offline 1v1 Ad Hoc, and Local Practice vs. AI bots
+- **Customization & Chat:** 11 helmets, left/right shoulders, 6 visors, 8 colors, 2 accents, 8 emblems, live 3D Spartan preview, Career Stats, MVP accolades, 10 medals, and **UTF-8 chat** (14 lobby + 6 in-match presets + custom typing)
 
 ---
 
@@ -56,98 +63,88 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 
 ---
 
-## Quick Start (Build Your Own `EBOOT.PBP`)
+## Quick Start — Play in 3 Steps (No Coding Tools Required)
 
-> **Non-technical or first time?** Follow the full plain-English **[Beginner Build Guide](docs/HOW_TO_BUILD.md)**! Every tester builds their own `EBOOT.PBP` and map packs locally from their own legal copy of Xbox *Halo: Combat Evolved*.
+> **Every player builds their own `packs/` locally** from their own legal copy of original Xbox *Halo: Combat Evolved* (**v5** `.map` files or `.iso`). For detailed troubleshooting or building from source, see **[docs/HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md)**.
 
-### Step 1: Install Build Tools (One Time Only)
+### 1. Download the Installer Zip
+Grab the **one** installer zip for your OS from the **GitHub Releases** page and unzip it:
+- **Windows:** `halo-handheld-installer-<ver>-windows-x64.zip`
+- **Mac (Apple Silicon):** `halo-handheld-installer-<ver>-macos-arm64.zip`
+- **Linux:** `halo-handheld-installer-<ver>-linux-x64.zip`
 
-- **Windows 10 / 11 users first:** Open **PowerShell as Administrator**, run `wsl --install`, restart your PC, open **Ubuntu** from the Start menu, then run the commands below.
+*(Everything is bundled inside — no Rust, Python, `extract-xiso`, `cargo-psp`, PSPDEV, or WSL2 needed.)*
 
-**macOS / Linux / Windows WSL2 Ubuntu:**
-```bash
-git clone https://github.com/halo-handheld/ce-handheld.git
-cd ce-handheld
-./install-tools.sh --cook-only
+### 2. Run the Installer Wizard & Pick Your Xbox Game
+- **Windows:** Double-click **`Setup Halo Handheld.bat`**
+- **macOS:** Double-click **`Setup Halo Handheld.command`** *(if macOS blocks it: right-click → **Open** → **Open** once)*
+- **Linux:** Run `./setup-gui.sh`
+
+This opens a browser setup page (with a **Show Instructions** toggle right at the top). Pick your original Xbox **`Halo.iso`** directly *(or an unpacked **`maps/`** folder)*, choose your USB-connected PSP *(or a folder)*, and click **Build & Install**.
+
+*(Required MP maps: `ui.map`, `a30.map`, `beavercreek.map`, `bloodgulch.map`, `hangemhigh.map`, `chillout.map`, `wizard.map`, `damnation.map`.)*
+
+### 3. Copy `HALO/` to Your PSP & Play
+If you chose a folder instead of installing directly to your USB-connected PSP, copy the entire **`HALO`** folder into **`PSP/GAME/`**:
+- **PSP-2000 / PSP-3000:** `ms0:/PSP/GAME/HALO/`
+- **PSP Go:** `ef0:/PSP/GAME/HALO/`
+- **CategoryLite users:** Subfolders like `PSP/GAME/CAT_Homebrew/HALO/` work automatically.
+- **PPSSPP:** `~/.config/ppsspp/PSP/GAME/HALO` (macOS/Linux) or `Documents\PPSSPP\PSP\GAME\HALO` (Windows).
+
+```text
+PSP/GAME/HALO/
+  EBOOT.PBP
+  ERROR_CODES.txt
+  packs/
+    ui/  beavercreek/  bloodgulch/  hangemhigh/  chillout/  wizard/  damnation/
 ```
-Using a prebuilt `EBOOT.PBP` from the GitHub Releases page (`halo-handheld-*-psp.zip`) only needs OS build tools and **Rust** to cook your own `.map` files locally — no `cargo-psp` or `PSPDEV` required.
 
-*(If you want to compile `EBOOT.PBP` yourself from source instead, run `./install-tools.sh` without `--cook-only` to also install `cargo-psp` and `PSPDEV`.)*
+Launch **Game → Memory Stick → Halo Handheld**, then open **Multiplayer → Dedicated Server → Server Browser** (`[TRIANGLE]`).
 
-### Step 2: Convert Your Maps & Assemble `HALO/`
-Download the latest `halo-handheld-*-psp.zip` release (or compile from source), then run the **GUI window** (point & click) or **Terminal**:
+> **Updating later?** Download the newest **Installer zip** for your OS and re-run it — it refreshes **`EBOOT.PBP`**, **`ERROR_CODES.txt`**, and **`packs/`** automatically while keeping your saves, armor, stats, and controls untouched.
 
-- **GUI (Easy window — macOS / Linux / WSL2):**
-  ```bash
-  ./setup-gui.sh
-  ```
-  *(On **macOS**, you can also double-click **`Setup Halo Handheld.command`**. Opens cleanly in your browser — zero extra installs!)*
-- **Terminal:**
-  ```bash
-  ./setup.sh --eboot /path/to/halo-handheld-alpha-v1.1.0-psp.zip
-  ```
-  *(If you installed full `cargo-psp`/`PSPDEV` to build from source, run `./setup.sh` without `--eboot`.)*
+### Advanced / Terminal Usage *(Optional)*
+```bash
+./halo-cook --wizard --no-open                   # open manually (optional: --port 8080)
+./halo-cook --extract-iso "/path/to/Halo.iso" --out "./maps"
+./halo-cook "./maps/bloodgulch.map" --out "./packs/bloodgulch"
+./setup.sh --maps "/path/to/maps" --mode mp      # full CLI setup (uses Python)
+```
+*(On Windows, use `halo-cook.exe` instead of `./halo-cook`.)*
 
-Both tools ask for the folder containing your legal original Xbox Halo CE (v5) `.map` files, verify them, cook `packs/`, and output **`dist/HALO/`** with `EBOOT.PBP` ready to copy.
-*(For multiplayer-only, pick option `1` — needs `ui.map`, `beavercreek.map`, `bloodgulch.map`, `hangemhigh.map`, and `chillout.map`.)*
+---
 
-### Step 3: Copy & Paste the Game onto Your PSP
-1. Connect your PSP via USB (**XMB → Settings → USB Connection**).
-2. Open your PSP's storage and go to **`PSP/GAME/`**:
-   - **PSP-2000 / PSP-3000:** Memory Stick (`ms0:/PSP/GAME/`)
-   - **PSP Go:** Internal Storage (`ef0:/PSP/GAME/`)
-   - **CategoryLite users:** Subfolders like `PSP/GAME/CAT_Homebrew/HALO/` are supported automatically.
-3. Copy and paste the entire **`dist/HALO`** folder into **`PSP/GAME/`** so it looks like this:
-   ```text
-   PSP/
-     GAME/
-       HALO/
-         EBOOT.PBP
-         master.txt      <-- optional: override server browser HOST:27450
-         packs/
-           ui/
-           beavercreek/
-           bloodgulch/
-           hangemhigh/
-           chillout/
-   ```
-4. Safely eject your PSP, then launch **Game → Memory Stick → Halo Handheld**.
+## Host Your Own Dedicated Server *(Optional — Not Needed to Play)*
 
-*(On **PPSSPP**, copy the `HALO` folder to `~/.config/ppsspp/PSP/GAME/HALO` on macOS/Linux or `Documents\PPSSPP\PSP\GAME\HALO` on Windows.)*
-
-### Developer Commands
-- **Run Host Tests:** `cargo test --workspace --exclude halo-psp`
-- **Build `EBOOT.PBP` only:** `./tools/build-eboot.sh`
-
-### Optional: Build & Run Your Own Dedicated Server (`halo-server`) — *Not Needed to Play*
-> **Players do NOT need this step!** You only need this if you want to **host your own online multiplayer server** (e.g., on a PC or cloud VPS). To play the game or join existing servers, stop after Step 1 (`./setup.sh`).
+Want to run a private room for friends or a public community lobby? Build `halo-server` with Rust (`cargo build --release -p halo-server`) and point it at your cooked `packs/` folder (generated by Setup or `./setup.sh --maps ~/halo-maps --packs-only --mode mp`):
 
 ```bash
-cargo build --release -p halo-server
 ./target/release/halo-server \
   --bind 0.0.0.0:27400 \
-  --packs /path/to/your/packs \
-  --map beavercreek \
+  --packs /path/to/packs \
+  --rotation beavercreek,bloodgulch,hangemhigh,chillout,wizard,damnation \
+  --mode ffa \
+  --variant classic \
   --max-players 6 \
-  --limit 15 \
+  --limit 25 \
   --countdown-secs 5
 ```
-**Server discovery is on by default.** Press **Triangle** in **Multiplayer → Dedicated Server** to browse. Add `--master HOST:27450 --name "EAST COAST" --region us-east` to register with your directory. Public servers are discovered automatically via `master.pocketce.win:27450` (override with `master.txt`). See the [browser setup, test and rollback guide](docs/dedicated-server.md#server-browser).
 
-Set `HALO_DISCOVERY=0` when building the game and host binaries to turn the feature off everywhere. For an existing build, put `off` in `PSP/GAME/HALO/discovery.txt` and start each server with `--no-discovery`. Direct IP remains available.
+- **Private / Direct IP only:** Add `--no-discovery`, forward **UDP `27400`**, and have friends enter your IP/port under **Multiplayer → Dedicated Server**.
+- **Public Server Browser:** Add `--master master.pocketce.win:27450 --name "MY SERVER" --region us-east` (or host your own `halo-directory`).
+- **Modes & Variants:** `--mode ffa|team|ctf|koth`, `--variant classic|shotty-snipers|rockets|pistols|swat`, `--bot-backfill`, `--banlist /path/to/banlist.txt`, `--require-version ALPHA:1.2.0`.
 
-Optional flags:
-- `--bot-backfill` — replace mid-match leavers with an AI bot (default: Halo 2/3 classic leave policy).
-- `--mode team` — 3v3 Team Slayer (default: `ffa`).
-- `--map bloodgulch`, `--map hangemhigh`, or `--map chillout` — choose map.
-- `--rotation beavercreek,bloodgulch,hangemhigh,chillout` — rotate maps between rounds.
-- `--banlist /path/to/banlist.txt` — hot-reloadable IP blocklist (one IP per line, `#` comments; reloads automatically without restarting).
-- `--require-version ALPHA:1.1.0` — enforce minimum compatible client version.
+Full walkthrough, flag table, example playlists, and LAN/VPS tips: **[docs/dedicated-server.md](docs/dedicated-server.md)**.
+
+### Developer Commands
+- **Run Host Tests:** `cargo test --locked`
+- **Build `EBOOT.PBP` from source:** `./tools/build-eboot.sh` *(see [docs/HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md#advanced-build-from-source-developers-only))*
+- **Disable discovery at build time:** `HALO_DISCOVERY=0` (or put `off` in `PSP/GAME/HALO/discovery.txt` and pass `--no-discovery`)
 
 ---
 
 ## Documentation
-- [docs/HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) — Beginner-friendly step-by-step guide to building `EBOOT.PBP` and map packs from your own legal Xbox Halo CE copy
-- [docs/multiplayer-next.md](docs/multiplayer-next.md) — Current MP status, Global Server Discovery (`halo-directory`) design, and roadmap
+- [docs/HOW_TO_BUILD.md](docs/HOW_TO_BUILD.md) — Simplified Setup guide, Updating guide, troubleshooting, and Build-from-Source instructions
+- [docs/dedicated-server.md](docs/dedicated-server.md) — Host your own dedicated server (LAN, port forwarding, flags, playlists, browser & testing)
+- [docs/beta-release-plan.html](docs/beta-release-plan.html) — Canonical Beta Multiplayer Prep Guide (`ALPHA 2.1.0`, default lobbies & voting, spike durability, `70f1752` audit baseline, all 5 P1 stability checks)
 - [docs/public-server-hosting-plan.md](docs/public-server-hosting-plan.md) — Budget VPS deployment & security checklist
-- [docs/dedicated-server.md](docs/dedicated-server.md) — Local LAN & dedicated server guide
