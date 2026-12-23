@@ -6,12 +6,25 @@ on:
       - "alpha-v*"
       - "beta-v*"
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag label to mock-package (e.g. alpha-v2.0.0)"
+        required: true
+        default: "alpha-v2.0.0"
+      dry_run:
+        description: "Dry run (build & package all zips without publishing a Release or Discord post)"
+        type: boolean
+        required: true
+        default: true
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
 
 jobs:
   verify-and-test:
@@ -21,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Verify git tag matches stamped GAME_VERSION
-        run: python3 tools/release.py --verify-tag "${GITHUB_REF_NAME}"
+        run: python3 tools/release.py --verify-tag "${RELEASE_TAG}"
       - name: Install Rust toolchain from rust-toolchain.toml
         uses: dtolnay/rust-toolchain@master
         with:
@@ -79,7 +92,7 @@ jobs:
           cp target/mipsel-sony-psp/release/EBOOT.PBP release-artifacts/EBOOT.PBP
           cp target/mipsel-sony-psp/release/EBOOT.PBP release-artifacts/PSP/GAME/HALO/EBOOT.PBP
           cp docs/ERROR_CODES.txt release-artifacts/PSP/GAME/HALO/ERROR_CODES.txt
-          (cd release-artifacts && zip -r "halo-handheld-${GITHUB_REF_NAME}-psp.zip" PSP)
+          (cd release-artifacts && zip -r "halo-handheld-${RELEASE_TAG}-psp.zip" PSP)
       - name: Upload PSP artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -107,15 +120,13 @@ jobs:
             bin: halo-cook.exe
             out: halo-cook-windows-x64.exe
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain from rust-toolchain.toml
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-01
-      - name: Cache Cargo registry & build
-        uses: Swatinem/rust-cache@v2
       - name: Build isolated halo-cook (zero rust-psp dependency)
         shell: bash
         run: |
@@ -168,7 +179,7 @@ jobs:
           cargo build --release -p halo-server --bins
           strip target/release/halo-server target/release/halo-directory
           mkdir -p server-artifacts
-          tar -czf "server-artifacts/halo-server-${GITHUB_REF_NAME}-linux-amd64.tar.gz" \
+          tar -czf "server-artifacts/halo-server-${RELEASE_TAG}-linux-amd64.tar.gz" \
             -C target/release halo-server halo-directory
       - name: Upload server artifacts
         uses: actions/upload-artifact@v4
@@ -205,7 +216,7 @@ jobs:
       - name: Package deterministic zero-toolchain Setup bundles (Windows / macOS / Linux)
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           for spec in \
             "linux-x64:halo-cook-linux-x64:halo-cook-${TAG}-linux-x64" \
             "macos-arm64:halo-cook-macos-arm64:halo-cook-${TAG}-macos-arm64" \
@@ -222,13 +233,23 @@ jobs:
       - name: Generate SHA256SUMS.txt & sanitized release notes
         run: |
           (cd dist && sha256sum EBOOT.PBP halo-handheld-*.zip halo-cook-* halo-server-*.tar.gz > SHA256SUMS.txt)
-          python3 tools/release.py --extract-notes "${GITHUB_REF_NAME}" > release-notes.md
+          cat dist/SHA256SUMS.txt
+          python3 tools/release.py --extract-notes "${RELEASE_TAG}" > release-notes.md
           cat release-notes.md
+      - name: Upload mock release bundle (dry run only)
+        if: env.IS_DRY_RUN == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mock-release-dist
+          path: |
+            dist/*
+            release-notes.md
       - name: Publish GitHub Release
+        if: env.IS_DRY_RUN != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           PRERELEASE_FLAG=""
           if [[ "$TAG" == alpha-* || "$TAG" == beta-* ]]; then
             PRERELEASE_FLAG="--prerelease"
@@ -244,9 +265,10 @@ jobs:
             --notes-file release-notes.md \
             ${PRERELEASE_FLAG}
       - name: Post sanitized announcement to Discord (optional)
+        if: env.IS_DRY_RUN != 'true'
         env:
           WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.RELEASE_TAG }}
           REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
