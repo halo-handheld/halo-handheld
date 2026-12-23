@@ -88,18 +88,13 @@ jobs:
       - name: Build release EBOOT.PBP (MEMSIZE=1, profiler off)
         run: |
           ./tools/build-eboot.sh --release --no-default-features
-          mkdir -p release-artifacts/PSP/GAME/HALO
+          mkdir -p release-artifacts
           cp target/mipsel-sony-psp/release/EBOOT.PBP release-artifacts/EBOOT.PBP
-          cp target/mipsel-sony-psp/release/EBOOT.PBP release-artifacts/PSP/GAME/HALO/EBOOT.PBP
-          cp docs/ERROR_CODES.txt release-artifacts/PSP/GAME/HALO/ERROR_CODES.txt
-          (cd release-artifacts && zip -r "halo-handheld-${RELEASE_TAG}-psp.zip" PSP)
       - name: Upload PSP artifacts
         uses: actions/upload-artifact@v4
         with:
           name: psp-artifacts
-          path: |
-            release-artifacts/EBOOT.PBP
-            release-artifacts/halo-handheld-*-psp.zip
+          path: release-artifacts/EBOOT.PBP
 
   build-cook:
     name: Build halo-cook (${{ matrix.label }})
@@ -232,7 +227,7 @@ jobs:
           done
       - name: Generate SHA256SUMS.txt & sanitized release notes
         run: |
-          (cd dist && sha256sum EBOOT.PBP halo-handheld-*.zip halo-cook-* halo-server-*.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum EBOOT.PBP halo-handheld-setup-*.zip halo-cook-* halo-server-*.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           python3 tools/release.py --extract-notes "${RELEASE_TAG}" > release-notes.md
           cat release-notes.md
@@ -257,7 +252,7 @@ jobs:
           TITLE="$(echo "$TAG" | sed -E 's/^alpha-v/ALPHA /; s/^beta-v/BETA /; s/^v//')"
           gh release create "$TAG" \
             dist/EBOOT.PBP \
-            dist/halo-handheld-*.zip \
+            dist/halo-handheld-setup-*.zip \
             dist/halo-cook-* \
             dist/halo-server-*.tar.gz \
             dist/SHA256SUMS.txt \
