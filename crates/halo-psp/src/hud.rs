@@ -986,7 +986,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
 
         match bkind {
             BANNER_CHAPTER => {
-                if !world.hs_vm.loaded {
+                if !is_mp && !world.hs_vm.loaded {
                     draw_text_hud_compact(14, 192, 0xE4FF_EC98, m.title);
                 }
             }
@@ -998,7 +998,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                             pack_format::campaign::MpMode::KingOfTheHill
                             | pack_format::campaign::MpMode::CrazyKing => "CONTROL THE HILL",
                             pack_format::campaign::MpMode::SlayerFfa => "SLAYER - SCORE KILLS TO WIN",
-                            pack_format::campaign::MpMode::TeamSlayer => world.script_vm.current_objective_text(),
+                            pack_format::campaign::MpMode::TeamSlayer => "TEAM SLAYER - ELIMINATE ENEMIES",
                         }
                     } else {
                         world.script_vm.current_objective_text()

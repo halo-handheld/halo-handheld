@@ -13,11 +13,13 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ## [Unreleased]
 
-### Bug fixes:
-
 ### New features:
 
 ### Improvements:
+
+### Bug fixes:
+- Stopped remaining campaign-only scripts, music/dialogue cues, and enemy weapon drops from triggering during multiplayer bot matches (including team-1 bots previously dropping Plasma weapons or throwing Plasma Grenades at Warthogs).
+- Fully isolated multiplayer matches from campaign script loading, checkpoints, and chapter/objective text banners.
 
 ---
 

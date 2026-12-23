@@ -40,6 +40,10 @@ pub unsafe fn loaded_script_bytes() -> &'static [u8] {
     }
 }
 
+pub unsafe fn clear_scripts() {
+    SCRIPT_PACK.len = 0;
+}
+
 pub unsafe fn load_map_scripts(world: &mut World, map_dir: &str) -> bool {
     SCRIPT_PACK.len = 0;
     if SCRIPT_PACK.buf_ptr.is_null() {

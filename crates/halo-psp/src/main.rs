@@ -2045,7 +2045,8 @@ unsafe fn psp_main_inner() {
                 w_mut.mp_notice_ticks = 120;
             }
             MenuAction::SaveCheckpoint => {
-                if duel_session.is_idle() && !chk_buf_ptr.is_null() {
+                let is_mp_active = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);
+                if !is_mp_active && duel_session.is_idle() && !chk_buf_ptr.is_null() {
                     let w_mut = &mut *world_ptr;
                     let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
                     if write_checkpoint_bin(w_mut, active_mission_id, streamer.active_bsp, cbuf) {
@@ -2516,7 +2517,10 @@ unsafe fn psp_main_inner() {
         } else {
         let world: &mut World = &mut *world_ptr;
         let mut script_res = halo_sim::script::ScriptStepResult::default();
-        if !shared_ptr.is_null() {
+        let is_mp_active_script = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);
+        if is_mp_active_script {
+            let _ = world.script_vm.step_campaign_timings(0, false, &mut world.audio_queue);
+        } else if !shared_ptr.is_null() {
             let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
             if let Some(sh_hdr) = parse_shared_header(sh_bytes) {
                 let (encs, squads, spawns, fps) = shared_encounters(sh_bytes, sh_hdr)
@@ -3049,7 +3053,13 @@ unsafe fn psp_main_inner() {
                 let prop_len = prop_renderer::loaded_prop_bytes().len();
                 if prop_len == 0 { break 'launch Some("INVALID PROPS.HPAK"); }
                 mark!("PROPS bytes={} machines={} pickups={}", prop_len, mach, picks);
-                let script_ok = script_loader::load_map_scripts(world, adir);
+                let script_ok = if campaign {
+                    script_loader::load_map_scripts(world, adir)
+                } else {
+                    script_loader::clear_scripts();
+                    world.hs_vm.loaded = false;
+                    false
+                };
                 mark!("SCRIPTS loaded={} bytes={}", script_ok, script_loader::loaded_script_bytes().len());
                 if campaign && (!script_ok || !world.hs_vm.loaded) {
                     break 'launch Some("INVALID SCRIPTS.HPAK");

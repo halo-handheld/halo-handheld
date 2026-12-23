@@ -2860,12 +2860,13 @@ impl World {
             return;
         }
         if died {
+            let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
             let ak = self.ai[target_idx].actor_kind;
             let wk = self.ai[target_idx].weapon_kind;
-            if b_team == TEAM_COVENANT {
+            if !is_mp && ak != ai::ACTOR_SPARTAN_BOT && b_team == TEAM_COVENANT {
                 self.spawn_enemy_weapon_drop(pos, ak, wk);
             }
-            if !self.audio_queue.dialog_combat_played && b_team == TEAM_COVENANT {
+            if !is_mp && ak != ai::ACTOR_SPARTAN_BOT && !self.audio_queue.dialog_combat_played && b_team == TEAM_COVENANT {
                 self.audio_queue.dialog_combat_played = true;
                 self.audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogCombat, None, 0.9);
             }
@@ -2911,7 +2912,7 @@ impl World {
         let col = col_in.with_broken_glass(&bg_copy[..bg_cnt]);
         self.audio_queue.clear_tick();
         self.step_announcer_and_mp_hud();
-        if !self.hs_vm.loaded {
+        if !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) && !self.hs_vm.loaded {
             if self.tick_count == 1 && !self.audio_queue.music_playing {
                 self.audio_queue.script_sound_looping_start(pack_format::SoundId::MusicLoop, 0.55);
             }

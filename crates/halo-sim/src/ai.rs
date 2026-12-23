@@ -2930,7 +2930,7 @@ impl World {
                             self.bipeds[idx].vel[1] *= 0.5;
                             return;
                         }
-                    } else if self.ai[idx].fp_slice_count > 0 && my_team == TEAM_COVENANT {
+                    } else if self.ai[idx].fp_slice_count > 0 && my_team == TEAM_COVENANT && !is_mp_bot {
                         let ref_pt = self.bipeds[self.player_index].pos;
                         if dist_sq_3(my_pos, ref_pt) <= 45.0 * 45.0 {
                             if let Some(fp_idx) = self.pick_firing_pos(idx, ref_pt, firing_positions, false, col) {
@@ -3341,7 +3341,11 @@ impl World {
                     let g_dir = [-rx / dist, -ry / dist, 0.22f32];
                     let gpos = [my_eye[0] + g_dir[0] * 0.35, my_eye[1] + g_dir[1] * 0.35, my_eye[2]];
                     let gvel = [g_dir[0] * 8.2 + v.vel[0] * 0.25, g_dir[1] * 8.2 + v.vel[1] * 0.25, 2.2];
-                    let gkind = if my_team == TEAM_COVENANT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                    let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT && !is_mp_bot {
+                        ProjectileKind::PlasmaGrenade
+                    } else {
+                        ProjectileKind::FragGrenade
+                    };
                     let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 110);
                     self.ai[idx].grenade_cd = 110;
                     stats.grenades_thrown += 1;

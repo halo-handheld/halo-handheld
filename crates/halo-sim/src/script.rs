@@ -539,6 +539,10 @@ impl World {
         spawns: &[PackSpawnPoint],
         fps: &[PackFiringPos],
     ) -> ScriptStepResult {
+        if pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) {
+            let _ = self.script_vm.step_campaign_timings(0, false, &mut self.audio_queue);
+            return ScriptStepResult::default();
+        }
         let mut ppos = self.bipeds[self.player_index].pos;
         let res = self.script_vm.step(&mut ppos, start_pressed, triggers, cameras, switches, rules);
         self.bipeds[self.player_index].pos = ppos;
@@ -647,6 +651,58 @@ mod phase9_campaign_timing_tests {
             }
             assert!(w.script_vm.mission_ticks >= 290, "MP pause timer ticks must keep advancing");
         }
+    }
+
+    #[test]
+    fn mp_blocks_campaign_script_rules_audio_and_bot_drops() {
+        let mid = pack_format::campaign::WIZARD_MISSION_ID;
+        let mut w = World::new([0.0, 0.0, 0.1], 0.0);
+        w.script_vm.mission_id = mid;
+
+        // Even if a malformed MP shared.hpak carried a startup GAME_WON rule, step_scripts ignores it.
+        let fake_rule = PackScriptEntry {
+            name_hash: 0xDEAD_BEEF,
+            script_type: 0,
+            bsp_index: -1,
+            trigger_index: -1,
+            action_kind: SCRIPT_ACT_GAME_WON,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            _pad: [0; 2],
+        };
+        let r = w.step_scripts(false, &[], &[], &[], &[fake_rule], &[], &[], &[], &[]);
+        assert!(!r.mission_won && !r.advance_next_mission && !r.trigger_checkpoint);
+        assert_eq!(r.spawn_encounter_count, 0);
+        assert_eq!(r.switch_to_bsp, None);
+        assert!(!w.script_vm.mission_won);
+        assert_eq!(w.script_vm.banner_kind, BANNER_NONE);
+
+        // Legacy tick_controls_world fallback must not queue campaign MusicLoop or DialogIntro on MP maps.
+        w.tick_count = 1;
+        w.tick_controls_world(crate::ControlValues::default(), crate::collision::CollisionWorld::EMPTY);
+        assert!(!w.audio_queue.music_playing);
+        assert!(!w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::MusicLoop));
+        w.tick_count = 30;
+        w.tick_controls_world(crate::ControlValues::default(), crate::collision::CollisionWorld::EMPTY);
+        assert!(!w.audio_queue.dialog_intro_played);
+        assert!(!w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::DialogIntro));
+
+        // Killing a team-1 (Blue / TEAM_COVENANT value) Spartan bot on MP must never drop Covenant plasma
+        // weapons or queue campaign DialogCombat.
+        w.bipeds[1].active = true;
+        w.bipeds[1].is_player = false;
+        w.bipeds[1].team = crate::ai::TEAM_COVENANT;
+        w.bipeds[1].health = 0.0;
+        w.ai[1].actor_kind = crate::ai::ACTOR_SPARTAN_BOT;
+        w.ai[1].weapon_kind = 2;
+        w.audio_queue.clear_tick();
+        let drops_before = w.pickups.iter().filter(|p| p.active && p.is_dynamic_drop).count();
+        w.emit_damage_audio(1, 0.0, 50.0);
+        let drops_after = w.pickups.iter().filter(|p| p.active && p.is_dynamic_drop).count();
+        assert_eq!(drops_before, drops_after);
+        assert!(!w.audio_queue.dialog_combat_played);
+        assert!(!w.audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::DialogCombat));
     }
 }
 
