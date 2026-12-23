@@ -350,6 +350,244 @@ pub fn compute_nav_waypoint_with_doors_col(
     compute_nav_waypoint_full(from_pos, goal_pos, nav_nodes, machines, &[], cached_node, col)
 }
 
+pub const MAX_NAV_OVERLAY_NODES: usize = 1024;
+const NAV_EDGE_BRIDGE_BIT: u16 = 0x8000;
+
+/// Zero-alloc precomputed reverse-edge, seam/drop-bridge, and teleporter-portal overlay
+/// for compact indoor/MP navmeshes (`<= 1024` nodes).
+///
+/// Built ONCE per map load (like `PropCollisionGrid`), eliminating the catastrophic
+/// O(MAX_ASTAR * N) reverse-edge scans and per-iteration BSP raycasts inside A* on PSP-3000!
+pub struct NavEdgeOverlay {
+    key_ptr: usize,
+    key_len: usize,
+    key_tris: usize,
+    key_tp_hash: u32,
+    extra: [[u16; 4]; MAX_NAV_OVERLAY_NODES],
+    counts: [u8; MAX_NAV_OVERLAY_NODES],
+    tp_links: [(u16, u16, u8); 4],
+    tp_link_cnt: u8,
+    valid: bool,
+}
+
+impl NavEdgeOverlay {
+    pub const EMPTY: Self = Self {
+        key_ptr: 0,
+        key_len: 0,
+        key_tris: 0,
+        key_tp_hash: 0,
+        extra: [[u16::MAX; 4]; MAX_NAV_OVERLAY_NODES],
+        counts: [0; MAX_NAV_OVERLAY_NODES],
+        tp_links: [(u16::MAX, u16::MAX, 0); 4],
+        tp_link_cnt: 0,
+        valid: false,
+    };
+
+    #[inline]
+    fn tp_hash(teleporters: &[crate::Teleporter]) -> u32 {
+        let mut h = 0x811c_9dc5u32 ^ (teleporters.len() as u32);
+        for tp in teleporters {
+            h = h.wrapping_mul(0x0100_0193) ^ (tp.active as u32);
+            for v in tp.from_pos.iter().chain(tp.to_pos.iter()) {
+                h = h.wrapping_mul(0x0100_0193) ^ v.to_bits();
+            }
+        }
+        h
+    }
+
+    #[inline]
+    pub fn matches(
+        &self,
+        nav_nodes: &[PackNavNode],
+        col: CollisionWorld<'_>,
+        teleporters: &[crate::Teleporter],
+    ) -> bool {
+        self.valid
+            && self.key_ptr == nav_nodes.as_ptr() as usize
+            && self.key_len == nav_nodes.len()
+            && self.key_tris == col.tris.len()
+            && self.key_tp_hash == Self::tp_hash(teleporters)
+    }
+
+    /// Precompute reverse edges, same-floor seams, safe 1-story balcony drop-offs, and
+    /// teleporter portal node mappings once for the active map.
+    pub fn rebuild(
+        &mut self,
+        nav_nodes: &[PackNavNode],
+        col: CollisionWorld<'_>,
+        teleporters: &[crate::Teleporter],
+    ) {
+        self.valid = false;
+        self.key_ptr = nav_nodes.as_ptr() as usize;
+        self.key_len = nav_nodes.len();
+        let bsp_col = col.without_props();
+        self.key_tris = bsp_col.tris.len();
+        self.key_tp_hash = Self::tp_hash(teleporters);
+        self.tp_link_cnt = 0;
+
+        if nav_nodes.is_empty() || nav_nodes.len() > MAX_NAV_OVERLAY_NODES {
+            return;
+        }
+        let n = nav_nodes.len();
+        self.counts[..n].fill(0);
+        for slot in &mut self.extra[..n] {
+            *slot = [u16::MAX; 4];
+        }
+
+        // 1. O(N) single-pass reverse-edge recovery (replaces O(MAX_ASTAR * N) inner scan!)
+        for ri in 0..n {
+            let rn = &nav_nodes[ri];
+            if rn.neighbor_count == 0 {
+                continue;
+            }
+            let rnc = (rn.neighbor_count as usize).min(4);
+            let ri_u16 = ri as u16;
+            for rk in 0..rnc {
+                let target = rn.neighbors[rk] as usize;
+                if target >= n || target == ri {
+                    continue;
+                }
+                let tgt = &nav_nodes[target];
+                let tnc = (tgt.neighbor_count as usize).min(4);
+                if !(tnc >= 4 || tnc <= 1) {
+                    continue;
+                }
+                let mut exists = false;
+                for tk in 0..tnc {
+                    if tgt.neighbors[tk] == ri_u16 {
+                        exists = true;
+                        break;
+                    }
+                }
+                if exists {
+                    continue;
+                }
+                let ec = self.counts[target] as usize;
+                if ec < 4 && !self.extra[target][..ec].iter().any(|&x| (x & 0x7FFF) == ri_u16) {
+                    self.extra[target][ec] = ri_u16;
+                    self.counts[target] = (ec + 1) as u8;
+                }
+            }
+        }
+
+        // 2. Runtime seam & balcony drop-off bridging (computed ONCE at map load instead of per A* call!)
+        let has_col = !bsp_col.tris.is_empty();
+        for cur_n in 0..n {
+            let ncnt = (nav_nodes[cur_n].neighbor_count as usize).min(4);
+            let ec = self.counts[cur_n] as usize;
+            let adj_len = ncnt + ec;
+            if adj_len > 2 || ec >= 4 {
+                continue;
+            }
+            let cur_c = nav_nodes[cur_n].centroid;
+            let mut best_seam: Option<(u16, f32)> = None;
+            let mut best_drop: Option<(u16, f32)> = None;
+            for ri in 0..n {
+                if ri == cur_n || nav_nodes[ri].neighbor_count == 0 {
+                    continue;
+                }
+                let ri_u16 = ri as u16;
+                let mut already = false;
+                for k in 0..ncnt {
+                    if nav_nodes[cur_n].neighbors[k] == ri_u16 {
+                        already = true;
+                        break;
+                    }
+                }
+                if !already {
+                    for k in 0..ec {
+                        if (self.extra[cur_n][k] & 0x7FFF) == ri_u16 {
+                            already = true;
+                            break;
+                        }
+                    }
+                }
+                if already {
+                    continue;
+                }
+                let rc = nav_nodes[ri].centroid;
+                let rdx = rc[0] - cur_c[0];
+                let rdy = rc[1] - cur_c[1];
+                let dxy2 = rdx * rdx + rdy * rdy;
+                if dxy2 > 2.75 * 2.75 {
+                    continue;
+                }
+                let dz = rc[2] - cur_c[2];
+                if dz.abs() <= 0.45 {
+                    if best_seam.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                        let clear = !has_col
+                            || (crate::collision::check_wall_segment(cur_c, rc, bsp_col).is_none()
+                                && crate::collision::raycast_world(
+                                    [
+                                        (cur_c[0] + rc[0]) * 0.5,
+                                        (cur_c[1] + rc[1]) * 0.5,
+                                        (cur_c[2] + rc[2]) * 0.5 + 0.55,
+                                    ],
+                                    [0.0, 0.0, -1.0],
+                                    1.25,
+                                    bsp_col,
+                                )
+                                .is_some_and(|h| h.normal[2] >= 0.45));
+                        if clear {
+                            best_seam = Some((ri_u16, dxy2));
+                        }
+                    }
+                } else if dz <= -1.10 && dz >= -2.45 && dxy2 <= 2.40 * 2.40 {
+                    if best_drop.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                        let clear = !has_col
+                            || (crate::collision::check_wall_segment(
+                                cur_c,
+                                [rc[0], rc[1], cur_c[2]],
+                                bsp_col,
+                            )
+                            .is_none()
+                                && crate::collision::raycast_world(
+                                    [rc[0], rc[1], rc[2] + 0.55],
+                                    [0.0, 0.0, -1.0],
+                                    1.25,
+                                    bsp_col,
+                                )
+                                .is_some_and(|h| h.normal[2] >= 0.45));
+                        if clear {
+                            best_drop = Some((ri_u16, dxy2));
+                        }
+                    }
+                }
+            }
+            let mut cur_ec = ec;
+            if let Some((si, _)) = best_seam {
+                if cur_ec < 4 {
+                    self.extra[cur_n][cur_ec] = si | NAV_EDGE_BRIDGE_BIT;
+                    cur_ec += 1;
+                }
+            }
+            if let Some((di, _)) = best_drop {
+                if cur_ec < 4 {
+                    self.extra[cur_n][cur_ec] = di | NAV_EDGE_BRIDGE_BIT;
+                    cur_ec += 1;
+                }
+            }
+            self.counts[cur_n] = cur_ec as u8;
+        }
+
+        // 3. Cache teleporter `(from_node, to_node, tp_idx)` mappings once per map!
+        let mut cnt = 0usize;
+        for (ti, tp) in teleporters.iter().enumerate() {
+            if !tp.active || cnt >= 4 {
+                continue;
+            }
+            let fn_i = find_nearest_nav_node(tp.from_pos, nav_nodes);
+            let tn_i = find_nearest_nav_node(tp.to_pos, nav_nodes);
+            if fn_i >= 0 && tn_i >= 0 && fn_i != tn_i {
+                self.tp_links[cnt] = (fn_i as u16, tn_i as u16, ti as u8);
+                cnt += 1;
+            }
+        }
+        self.tp_link_cnt = cnt as u8;
+        self.valid = true;
+    }
+}
+
 pub fn compute_nav_waypoint_full(
     from_pos: [f32; 3],
     goal_pos: [f32; 3],
@@ -422,19 +660,27 @@ pub fn compute_nav_waypoint_full(
         n as usize
     };
 
-    // Map active MP teleporters onto nearest connected navmesh `(from_node, to_node, tp_idx)` portals
-    // so bots naturally use teleporters on Damnation, Chill Out, Wizard, Battle Creek, and Blood Gulch!
+    // Map active MP teleporters onto nearest connected navmesh `(from_node, to_node, tp_idx)` portals.
+    // Uses the precomputed `NavEdgeOverlay` when available (O(1) zero-scan!).
+    let overlay = col
+        .nav_overlay
+        .filter(|ov| ov.matches(nav_nodes, bsp_col, teleporters));
     let mut tp_links: [(u16, u16, u8); 4] = [(u16::MAX, u16::MAX, 0); 4];
     let mut tp_link_cnt = 0usize;
-    for (ti, tp) in teleporters.iter().enumerate() {
-        if !tp.active || tp_link_cnt >= 4 {
-            continue;
-        }
-        let fn_i = find_nearest_nav_node(tp.from_pos, nav_nodes);
-        let tn_i = find_nearest_nav_node(tp.to_pos, nav_nodes);
-        if fn_i >= 0 && tn_i >= 0 && fn_i != tn_i {
-            tp_links[tp_link_cnt] = (fn_i as u16, tn_i as u16, ti as u8);
-            tp_link_cnt += 1;
+    if let Some(ov) = overlay {
+        tp_link_cnt = ov.tp_link_cnt as usize;
+        tp_links[..tp_link_cnt].copy_from_slice(&ov.tp_links[..tp_link_cnt]);
+    } else {
+        for (ti, tp) in teleporters.iter().enumerate() {
+            if !tp.active || tp_link_cnt >= 4 {
+                continue;
+            }
+            let fn_i = find_nearest_nav_node(tp.from_pos, nav_nodes);
+            let tn_i = find_nearest_nav_node(tp.to_pos, nav_nodes);
+            if fn_i >= 0 && tn_i >= 0 && fn_i != tn_i {
+                tp_links[tp_link_cnt] = (fn_i as u16, tn_i as u16, ti as u8);
+                tp_link_cnt += 1;
+            }
         }
     }
 
@@ -462,20 +708,90 @@ pub fn compute_nav_waypoint_full(
 
     let mut best_slot = 0usize;
     let mut best_h = h0;
-    let compact_mp = nav_nodes.len() <= 1024;
+    let compact_mp = nav_nodes.len() <= MAX_NAV_OVERLAY_NODES;
     let has_col = !bsp_col.tris.is_empty();
+    let mut open_heap = [0u16; MAX_ASTAR];
+    let mut heap_len = 1usize;
+    let mut heap_pos = [u16::MAX; MAX_ASTAR];
+    let mut node_slot = [u16::MAX; MAX_NAV_OVERLAY_NODES];
+    open_heap[0] = 0;
+    heap_pos[0] = 0;
+    if compact_mp {
+        node_slot[start] = 0;
+    }
 
-    for _iter in 0..MAX_ASTAR {
-        let mut cur_slot = usize::MAX;
-        let mut cur_f = f32::MAX;
-        for s in 0..count {
-            if !closed[s] && f_cost[s] < cur_f {
-                cur_f = f_cost[s];
-                cur_slot = s;
+    #[inline]
+    fn heap_swap(
+        open_heap: &mut [u16; MAX_ASTAR],
+        heap_pos: &mut [u16; MAX_ASTAR],
+        a: usize,
+        b: usize,
+    ) {
+        let sa = open_heap[a];
+        let sb = open_heap[b];
+        open_heap[a] = sb;
+        open_heap[b] = sa;
+        heap_pos[sb as usize] = a as u16;
+        heap_pos[sa as usize] = b as u16;
+    }
+
+    #[inline]
+    fn heap_sift_up(
+        open_heap: &mut [u16; MAX_ASTAR],
+        heap_pos: &mut [u16; MAX_ASTAR],
+        f_cost: &[f32; MAX_ASTAR],
+        mut idx: usize,
+    ) {
+        while idx > 0 {
+            let p = (idx - 1) >> 1;
+            if f_cost[open_heap[idx] as usize] < f_cost[open_heap[p] as usize] {
+                heap_swap(open_heap, heap_pos, idx, p);
+                idx = p;
+            } else {
+                break;
             }
         }
-        if cur_slot == usize::MAX {
+    }
+
+    #[inline]
+    fn heap_sift_down(
+        open_heap: &mut [u16; MAX_ASTAR],
+        heap_pos: &mut [u16; MAX_ASTAR],
+        f_cost: &[f32; MAX_ASTAR],
+        heap_len: usize,
+        mut idx: usize,
+    ) {
+        loop {
+            let l = (idx << 1) + 1;
+            let r = l + 1;
+            let mut smallest = idx;
+            if l < heap_len && f_cost[open_heap[l] as usize] < f_cost[open_heap[smallest] as usize] {
+                smallest = l;
+            }
+            if r < heap_len && f_cost[open_heap[r] as usize] < f_cost[open_heap[smallest] as usize] {
+                smallest = r;
+            }
+            if smallest != idx {
+                heap_swap(open_heap, heap_pos, idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    for _iter in 0..MAX_ASTAR {
+        if heap_len == 0 {
             break;
+        }
+        let cur_slot = open_heap[0] as usize;
+        heap_len -= 1;
+        heap_pos[cur_slot] = u16::MAX;
+        if heap_len > 0 {
+            let last = open_heap[heap_len];
+            open_heap[0] = last;
+            heap_pos[last as usize] = 0;
+            heap_sift_down(&mut open_heap, &mut heap_pos, &f_cost, heap_len, 0);
         }
         closed[cur_slot] = true;
         let cur_n = node_id[cur_slot] as usize;
@@ -502,107 +818,119 @@ pub fn compute_nav_waypoint_full(
                 adj_len += 1;
             }
         }
-        // Recover reverse edges on compact indoor/MP navmeshes (`<= 1024` nodes: Damnation 745,
-        // Battle Creek 639, Hang 'Em High 509, Wizard 331, Chill Out 297) whenever `cur_n` hit
-        // the 4-neighbor pack cap (e.g. Damnation node 43 <-> 262, Chill Out node 38 <-> 99) or is a leaf!
-        if compact_mp && (ncnt >= 4 || ncnt <= 1) {
-            let cur_u16 = cur_n as u16;
-            for (ri, rn) in nav_nodes.iter().enumerate() {
+        if let Some(ov) = overlay {
+            // Fast O(1) lookup from precomputed reverse-edge + seam/drop overlay!
+            let ec = (ov.counts[cur_n] as usize).min(4);
+            for k in 0..ec {
                 if adj_len >= 8 {
                     break;
                 }
-                if ri == cur_n || rn.neighbor_count == 0 {
-                    continue;
+                let raw = ov.extra[cur_n][k];
+                let kind = if (raw & NAV_EDGE_BRIDGE_BIT) != 0 { 2 } else { 0 };
+                let nb = raw & 0x7FFF;
+                if (nb as usize) < nav_nodes.len() {
+                    adj[adj_len] = (nb, kind);
+                    adj_len += 1;
                 }
-                let rnc = (rn.neighbor_count as usize).min(4);
-                let mut points_here = false;
-                for rk in 0..rnc {
-                    if rn.neighbors[rk] == cur_u16 {
-                        points_here = true;
+            }
+        } else {
+            // Fallback (unit tests without `NavEdgeOverlay`): recover reverse edges & seams inline.
+            if compact_mp && (ncnt >= 4 || ncnt <= 1) {
+                let cur_u16 = cur_n as u16;
+                for (ri, rn) in nav_nodes.iter().enumerate() {
+                    if adj_len >= 8 {
                         break;
                     }
+                    if ri == cur_n || rn.neighbor_count == 0 {
+                        continue;
+                    }
+                    let rnc = (rn.neighbor_count as usize).min(4);
+                    let mut points_here = false;
+                    for rk in 0..rnc {
+                        if rn.neighbors[rk] == cur_u16 {
+                            points_here = true;
+                            break;
+                        }
+                    }
+                    if points_here {
+                        let ri_u16 = ri as u16;
+                        if !adj[..adj_len].iter().any(|&(id, _)| id == ri_u16) {
+                            adj[adj_len] = (ri_u16, 0);
+                            adj_len += 1;
+                        }
+                    }
                 }
-                if points_here {
+            }
+            if compact_mp && adj_len <= 2 && adj_len < 8 {
+                let mut best_seam: Option<(u16, f32)> = None;
+                let mut best_drop: Option<(u16, f32)> = None;
+                for (ri, rn) in nav_nodes.iter().enumerate() {
+                    if ri == cur_n || rn.neighbor_count == 0 {
+                        continue;
+                    }
                     let ri_u16 = ri as u16;
-                    if !adj[..adj_len].iter().any(|&(id, _)| id == ri_u16) {
-                        adj[adj_len] = (ri_u16, 0);
+                    if adj[..adj_len].iter().any(|&(id, _)| id == ri_u16) {
+                        continue;
+                    }
+                    let rdx = rn.centroid[0] - cur_c[0];
+                    let rdy = rn.centroid[1] - cur_c[1];
+                    let dxy2 = rdx * rdx + rdy * rdy;
+                    if dxy2 > 2.75 * 2.75 {
+                        continue;
+                    }
+                    let dz = rn.centroid[2] - cur_c[2];
+                    if dz.abs() <= 0.45 {
+                        if best_seam.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                            let clear = !has_col
+                                || (crate::collision::check_wall_segment(cur_c, rn.centroid, bsp_col).is_none()
+                                    && crate::collision::raycast_world(
+                                        [
+                                            (cur_c[0] + rn.centroid[0]) * 0.5,
+                                            (cur_c[1] + rn.centroid[1]) * 0.5,
+                                            (cur_c[2] + rn.centroid[2]) * 0.5 + 0.55,
+                                        ],
+                                        [0.0, 0.0, -1.0],
+                                        1.25,
+                                        bsp_col,
+                                    )
+                                    .is_some_and(|h| h.normal[2] >= 0.45));
+                            if clear {
+                                best_seam = Some((ri_u16, dxy2));
+                            }
+                        }
+                    } else if dz <= -1.10 && dz >= -2.45 && dxy2 <= 2.40 * 2.40 {
+                        if best_drop.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                            let clear = !has_col
+                                || (crate::collision::check_wall_segment(
+                                    cur_c,
+                                    [rn.centroid[0], rn.centroid[1], cur_c[2]],
+                                    bsp_col,
+                                )
+                                .is_none()
+                                    && crate::collision::raycast_world(
+                                        [rn.centroid[0], rn.centroid[1], rn.centroid[2] + 0.55],
+                                        [0.0, 0.0, -1.0],
+                                        1.25,
+                                        bsp_col,
+                                    )
+                                    .is_some_and(|h| h.normal[2] >= 0.45));
+                            if clear {
+                                best_drop = Some((ri_u16, dxy2));
+                            }
+                        }
+                    }
+                }
+                if let Some((si, _)) = best_seam {
+                    if adj_len < 8 {
+                        adj[adj_len] = (si, 2);
                         adj_len += 1;
                     }
                 }
-            }
-        }
-        // Runtime seam & balcony drop-off bridging on boundary/dead-end nodes of compact MP maps
-        // (connects Hang 'Em High center trench 0.75 wu seam, Damnation BlueUpper bridge/drop-down,
-        // and Wizard upper corner balcony drops cleanly with zero re-cook required!).
-        if compact_mp && adj_len <= 2 && adj_len < 8 {
-            let mut best_seam: Option<(u16, f32)> = None;
-            let mut best_drop: Option<(u16, f32)> = None;
-            for (ri, rn) in nav_nodes.iter().enumerate() {
-                if ri == cur_n || rn.neighbor_count == 0 {
-                    continue;
-                }
-                let ri_u16 = ri as u16;
-                if adj[..adj_len].iter().any(|&(id, _)| id == ri_u16) {
-                    continue;
-                }
-                let rdx = rn.centroid[0] - cur_c[0];
-                let rdy = rn.centroid[1] - cur_c[1];
-                let dxy2 = rdx * rdx + rdy * rdy;
-                if dxy2 > 2.75 * 2.75 {
-                    continue;
-                }
-                let dz = rn.centroid[2] - cur_c[2];
-                if dz.abs() <= 0.45 {
-                    if best_seam.map_or(true, |(_, bd2)| dxy2 < bd2) {
-                        let clear = !has_col
-                            || (crate::collision::check_wall_segment(cur_c, rn.centroid, bsp_col).is_none()
-                                && crate::collision::raycast_world(
-                                    [
-                                        (cur_c[0] + rn.centroid[0]) * 0.5,
-                                        (cur_c[1] + rn.centroid[1]) * 0.5,
-                                        (cur_c[2] + rn.centroid[2]) * 0.5 + 0.55,
-                                    ],
-                                    [0.0, 0.0, -1.0],
-                                    1.25,
-                                    bsp_col,
-                                )
-                                .is_some_and(|h| h.normal[2] >= 0.45));
-                        if clear {
-                            best_seam = Some((ri_u16, dxy2));
-                        }
+                if let Some((di, _)) = best_drop {
+                    if adj_len < 8 {
+                        adj[adj_len] = (di, 2);
+                        adj_len += 1;
                     }
-                } else if dz <= -1.10 && dz >= -2.45 && dxy2 <= 2.40 * 2.40 {
-                    if best_drop.map_or(true, |(_, bd2)| dxy2 < bd2) {
-                        let clear = !has_col
-                            || (crate::collision::check_wall_segment(
-                                cur_c,
-                                [rn.centroid[0], rn.centroid[1], cur_c[2]],
-                                bsp_col,
-                            )
-                            .is_none()
-                                && crate::collision::raycast_world(
-                                    [rn.centroid[0], rn.centroid[1], rn.centroid[2] + 0.55],
-                                    [0.0, 0.0, -1.0],
-                                    1.25,
-                                    bsp_col,
-                                )
-                                .is_some_and(|h| h.normal[2] >= 0.45));
-                        if clear {
-                            best_drop = Some((ri_u16, dxy2));
-                        }
-                    }
-                }
-            }
-            if let Some((si, _)) = best_seam {
-                if adj_len < 8 {
-                    adj[adj_len] = (si, 2);
-                    adj_len += 1;
-                }
-            }
-            if let Some((di, _)) = best_drop {
-                if adj_len < 8 {
-                    adj[adj_len] = (di, 2);
-                    adj_len += 1;
                 }
             }
         }
@@ -658,18 +986,28 @@ pub fn compute_nav_waypoint_full(
                 }
             }
             let cand_g = g_cost[cur_slot] + step_cost;
-            let mut existing = usize::MAX;
-            for s in 0..count {
-                if node_id[s] == nb {
-                    existing = s;
-                    break;
+            let existing = if compact_mp {
+                let sl = node_slot[nb as usize];
+                if sl != u16::MAX { sl as usize } else { usize::MAX }
+            } else {
+                let mut ex = usize::MAX;
+                for s in 0..count {
+                    if node_id[s] == nb {
+                        ex = s;
+                        break;
+                    }
                 }
-            }
+                ex
+            };
             if existing != usize::MAX {
                 if !closed[existing] && cand_g < g_cost[existing] {
                     g_cost[existing] = cand_g;
                     f_cost[existing] = cand_g + nav_h(nb_c, goal_pos);
                     parent[existing] = cur_slot as u16;
+                    let hp = heap_pos[existing];
+                    if hp != u16::MAX {
+                        heap_sift_up(&mut open_heap, &mut heap_pos, &f_cost, hp as usize);
+                    }
                 }
             } else if count < MAX_ASTAR {
                 let s = count;
@@ -678,6 +1016,14 @@ pub fn compute_nav_waypoint_full(
                 g_cost[s] = cand_g;
                 f_cost[s] = cand_g + nav_h(nb_c, goal_pos);
                 parent[s] = cur_slot as u16;
+                if compact_mp {
+                    node_slot[nb as usize] = s as u16;
+                }
+                let hi = heap_len;
+                heap_len += 1;
+                open_heap[hi] = s as u16;
+                heap_pos[s] = hi as u16;
+                heap_sift_up(&mut open_heap, &mut heap_pos, &f_cost, hi);
             }
         }
     }
@@ -3153,13 +3499,15 @@ impl World {
                 let reached_cached = !self.ai[idx].has_waypoint
                     || dist_sq_3(my_pos, self.ai[idx].next_waypoint) < 1.1 * 1.1
                     || dist_sq_3(my_pos, self.ai[idx].next_waypoint) > 45.0 * 45.0;
+                let stuck_repath = self.ai[idx].stuck_ticks >= 12
+                    && (self.ai[idx].stuck_ticks % 16) == 12;
                 let need_repath = !scheduler_enabled
                     || reached_cached
                     || new_behavior != prev_behavior
-                    || self.ai[idx].stuck_ticks >= 12
+                    || stuck_repath
                     || ((self.tick_count as usize + idx * 7) % 16) == 0;
                 if need_repath {
-                    if self.ai[idx].stuck_ticks >= 12 {
+                    if stuck_repath {
                         nav_node = -1;
                     }
                     let tps = &self.teleporters[..(self.teleporter_count as usize).min(crate::MAX_TELEPORTERS)];
@@ -3376,11 +3724,11 @@ impl World {
                 let fl = sqrtf_approx(dx * dx + dy * dy).max(1e-4);
                 let mut nx = dx / fl;
                 let mut ny = dy / fl;
-                // Bottomless-chasm / lethal cliff guard: before stepping forward on foot, if there is NO wall
-                // ahead, verify solid walkable floor exists within 4.65 wu below `my_pos[2]` at 0.85 wu ahead.
-                // Prevents bots from walking off Damnation's bottomless hydro chasm while NEVER blocking
-                // ascending ramps, low curbs, walls, or safe 1-story tactical drop-downs!
-                if self.bipeds[idx].on_ground && !self.bipeds[idx].on_ladder && !in_bc_door_tunnel && !col.tris.is_empty() {
+                // Bottomless-chasm / lethal cliff guard: only needed on maps with lethal open voids
+                // (e.g. Damnation's hydro chasm or campaign); skips 2 BSP raycasts/bot/tick on enclosed MP maps!
+                let need_abyss_guard = self.script_vm.mission_id == pack_format::campaign::DAMNATION_MISSION_ID
+                    || !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+                if need_abyss_guard && self.bipeds[idx].on_ground && !self.bipeds[idx].on_ladder && !in_bc_door_tunnel && !col.tris.is_empty() {
                     let bsp_only = col.without_props();
                     let is_abyss_step = |ux: f32, uy: f32| -> bool {
                         let px = my_pos[0] + ux * 0.85;

@@ -15825,13 +15825,16 @@ mod tier2_opence_parity_tests {
             };
             let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
             let (ch, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
-            let col = CollisionWorld::from_pack(ch, cells, tris);
+            let base_col = CollisionWorld::from_pack(ch, cells, tris);
             let (_pf_hdr, nav_nodes, _pf_edges) = pack_format::pack_pathfinding(&bsp_bytes, hdr).unwrap();
 
             let mut w = World::new(ch.spawn_pos, ch.spawn_facing);
             w.script_vm.mission_id = mid;
             w.configure_mp_teleporters(mid);
             let tps = &w.teleporters[..w.teleporter_count as usize];
+            let mut nav_overlay = ai::NavEdgeOverlay::EMPTY;
+            nav_overlay.rebuild(nav_nodes, base_col, tps);
+            let col = base_col.with_nav_overlay(&nav_overlay);
 
             // 1. Verify key multi-tier ramp & teleporter routes produce genuine advancing nav waypoints (never stuck at self!)
             if mid == pack_format::campaign::DAMNATION_MISSION_ID {

@@ -281,6 +281,7 @@ static mut BSP_FT_ORDER: [(usize, f32); 256] = [(0, 0.0); 256];
 static mut BSP_FAR_LIST: [usize; 256] = [0; 256];
 static mut BSP_NEAR_TILE_CMDS: [(u16, u16, u16); 1024] = [(0, 0, 0); 1024];
 static mut PROP_COL_GRID: halo_sim::collision::PropCollisionGrid = halo_sim::collision::PropCollisionGrid::EMPTY;
+static mut NAV_EDGE_OVERLAY: halo_sim::ai::NavEdgeOverlay = halo_sim::ai::NavEdgeOverlay::EMPTY;
 
 static mut SKY_DOME: [ColorVert; SKY_VERTS_COUNT] = [ColorVert { color: 0, x: 0.0, y: 0.0, z: 0.0 }; SKY_VERTS_COUNT];
 
@@ -1609,7 +1610,139 @@ unsafe fn psp_main_inner() {
         world.mp_objective.flags[1].carrier = world.player_index as u8;
         world.fp_weapon.on_flag_pickup();
     }
-    let start_screen = if test_menu_flag || !automated_run {
+    #[cfg(feature = "trailer-cam")]
+    let trailer_hero = file_exists_z(b"trailer_hero.flag\0");
+    #[cfg(not(feature = "trailer-cam"))]
+    let trailer_hero = false;
+    #[cfg(feature = "trailer-cam")]
+    let trailer_sky = !trailer_hero && file_exists_z(b"trailer_sky.flag\0");
+    #[cfg(not(feature = "trailer-cam"))]
+    let trailer_sky = false;
+    let trailer_hide_hud = trailer_hero || trailer_sky;
+    #[cfg(feature = "trailer-cam")]
+    let trailer_sky_cfg: Option<([f32; 3], [f32; 3], [f32; 3])> = if trailer_sky {
+        let mut buf = [0u8; 256];
+        let mut pbuf = [0u8; paths::PATH_BUF_LEN];
+        let resolved = paths::resolve_z(b"trailer_sky.cfg\0", &mut pbuf);
+        let n = unsafe {
+            let fd = sys::sceIoOpen(resolved.as_ptr(), IoOpenFlags::RD_ONLY, 0);
+            if fd.0 >= 0 {
+                let r = sys::sceIoRead(fd, buf.as_mut_ptr() as *mut core::ffi::c_void, buf.len() as u32);
+                sys::sceIoClose(fd);
+                if r > 0 { r as usize } else { 0 }
+            } else {
+                0
+            }
+        };
+        if n > 0 {
+            let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
+            let mut vals = [0.0f32; 9];
+            let mut cnt = 0usize;
+            for tok in s.split_whitespace() {
+                if cnt < 9 {
+                    if let Ok(v) = tok.parse::<f32>() {
+                        vals[cnt] = v;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt == 9 {
+                Some(([vals[0], vals[1], vals[2]], [vals[3], vals[4], vals[5]], [vals[6], vals[7], vals[8]]))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(feature = "trailer-cam")]
+    if trailer_sky && pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id) {
+        // Lively 4v4 / 5v5 Team Slayer bot battle right across center arena with zero countdown!
+        world.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+        world.mp_config.score_limit = 999;
+        world.mp_config.team1_bots = 5;
+        world.mp_config.team2_bots = 5;
+        world.mp_config.team1_color = 0; // Red
+        world.mp_config.team2_color = 1; // Blue
+        let _ = match active_mission_id {
+            10 => world.spawn_bloodgulch_bots(),
+            11 => world.spawn_battlecreek_bots(),
+            12 => world.spawn_hangemhigh_bots(),
+            13 => world.spawn_chillout_bots(),
+            14 => world.spawn_wizard_bots(),
+            _ => world.spawn_damnation_bots(),
+        };
+        // Pull bots gently closer to mid-field on huge outdoor Blood Gulch so clashes erupt immediately!
+        if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+            let mut ri = 0usize;
+            let mut bi_c = 0usize;
+            let red_mid: [[f32; 3]; 5] = [
+                [77.0, -126.0, 1.5], [72.0, -129.0, 1.5], [81.0, -123.0, 1.5],
+                [75.0, -133.0, 1.5], [84.0, -128.0, 1.5],
+            ];
+            let blue_mid: [[f32; 3]; 5] = [
+                [61.0, -112.0, 1.5], [66.0, -109.0, 1.5], [57.0, -115.0, 1.5],
+                [63.0, -105.0, 1.5], [54.0, -110.0, 1.5],
+            ];
+            for idx in 0..halo_sim::MAX_BIPEDS {
+                if idx == world.player_index || !world.bipeds[idx].active {
+                    continue;
+                }
+                if world.bipeds[idx].team == 0 && ri < 5 {
+                    world.bipeds[idx].pos = red_mid[ri];
+                    world.bipeds[idx].yaw = 2.35;
+                    ri += 1;
+                } else if world.bipeds[idx].team == 1 && bi_c < 5 {
+                    world.bipeds[idx].pos = blue_mid[bi_c];
+                    world.bipeds[idx].yaw = -0.80;
+                    bi_c += 1;
+                }
+            }
+        }
+        // Keep camera player biped completely invisible & non-blocking so bots only fight each other
+        let pi = world.player_index;
+        world.bipeds[pi].active = false;
+        world.bipeds[pi].health = 9999.0;
+        world.bipeds[pi].shield = 9999.0;
+    }
+    #[cfg(feature = "trailer-cam")]
+    if trailer_hero {
+        for bi in 0..halo_sim::MAX_BIPEDS {
+            world.ai[bi].enabled = false;
+            if bi != world.player_index && bi != 1 {
+                world.bipeds[bi].active = false;
+            }
+        }
+        for v in &mut world.vehicles {
+            v.active = false;
+        }
+        let hero = &mut world.bipeds[1];
+        *hero = halo_sim::Biped::EMPTY;
+        hero.active = true;
+        hero.model_id = 14; // Master Chief / Cyborg Spartan
+        hero.team = halo_sim::ai::TEAM_HUMAN;
+        hero.armor_color = 255; // Authentic retail Halo CE olive-green Master Chief armor!
+        hero.helmet = 0; // Classic Mark V
+        hero.visor_color = 0; // Gold visor
+        hero.armor_parts = pack_format::campaign::Armor { left: 0, right: 0, chest: 0, secondary: 0, detail: 0 };
+        hero.health = 75.0;
+        hero.max_health = 75.0;
+        hero.shield = 75.0;
+        hero.max_shield = 75.0;
+        hero.pos = [73.0, -132.0, 2.0];
+        hero.yaw = 2.05; // Facing canyon & curving Halo ring sky!
+        hero.pitch = 0.0;
+        hero.active_weapon = 0;
+        hero.weapons[0] = halo_sim::WeaponSlot {
+            kind: halo_sim::WeaponKind::AssaultRifle,
+            mag_ammo: 60,
+            reserve_ammo: 540,
+        };
+        world.bipeds[world.player_index].pos = [73.0, -132.0, 2.0];
+    }
+    let start_screen = if !trailer_hide_hud && (test_menu_flag || !automated_run) {
         MenuScreen::MainMenu
     } else {
         MenuScreen::None
@@ -2540,19 +2673,14 @@ unsafe fn psp_main_inner() {
             }
             &*(&raw const PROP_COL_GRID)
         };
-        let col_world = if !active_pack.is_empty() {
+        let base_col_world = if !active_pack.is_empty() {
             parse_header(active_pack)
                 .and_then(|h| pack_collision(active_pack, h))
                 .map(|(chdr, cells, tris)| CollisionWorld::from_pack(chdr, cells, tris))
                 .unwrap_or(CollisionWorld::EMPTY)
         } else {
             CollisionWorld::EMPTY
-        }.with_props(prop_col_bytes, cur_bsp_mask)
-         .with_prop_grid(prop_grid_ref)
-         .with_broken_glass(&bg_snap[..bg_cnt]);
-
-        // Step 4.3-4.7: Timed AI update pass (scheduler on -> <=16 @ 30 Hz, <=40 m @ 10 Hz, rest @ 2 Hz)
-        let t_ai_start = sys::sceKernelGetSystemTimeLow();
+        };
         let nav_nodes = if !active_pack.is_empty() {
             parse_header(active_pack)
                 .and_then(|h| pack_pathfinding(active_pack, h))
@@ -2561,6 +2689,25 @@ unsafe fn psp_main_inner() {
         } else {
             &[]
         };
+        let nav_overlay_ref = {
+            let tps = &world.teleporters[..(world.teleporter_count as usize).min(halo_sim::MAX_TELEPORTERS)];
+            let ov = &mut *(&raw mut NAV_EDGE_OVERLAY);
+            if !nav_nodes.is_empty()
+                && nav_nodes.len() <= halo_sim::ai::MAX_NAV_OVERLAY_NODES
+                && !ov.matches(nav_nodes, base_col_world, tps)
+            {
+                ov.rebuild(nav_nodes, base_col_world, tps);
+            }
+            &*(&raw const NAV_EDGE_OVERLAY)
+        };
+        let col_world = base_col_world
+            .with_props(prop_col_bytes, cur_bsp_mask)
+            .with_prop_grid(prop_grid_ref)
+            .with_nav_overlay(nav_overlay_ref)
+            .with_broken_glass(&bg_snap[..bg_cnt]);
+
+        // Step 4.3-4.7: Timed AI update pass (scheduler on -> <=16 @ 30 Hz, <=40 m @ 10 Hz, rest @ 2 Hz)
+        let t_ai_start = sys::sceKernelGetSystemTimeLow();
         let firing_positions = if !shared_ptr.is_null() {
             let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
             parse_shared_header(sh_bytes)
@@ -2573,7 +2720,7 @@ unsafe fn psp_main_inner() {
         let cutscene_freezes_game = world.hs_vm.loaded && (world.hs_vm.cinematic_active || world.hs_vm.camera_control);
         let mp_intermission = world.mp_winner >= 0;
         let mp_countdown = local_mp_countdown_ticks > 0;
-        let ai_stats = if cutscene_freezes_game || mp_intermission || mp_countdown {
+        let ai_stats = if trailer_hero || cutscene_freezes_game || mp_intermission || mp_countdown {
             halo_sim::ai::AiStepStats::default()
         } else {
             let sc_bytes = script_loader::loaded_script_bytes();
@@ -2603,6 +2750,22 @@ unsafe fn psp_main_inner() {
                 last_local_cd_sec = 0;
                 audio::play_ui_sfx(5, frame_idx);
             }
+        } else if trailer_hero {
+            // Keep hero Spartan planted solidly on Blood Gulch terrain & motionless during dramatic cinema orbit
+            let hx = 73.0f32;
+            let hy = -132.0f32;
+            let mut hz = world.bipeds[1].pos[2];
+            if !col_world.tris.is_empty() {
+                if let Some(gh) = raycast_world([hx, hy, 8.0], [0.0, 0.0, -1.0], 20.0, col_world.without_props()) {
+                    hz = gh.point[2];
+                }
+            }
+            world.bipeds[1].pos = [hx, hy, hz];
+            world.bipeds[1].on_ground = true;
+            world.bipeds[1].yaw = 2.05;
+            world.bipeds[1].vel = [0.0; 3];
+            world.bipeds[world.player_index].pos = [hx, hy, hz];
+            world.tick_count = world.tick_count.wrapping_add(1);
         } else if !cutscene_freezes_game {
             if !harness_mode && !menu.is_open() && record_input_flag {
                 rec_inp_push(pad_tick);
@@ -3170,7 +3333,84 @@ unsafe fn psp_main_inner() {
         let sh_off = world.hs_vm.shake_offset;
         let sh_rot = world.hs_vm.shake_rot;
         // OpenCE `matrix4x3_rotation_from_angles` (`matrix_math.c:674-685`) for exact 1:1 Halo CE cutscene cameras!
-        let (fwd, right_hs, up_hs) = if hs_cam_active && world.hs_vm.cam_fp_obj >= 0 {
+        #[cfg(feature = "trailer-cam")]
+        let (trailer_cam_pos, trailer_cam_fwd, trailer_cam_right, trailer_cam_up) = if trailer_hero {
+            let [hx, hy, hz] = world.bipeds[1].pos;
+            // Tight dramatic cinema orbit: close heroic framing on chest/helmet/MA5B Assault Rifle!
+            // Glides smoothly across a full 7.5+ seconds from front-left 3/4 to front-right 3/4
+            // with the curving Halo ring & Threshold moon sliding majestically behind the canyon rim.
+            let raw_t = ((frame_idx as f32) / 480.0).clamp(0.0, 1.0);
+            let t = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+            let hyaw = 2.05f32;
+            let ang = hyaw - 0.78 + t * 1.56;
+            let rad = 0.98 - 0.16 * t;
+            let cam_z = hz + 0.36 + 0.13 * t;
+            let tgt = [hx, hy, hz + 0.50 + 0.03 * t];
+            let (sa, ca) = sim_sin_cos(ang);
+            let cp = [hx + ca * rad, hy + sa * rad, cam_z];
+            let dx = tgt[0] - cp[0];
+            let dy = tgt[1] - cp[1];
+            let dz = tgt[2] - cp[2];
+            let dl = psp_math::sqrtf_approx(dx * dx + dy * dy + dz * dz).max(1e-4);
+            let f = [dx / dl, dy / dl, dz / dl];
+            let br = [f[1], -f[0], 0.0f32];
+            let rl = psp_math::sqrtf_approx(br[0] * br[0] + br[1] * br[1]).max(1e-4);
+            let r = [br[0] / rl, br[1] / rl, 0.0f32];
+            let u = [
+                r[1] * f[2] - r[2] * f[1],
+                r[2] * f[0] - r[0] * f[2],
+                r[0] * f[1] - r[1] * f[0],
+            ];
+            (Some(cp), f, r, u)
+        } else if trailer_sky {
+            let (p0, p1, tgt) = if let Some(cfg) = trailer_sky_cfg {
+                cfg
+            } else {
+                match active_mission_id {
+                    // Blood Gulch: wide dramatic canyon sky sweep overlooking battling bots & vehicles
+                    10 => ([50.0, -144.0, 15.0], [92.0, -104.0, 13.0], [69.0, -119.0, 1.0]),
+                    // Battle Creek: high bird's-eye diagonal over the creek & both bases
+                    11 => ([3.5, 4.5, 9.5], [24.5, 4.5, 8.5], [14.0, 14.0, 0.5]),
+                    // Hang 'Em High: sweeping open-sky courtyard overview above pillars & catwalks
+                    12 => ([5.0, -16.0, 6.5], [15.5, 11.0, 5.5], [21.5, -2.5, -5.0]),
+                    // Chill Out: high gallery indoor sweep across main central atrium
+                    13 => ([-2.5, 10.5, 4.3], [8.5, 10.0, 4.3], [3.5, 1.5, 1.0]),
+                    // Wizard: upper-rim indoor dome sweep looking down onto center cross-fire
+                    14 => ([-7.2, 6.2, 0.8], [7.2, 6.2, 0.8], [0.0, -0.5, -4.0]),
+                    // Damnation: cascading high balcony sweep across multi-tier blue ramps
+                    _ => ([9.5, -9.5, 9.0], [5.5, 2.5, 7.2], [-2.5, 6.0, 2.0]),
+                }
+            };
+            let raw_t = ((frame_idx as f32) / 360.0).clamp(0.0, 1.0);
+            let t = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+            let cp = [
+                p0[0] + (p1[0] - p0[0]) * t,
+                p0[1] + (p1[1] - p0[1]) * t,
+                p0[2] + (p1[2] - p0[2]) * t,
+            ];
+            let dx = tgt[0] - cp[0];
+            let dy = tgt[1] - cp[1];
+            let dz = tgt[2] - cp[2];
+            let dl = psp_math::sqrtf_approx(dx * dx + dy * dy + dz * dz).max(1e-4);
+            let f = [dx / dl, dy / dl, dz / dl];
+            let br = [f[1], -f[0], 0.0f32];
+            let rl = psp_math::sqrtf_approx(br[0] * br[0] + br[1] * br[1]).max(1e-4);
+            let r = [br[0] / rl, br[1] / rl, 0.0f32];
+            let u = [
+                r[1] * f[2] - r[2] * f[1],
+                r[2] * f[0] - r[0] * f[2],
+                r[0] * f[1] - r[1] * f[0],
+            ];
+            (Some(cp), f, r, u)
+        } else {
+            (None, [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0])
+        };
+        #[cfg(not(feature = "trailer-cam"))]
+        let (trailer_cam_pos, trailer_cam_fwd, trailer_cam_right, trailer_cam_up): (Option<[f32; 3]>, [f32; 3], [f32; 3], [f32; 3]) = (None, [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]);
+
+        let (fwd, right_hs, up_hs) = if trailer_cam_pos.is_some() {
+            (trailer_cam_fwd, trailer_cam_right, trailer_cam_up)
+        } else if hs_cam_active && world.hs_vm.cam_fp_obj >= 0 {
             // Attached vehicle first-person camera (`camera_set_first_person`, e.g. a30 `intro_pod_2` cockpit):
             // uses standard right-handed `(yaw, pitch, roll)` matching `Mat4::from_trs_zyx` 1:1!
             let cy = world.hs_vm.cam_orient[0] + sh_rot[0];
@@ -3277,7 +3517,9 @@ unsafe fn psp_main_inner() {
             }
         };
         let player_in_veh = world.biped_vehicle(world.player_index);
-        let cam_pos = if hs_cam_active {
+        let cam_pos = if let Some(tcp) = trailer_cam_pos {
+            tcp
+        } else if hs_cam_active {
             [
                 world.hs_vm.cam_pos[0] + sh_off[0],
                 world.hs_vm.cam_pos[1] + sh_off[1],
@@ -3352,7 +3594,11 @@ unsafe fn psp_main_inner() {
         // bottom-left/right corners, top corners) projecting hit distance onto `fwd` so hillsides, downward pitch,
         // crouching, and overhangs NEVER get sliced by the near plane!
         let t_near_0 = sys::sceKernelGetSystemTimeLow();
-        if !hs_cam_active && world.hs_vm.loaded && world.hs_vm.player_in_cryotube {
+        if trailer_hero {
+            near_plane = 0.14f32;
+        } else if trailer_sky {
+            near_plane = 0.45f32;
+        } else if !hs_cam_active && world.hs_vm.loaded && world.hs_vm.player_in_cryotube {
             near_plane = 0.06f32;
         } else if !hs_cam_active && !in_space_cutscene && !col_world.tris.is_empty() {
             // Cache adaptive near_plane when camera pose/crouch/BSP barely changed (~0.00 ms stationary
@@ -4685,7 +4931,7 @@ unsafe fn psp_main_inner() {
             // --- 3. Step 2.7: Real Cooked Xbox First-Person Weapon Model (with 4-light GE hardware lighting!) ---
             sys::sceGuClear(ClearBuffer::DEPTH_BUFFER_BIT);
             let tris_before_fp = triangles_drawn;
-            if !show_pelican_fp && (player.scoped || player.zoom_level > 0 || player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube) {
+            if trailer_hide_hud || (!show_pelican_fp && (player.scoped || player.zoom_level > 0 || player_in_veh.is_some() || hs_cam_active || world.hs_vm.cinematic_active || in_death_cam || world.hs_vm.player_in_cryotube)) {
                 // 3rd-person vehicle camera: FP weapon hidden
             } else {
                 static mut FP_LM_SMOOTH: [f32; 3] = [0.75, 0.75, 0.78];
@@ -4763,7 +5009,7 @@ unsafe fn psp_main_inner() {
         }
 
         // --- 4. Step 2.10: Minimal GE Sprite HUD + Debug Sync Check ---
-        let hud_drawn = if menu.is_open() {
+        let hud_drawn = if menu.is_open() || trailer_hide_hud {
             hud::HudDrawnState {
                 mag_ammo: world.player().weapons[world.player().active_weapon as usize].mag_ammo,
                 reserve_ammo: world.player().weapons[world.player().active_weapon as usize].reserve_ammo,
@@ -4821,7 +5067,7 @@ unsafe fn psp_main_inner() {
             };
             hud::draw_hud(world, &hud_ctx)
         };
-        if !menu.is_open() {
+        if !menu.is_open() && !trailer_hide_hud {
             if let mp_session::DuelSession::Playing { duel, ticket, .. } = &duel_session {
                 hud::draw_duel_overlay(
                     duel.phase(),
@@ -4909,7 +5155,7 @@ unsafe fn psp_main_inner() {
                 WeaponKind::RocketLauncher => "RL",
                 WeaponKind::Shotgun => "SG",
             };
-            if !menu.is_open() {
+            if !menu.is_open() && !trailer_hide_hud {
                 let is_mp_dbg = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);
                 let dbg_x1 = if is_mp_dbg { 302 } else { 366 };
                 draw_debug_banner_bg(102, 0, dbg_x1, 19, 0xC008_1018);

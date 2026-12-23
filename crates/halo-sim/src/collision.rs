@@ -289,6 +289,7 @@ pub struct CollisionWorld<'a> {
     pub bsp_mask: u16,
     pub broken_glass: &'a [u32],
     pub prop_grid: Option<&'a PropCollisionGrid>,
+    pub nav_overlay: Option<&'a crate::ai::NavEdgeOverlay>,
 }
 
 impl<'a> CollisionWorld<'a> {
@@ -300,6 +301,7 @@ impl<'a> CollisionWorld<'a> {
         bsp_mask: 0xFFFF,
         broken_glass: &[],
         prop_grid: None,
+        nav_overlay: None,
     };
 
     pub fn from_flat(tris: &'a [PackCollisionTri]) -> Self {
@@ -311,6 +313,7 @@ impl<'a> CollisionWorld<'a> {
             bsp_mask: 0xFFFF,
             broken_glass: &[],
             prop_grid: None,
+            nav_overlay: None,
         }
     }
 
@@ -323,6 +326,7 @@ impl<'a> CollisionWorld<'a> {
             bsp_mask: 0xFFFF,
             broken_glass: &[],
             prop_grid: None,
+            nav_overlay: None,
         }
     }
 
@@ -342,6 +346,12 @@ impl<'a> CollisionWorld<'a> {
     #[inline]
     pub fn with_prop_grid(mut self, grid: &'a PropCollisionGrid) -> Self {
         self.prop_grid = Some(grid);
+        self
+    }
+
+    #[inline]
+    pub fn with_nav_overlay(mut self, overlay: &'a crate::ai::NavEdgeOverlay) -> Self {
+        self.nav_overlay = Some(overlay);
         self
     }
 
