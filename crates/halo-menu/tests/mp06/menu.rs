@@ -217,7 +217,7 @@ fn mp06d_disappearing_peer_never_redirects_confirm_to_another_player() {
     ui.browse();
     device(|d| d.peers = vec![([6; 6], b"OTHER", NOW_US)]);
     ui.tap(CROSS);
-    assert!(ui.has("PLAYER OR ROOM HAS LEFT"));
+    assert!(ui.has("E412: PLAYER OR ROOM HAS LEFT"));
     assert_eq!(ui.menu.screen, MenuScreen::MultiplayerHome);
     assert!(device(|d| d.tx.is_empty()));
     assert!(calls().ends_with(&CLEAN));
@@ -232,13 +232,13 @@ fn mp06d_map_failures_and_wlan_off_return_an_actionable_message() {
     ui.tap(DOWN);
     ui.tap(DOWN);
     ui.tap(CROSS);
-    assert!(ui.has("CANNOT OPEN BSP0.HPAK"));
+    assert!(ui.has("E101: CANNOT OPEN BSP0.HPAK"));
     assert!(calls().is_empty());
     install(None);
     device(|d| d.off = true);
     ui.tap(CROSS);
     ui.frame(0);
-    assert!(ui.has("SWITCH WLAN ON AND RETRY"));
+    assert!(ui.has("E401: SWITCH WLAN ON AND RETRY"));
     assert!(calls().is_empty());
     device(|d| { d.off = false; d.state = 1; });
     card(|c| {
@@ -253,7 +253,7 @@ fn mp06d_map_failures_and_wlan_off_return_an_actionable_message() {
     ui.frame(0);
     assert!(ui.has("BLOOD GULCH"));
     for b in [DOWN, DOWN, CROSS, RIGHT] { ui.tap(b); }
-    assert!(ui.has("CANNOT OPEN PROPS.HPAK"));
+    assert!(ui.has("E103: CANNOT OPEN PROPS.HPAK"));
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn mp06d_rejection_and_timeout_recover_without_leaking_radio() {
             receive(server.receive(&mut Lobby::new(), LOCAL, ui.now, &hello).unwrap().unwrap());
         }
         ui.frame(0);
-        assert!(ui.has(if timeout { "HOST TIMED OUT" } else { "GAME VERSIONS DIFFER" }));
+        assert!(ui.has(if timeout { "E207: HOST TIMED OUT" } else { "E203: GAME VERSIONS DIFFER" }));
         assert_eq!(ui.menu.screen, MenuScreen::MultiplayerHome);
         assert!(calls().ends_with(&CLEAN));
         device(|d| d.found.clear());
@@ -347,7 +347,7 @@ fn mp08a_missing_start_tables_show_a_pack_error_before_wlan() {
     ui.tap(DOWN);
     ui.tap(DOWN);
     ui.tap(CROSS);
-    assert!(ui.has("UPDATE BSP0.HPAK STARTS"));
+    assert!(ui.has("E104: UPDATE BSP0.HPAK STARTS"));
     assert!(calls().is_empty());
 }
 
@@ -388,7 +388,7 @@ fn mp08e_playable_lobby_starts_load_cancels_and_restarts_with_fresh_ticket() {
 
     // Host cancels with Circle -> returns cleanly to lobby with cleared readiness
     ui.tap(CIRCLE);
-    assert!(ui.has("MATCH LOAD CANCELLED") && !ui.menu.lobby().unwrap().loading());
+    assert!(ui.has("E301: MATCH LOAD CANCELLED") && !ui.menu.lobby().unwrap().loading());
     assert!(!ui.menu.lobby().unwrap().is_ready(Seat::Host));
     assert!(!ui.menu.lobby().unwrap().is_ready(Seat::Guest));
 

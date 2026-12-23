@@ -182,11 +182,11 @@ impl<B: Backend> Network<B> {
     ) -> bool {
         let side = menu.network.as_ref().map_or(Seat::Host, |d| d.side);
         let Step::Live(mut link) = core::mem::replace(&mut self.step, Step::Idle) else {
-            self.exit(menu, side, Some("LOBBY CLOSED"));
+            self.exit(menu, side, Some("E208: LOBBY CLOSED"));
             return false;
         };
         let Some((room, _)) = menu.room.as_mut() else {
-            self.exit(menu, side, Some("LOBBY CLOSED"));
+            self.exit(menu, side, Some("E208: LOBBY CLOSED"));
             return false;
         };
         let res = link.tick_game(room, now, game, input).map_err(B::explain);
@@ -196,11 +196,11 @@ impl<B: Backend> Network<B> {
                 Phase::Rejected(reason) => Some(AdvanceErr::Static(refusal(reason))),
                 Phase::VersionMismatch { required, .. } => Some(AdvanceErr::Version(required)),
                 Phase::TimedOut => Some(AdvanceErr::Static(if dedicated {
-                    "SERVER TIMED OUT"
+                    "E207: SERVER TIMED OUT"
                 } else {
-                    "HOST TIMED OUT"
+                    "E207: HOST TIMED OUT"
                 })),
-                Phase::Cancelled => Some(AdvanceErr::Static("LOBBY CLOSED")),
+                Phase::Cancelled => Some(AdvanceErr::Static("E208: LOBBY CLOSED")),
                 _ => None,
             },
             Peer::Host(_) => None,
@@ -289,8 +289,18 @@ impl<B: Backend> Network<B> {
     }
 
     fn exit_version(&mut self, menu: &mut MenuState, side: Seat, required: GameVersion) {
-        let mut buf = [0u8; 48];
-        let msg = format_version_mismatch(&mut buf, required);
+        let mut inner = [0u8; 48];
+        let base = format_version_mismatch(&mut inner, required);
+        let mut out = [0u8; 48];
+        let prefix = b"E206: ";
+        let mut n = 0usize;
+        for &b in prefix.iter().chain(base.as_bytes().iter()) {
+            if n < out.len() {
+                out[n] = b;
+                n += 1;
+            }
+        }
+        let msg = core::str::from_utf8(&out[..n]).unwrap_or("E206: GAME UPDATE REQUIRED");
         self.exit(menu, side, Some(msg));
     }
 
@@ -331,8 +341,8 @@ impl<B: Backend> Network<B> {
                 if view.dedicated {
                     manifest.capabilities = halo_net::lobby::Capabilities::ARENA;
                 }
-                if manifest.available() == 0 { return Err("NO COMPATIBLE MAPS".into()); }
-                if manifest.simulation == 0 { return Err("INCOMPATIBLE BUILD".into()); }
+                if manifest.available() == 0 { return Err("E109: NO COMPATIBLE MAPS".into()); }
+                if manifest.simulation == 0 { return Err("E110: INCOMPATIBLE BUILD".into()); }
                 view.page = Page::Opening;
                 Ok(Step::Open(manifest))
             }
@@ -419,7 +429,7 @@ impl<B: Backend> Network<B> {
                         let mut room = Lobby::new();
                         room.set_profile(Seat::Host, content.profile);
                         let map = Map::ALL.into_iter().find(|&m| content.maps[m] != 0)
-                            .ok_or("NO COMPATIBLE MAPS")?;
+                            .ok_or("E109: NO COMPATIBLE MAPS")?;
                         room.apply_rules(Seat::Host, Rules { map, ..Rules::DUEL })
                             .map_err(|_| "CHECK MATCH RULES")?;
                         let mut controller = Controller::new(Seat::Host, input);
@@ -439,7 +449,7 @@ impl<B: Backend> Network<B> {
                         }).map_err(B::explain)?;
                         if let Some(dst) = first_peer {
                             let guest = Guest::new(dst, content, self.backend.seed().max(1), now)
-                                .map_err(|_| "FAILED TO JOIN")?
+                                .map_err(|_| "E209: FAILED TO JOIN")?
                                 .with_loader();
                             let link = Link::new(adapter, Peer::Guest(guest)).map_err(B::explain)?;
                             let mut room = Lobby::new();
@@ -500,7 +510,7 @@ impl<B: Backend> Network<B> {
                 let mut countdown_beep = false;
                 let mut countdown_go = false;
                 {
-                    let (room, controller) = menu.room.as_mut().ok_or("LOBBY CLOSED")?;
+                    let (room, controller) = menu.room.as_mut().ok_or("E208: LOBBY CLOSED")?;
                     if view.start_requested {
                         view.start_requested = false;
                         self.reported_failure = None;
@@ -567,12 +577,12 @@ impl<B: Backend> Network<B> {
                             }
                             Phase::TimedOut => {
                                 return Err(if view.dedicated {
-                                    "SERVER TIMED OUT"
+                                    "E207: SERVER TIMED OUT"
                                 } else {
-                                    "HOST TIMED OUT"
+                                    "E207: HOST TIMED OUT"
                                 }.into())
                             }
-                            Phase::Cancelled => return Err("LOBBY CLOSED".into()),
+                            Phase::Cancelled => return Err("E208: LOBBY CLOSED".into()),
                         },
                     }
                 }
@@ -598,21 +608,21 @@ impl<B: Backend> Network<B> {
 
 pub fn load_failure_message(reason: LoadFailure) -> &'static str {
     match reason {
-        LoadFailure::Cancelled => "MATCH LOAD CANCELLED",
-        LoadFailure::Read => "MAP FILE READ ERROR",
-        LoadFailure::Content => "MAP FILES DIFFER",
-        LoadFailure::Timeout => "MATCH LOAD TIMED OUT",
-        LoadFailure::PeerLeft => "OTHER PLAYER LEFT",
+        LoadFailure::Cancelled => "E301: MATCH LOAD CANCELLED",
+        LoadFailure::Read => "E302: MAP FILE READ ERROR",
+        LoadFailure::Content => "E303: MAP FILES DIFFER - RE-RUN SETUP",
+        LoadFailure::Timeout => "E304: MATCH LOAD TIMED OUT",
+        LoadFailure::PeerLeft => "E305: OTHER PLAYER LEFT",
     }
 }
 
 fn refusal(reason: Refusal) -> &'static str {
     match reason {
-        Refusal::Full => "ROOM FULL",
-        Refusal::Closed => "ROOM CLOSED",
-        Refusal::Simulation => "GAME VERSIONS DIFFER",
-        Refusal::Map => "MAP PACK MISMATCH - RE-RUN SETUP",
-        Refusal::UnsupportedRules => "ROOM RULES NOT SUPPORTED",
+        Refusal::Full => "E201: ROOM FULL",
+        Refusal::Closed => "E202: ROOM CLOSED",
+        Refusal::Simulation => "E203: GAME VERSIONS DIFFER",
+        Refusal::Map => "E204: MAP MISMATCH - RE-RUN SETUP",
+        Refusal::UnsupportedRules => "E205: ROOM RULES NOT SUPPORTED",
     }
 }
 
@@ -722,11 +732,30 @@ mod version_tests {
 
     #[test]
     fn map_refusal_message_is_actionable_and_fits_status_bar() {
-        let msg = refusal(Refusal::Map);
-        assert_eq!(msg, "MAP PACK MISMATCH - RE-RUN SETUP");
-        assert!(msg.len() <= 43, "must fit inside browser status bar");
+        for (reason, expected) in [
+            (Refusal::Full, "E201: ROOM FULL"),
+            (Refusal::Closed, "E202: ROOM CLOSED"),
+            (Refusal::Simulation, "E203: GAME VERSIONS DIFFER"),
+            (Refusal::Map, "E204: MAP MISMATCH - RE-RUN SETUP"),
+            (Refusal::UnsupportedRules, "E205: ROOM RULES NOT SUPPORTED"),
+        ] {
+            let msg = refusal(reason);
+            assert_eq!(msg, expected);
+            assert!(msg.len() <= 40, "{msg} too long for 480x272 browser status bar");
+        }
+        for (lf, expected) in [
+            (LoadFailure::Cancelled, "E301: MATCH LOAD CANCELLED"),
+            (LoadFailure::Read, "E302: MAP FILE READ ERROR"),
+            (LoadFailure::Content, "E303: MAP FILES DIFFER - RE-RUN SETUP"),
+            (LoadFailure::Timeout, "E304: MATCH LOAD TIMED OUT"),
+            (LoadFailure::PeerLeft, "E305: OTHER PLAYER LEFT"),
+        ] {
+            let msg = load_failure_message(lf);
+            assert_eq!(msg, expected);
+            assert!(msg.len() <= 40, "{msg} too long for 480x272 status bar");
+        }
         let mut m = MenuState::new(MenuScreen::DedicatedServer, 0, false);
-        m.set_status(msg);
-        assert_eq!(m.status_str(), msg);
+        m.set_status(refusal(Refusal::Map));
+        assert_eq!(m.status_str(), "E204: MAP MISMATCH - RE-RUN SETUP");
     }
 }

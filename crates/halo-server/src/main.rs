@@ -947,8 +947,15 @@ impl Arena {
                             if let Some(ref pkt) = reply {
                                 match pkt.message {
                                     protocol::Message::Reject(reason) => {
+                                        let code = match reason {
+                                            protocol::Refusal::Full => "E201",
+                                            protocol::Refusal::Closed => "E202",
+                                            protocol::Refusal::Simulation => "E203",
+                                            protocol::Refusal::Map => "E204",
+                                            protocol::Refusal::UnsupportedRules => "E205",
+                                        };
                                         println!(
-                                            "Rejected seat {} from {}: {:?} (map={:?} srv_digest={:08x})",
+                                            "Rejected seat {} from {}: {code} {:?} (map={:?} srv_digest={:08x})",
                                             slot + 1,
                                             c.addr,
                                             reason,
@@ -960,7 +967,7 @@ impl Arena {
                                         let mut vbuf = [0u8; 20];
                                         let req = required.format_str(&mut vbuf);
                                         println!(
-                                            "Rejected seat {} from {}: VersionMismatch (required={req} srv_sim={revision})",
+                                            "Rejected seat {} from {}: E206 VersionMismatch (required={req} srv_sim={revision})",
                                             slot + 1,
                                             c.addr
                                         );

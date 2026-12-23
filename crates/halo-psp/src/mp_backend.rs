@@ -28,14 +28,14 @@ impl<'a> Platform<'a> {
 
 fn problem(issue: Problem) -> &'static str {
     match (issue.file, issue.reason) {
-        ("bsp0.hpak", Failure::Open(_)) => "CANNOT OPEN BSP0.HPAK",
-        ("shared.hpak", Failure::Open(_)) => "CANNOT OPEN SHARED.HPAK",
-        ("props.hpak", Failure::Open(_)) => "CANNOT OPEN PROPS.HPAK",
-        ("bsp0.hpak", Failure::Starts(_)) => "UPDATE BSP0.HPAK STARTS",
-        ("bsp0.hpak", _) => "CHECK BSP0.HPAK DATA",
-        ("shared.hpak", _) => "CHECK SHARED.HPAK DATA",
-        ("props.hpak", _) => "CHECK PROPS.HPAK DATA",
-        _ => "MAP READ ERROR",
+        ("bsp0.hpak", Failure::Open(_)) => "E101: CANNOT OPEN BSP0.HPAK",
+        ("shared.hpak", Failure::Open(_)) => "E102: CANNOT OPEN SHARED.HPAK",
+        ("props.hpak", Failure::Open(_)) => "E103: CANNOT OPEN PROPS.HPAK",
+        ("bsp0.hpak", Failure::Starts(_)) => "E104: UPDATE BSP0.HPAK STARTS",
+        ("bsp0.hpak", _) => "E105: CHECK BSP0.HPAK DATA",
+        ("shared.hpak", _) => "E106: CHECK SHARED.HPAK DATA",
+        ("props.hpak", _) => "E107: CHECK PROPS.HPAK DATA",
+        _ => "E108: MAP READ ERROR",
     }
 }
 
@@ -59,7 +59,7 @@ impl Backend for Platform<'_> {
         let manifest = catalog.manifest();
         self.catalog = Some(catalog);
         if manifest.available() == 0 {
-            return Err(self.map_problem(Map::BattleCreek).unwrap_or("NO COMPATIBLE MAPS"));
+            return Err(self.map_problem(Map::BattleCreek).unwrap_or("E109: NO COMPATIBLE MAPS"));
         }
         Ok(manifest)
     }
@@ -78,29 +78,29 @@ impl Backend for Platform<'_> {
 
     fn explain(error: Error) -> &'static str {
         match error {
-            Error::WlanOff => "SWITCH WLAN ON AND RETRY",
-            Error::Busy => "NETWORK BUSY - RETRY",
-            Error::Timeout => "CONNECTION TIMED OUT",
-            Error::LinkLost | Error::Closed => "CONNECTION LOST",
-            Error::BadPeers | Error::BadScan => "BAD NETWORK LIST - RETRY",
-            Error::InvalidSelection | Error::InvalidPeer => "PLAYER OR ROOM HAS LEFT",
-            Error::Protocol(_) => "LOBBY PROTOCOL ERROR",
-            Error::ControlFailed => "NETWORK CONNECTION FAILED",
-            Error::Sdk("scan" | "results" | "peers", _) => "NETWORK SEARCH FAILED",
-            Error::Sdk("create", _) => "CANNOT CREATE ROOM",
-            Error::Sdk("join", _) => "CANNOT JOIN ROOM",
-            Error::Sdk("room full", _) => "SERVER FULL",
-            Error::Sdk("room list expired", _) => "SERVER STOPPED RESPONDING",
-            Error::Sdk("wifi profile", _) => "CHECK WI-FI PROFILE",
-            Error::Sdk("UDP socket", _) => "CANNOT OPEN UDP SOCKET",
-            Error::Sdk("UDP connect", _) => "UDP CONNECT FAILED",
-            Error::Sdk("UDP send" | "UDP receive", 111) => "PORT REFUSED - CHECK SERVER",
-            Error::Sdk("UDP send" | "UDP receive", 117) => "SERVER UNREACHABLE - CHECK WI-FI",
-            Error::Sdk("UDP send" | "UDP receive", 114 | 115 | 118) => "NO ROUTE - CHECK WI-FI",
-            Error::Sdk("UDP send", _) => "UDP SEND FAILED - SEE MP_TRACE.TXT",
-            Error::Sdk("UDP receive", _) => "UDP RECEIVE FAILED - SEE MP_TRACE.TXT",
-            Error::Sdk("PDP" | "PDP receive" | "PDP send" | "PDP delete", _) => "LOBBY CONNECTION FAILED",
-            Error::Sdk(_, _) => "NETWORK SETUP FAILED",
+            Error::WlanOff => "E401: SWITCH WLAN ON AND RETRY",
+            Error::Busy => "E402: NETWORK BUSY - RETRY",
+            Error::Timeout => "E403: CONNECTION TIMED OUT",
+            Error::LinkLost | Error::Closed => "E404: CONNECTION LOST",
+            Error::BadPeers | Error::BadScan => "E412: BAD NETWORK LIST - RETRY",
+            Error::InvalidSelection | Error::InvalidPeer => "E412: PLAYER OR ROOM HAS LEFT",
+            Error::Protocol(_) => "E412: LOBBY PROTOCOL ERROR",
+            Error::ControlFailed => "E412: NETWORK CONNECTION FAILED",
+            Error::Sdk("scan" | "results" | "peers", _) => "E412: NETWORK SEARCH FAILED",
+            Error::Sdk("create", _) => "E412: CANNOT CREATE ROOM",
+            Error::Sdk("join", _) => "E412: CANNOT JOIN ROOM",
+            Error::Sdk("room full", _) => "E405: SERVER FULL",
+            Error::Sdk("room list expired", _) => "E406: SERVER STOPPED RESPONDING",
+            Error::Sdk("wifi profile", _) => "E407: CHECK WI-FI PROFILE",
+            Error::Sdk("UDP socket", _) => "E411: CANNOT OPEN UDP SOCKET",
+            Error::Sdk("UDP connect", _) => "E411: UDP CONNECT FAILED",
+            Error::Sdk("UDP send" | "UDP receive", 111) => "E408: PORT REFUSED - CHECK SERVER",
+            Error::Sdk("UDP send" | "UDP receive", 117) => "E409: SERVER UNREACHABLE - CHECK WI-FI",
+            Error::Sdk("UDP send" | "UDP receive", 114 | 115 | 118) => "E410: NO ROUTE - CHECK WI-FI",
+            Error::Sdk("UDP send", _) => "E411: UDP SEND FAILED",
+            Error::Sdk("UDP receive", _) => "E411: UDP RECEIVE FAILED",
+            Error::Sdk("PDP" | "PDP receive" | "PDP send" | "PDP delete", _) => "E412: LOBBY CONNECTION FAILED",
+            Error::Sdk(_, _) => "E412: NETWORK SETUP FAILED",
         }
     }
 }

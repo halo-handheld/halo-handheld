@@ -63,12 +63,12 @@ fn category_lite_and_ef0_path_resolution() {
 fn inet_errors_point_to_the_failing_operation() {
     use halo_menu::lobby::network::Backend;
     use mp_backend::Platform;
-    assert_eq!(Platform::explain(Error::Sdk("UDP receive", 111)), "PORT REFUSED - CHECK SERVER");
-    assert_eq!(Platform::explain(Error::Sdk("UDP send", 117)), "SERVER UNREACHABLE - CHECK WI-FI");
-    assert_eq!(Platform::explain(Error::Sdk("UDP send", 118)), "NO ROUTE - CHECK WI-FI");
-    assert!(Platform::explain(Error::Sdk("UDP send", 22)).starts_with("UDP SEND"));
-    assert!(Platform::explain(Error::Sdk("UDP receive", 22)).starts_with("UDP RECEIVE"));
-    assert_eq!(Platform::explain(Error::Sdk("PDP send", 22)), "LOBBY CONNECTION FAILED");
+    assert_eq!(Platform::explain(Error::Sdk("UDP receive", 111)), "E408: PORT REFUSED - CHECK SERVER");
+    assert_eq!(Platform::explain(Error::Sdk("UDP send", 117)), "E409: SERVER UNREACHABLE - CHECK WI-FI");
+    assert_eq!(Platform::explain(Error::Sdk("UDP send", 118)), "E410: NO ROUTE - CHECK WI-FI");
+    assert!(Platform::explain(Error::Sdk("UDP send", 22)).starts_with("E411: UDP SEND"));
+    assert!(Platform::explain(Error::Sdk("UDP receive", 22)).starts_with("E411: UDP RECEIVE"));
+    assert_eq!(Platform::explain(Error::Sdk("PDP send", 22)), "E412: LOBBY CONNECTION FAILED");
 }
 
 #[path = "mp06/card.rs"]
