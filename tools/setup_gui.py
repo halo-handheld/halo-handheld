@@ -136,12 +136,21 @@ def check_tools_detail(need_eboot: bool) -> dict:
     rust_ok = shutil.which("cargo") is not None and shutil.which("rustc") is not None
     cargo_psp_ok = shutil.which("cargo-psp") is not None
     pspdev_ok = shutil.which("mksfo") is not None and shutil.which("pack-pbp") is not None
+    prebuilt_cook = core.auto_find_halo_cook()
     prebuilt = core.auto_find_eboot() if need_eboot else None
+    need_compile_cook = prebuilt_cook is None
     need_compile = need_eboot and prebuilt is None
-    missing = core.check_tools(need_eboot=need_compile)
-    tools = [
-        {"name": "Rust (cargo / rustc)", "ok": rust_ok, "required": True, "fix": "https://rustup.rs"},
-    ]
+    missing = core.check_tools(need_eboot=need_compile, need_cook=need_compile_cook)
+    tools = []
+    if prebuilt_cook is not None:
+        tools.append({
+            "name": f"Prebuilt Converter ({prebuilt_cook.name})",
+            "ok": True,
+            "required": True,
+            "fix": "",
+        })
+    else:
+        tools.append({"name": "Rust (cargo / rustc)", "ok": rust_ok, "required": True, "fix": "https://rustup.rs"})
     if prebuilt is not None:
         tools.append({
             "name": f"Prebuilt EBOOT ({prebuilt.name})",
@@ -149,19 +158,25 @@ def check_tools_detail(need_eboot: bool) -> dict:
             "required": True,
             "fix": "",
         })
-    tools.extend([
-        {"name": "cargo-psp", "ok": cargo_psp_ok, "required": need_compile, "fix": "cargo install cargo-psp"},
-        {
-            "name": "PSPDEV (mksfo / pack-pbp)",
-            "ok": pspdev_ok,
-            "required": need_compile,
-            "fix": "https://pspdev.github.io/installation.html",
-        },
-    ])
+    if need_compile:
+        tools.extend([
+            {"name": "cargo-psp", "ok": cargo_psp_ok, "required": True, "fix": "cargo install cargo-psp"},
+            {
+                "name": "PSPDEV (mksfo / pack-pbp)",
+                "ok": pspdev_ok,
+                "required": True,
+                "fix": "https://pspdev.github.io/installation.html",
+            },
+        ])
+    xiso = core.find_extract_xiso()
+    if xiso is not None:
+        tools.append({"name": f"ISO Extractor ({xiso.name})", "ok": True, "required": False, "fix": ""})
     return {
         "ok": len(missing) == 0,
         "tools": tools,
+        "prebuilt_cook": str(prebuilt_cook) if prebuilt_cook is not None else "",
         "prebuilt_eboot": str(prebuilt) if prebuilt is not None else "",
+        "has_xiso": xiso is not None,
         "missing_text": "\n\n".join(missing),
         "platform": platform.system(),
     }
@@ -169,28 +184,47 @@ def check_tools_detail(need_eboot: bool) -> dict:
 
 def validate_maps(raw_path: str, mode: str) -> dict:
     if not raw_path.strip():
-        return {"ok": False, "error": "Enter or pick your extracted Xbox game folder (or its maps/ folder).", "items": []}
+        return {"ok": False, "error": "Enter or pick your Xbox .iso file or extracted maps/ folder.", "items": []}
     picked = core.clean_user_path(raw_path)
+    xiso = core.find_extract_xiso()
     if picked.is_file() and picked.suffix.lower() in (".iso", ".xiso"):
+        if xiso is not None:
+            return {
+                "ok": True,
+                "error": "",
+                "items": [{"name": picked.name, "ok": True, "message": "Xbox ISO ready — will auto-extract with extract-xiso!"}],
+                "resolved": str(picked),
+                "is_iso": True,
+            }
         return {
             "ok": False,
             "error": (
-                f"You selected an ISO file ({picked.name}). Extract it first using extract-xiso "
-                "(click 'How to extract from your Xbox ISO' below), then select the extracted folder."
+                f"You selected an ISO file ({picked.name}), and extract-xiso was not found. "
+                "Download extract-xiso from https://github.com/XboxDev/extract-xiso/releases "
+                "and place it in this folder (or Downloads), or extract the ISO first."
             ),
             "items": [],
         }
     if not picked.is_dir():
-        return {"ok": False, "error": f"Folder not found: {picked}", "items": []}
+        return {"ok": False, "error": f"Folder or ISO not found: {picked}", "items": []}
 
     maps_dir, isos = core.resolve_maps_dir(picked)
     if isos:
+        if xiso is not None:
+            return {
+                "ok": True,
+                "error": "",
+                "items": [{"name": isos[0].name, "ok": True, "message": "Xbox ISO found — will auto-extract with extract-xiso!"}],
+                "resolved": str(isos[0]),
+                "is_iso": True,
+            }
         names = ", ".join(p.name for p in isos[:3])
         return {
             "ok": False,
             "error": (
-                f"Found ISO file(s) ({names}), not extracted .map files yet. "
-                "Follow 'How to extract from your Xbox ISO' below, then pick the extracted folder."
+                f"Found ISO file(s) ({names}), and extract-xiso was not found. "
+                "Put extract-xiso in this folder (or Downloads) so Setup can extract it automatically, "
+                "or unpack it manually first."
             ),
             "items": [],
         }
@@ -256,6 +290,12 @@ def build_worker(
 ) -> None:
     try:
         core.ensure_path_env()
+        if maps_dir.is_file() and maps_dir.suffix.lower() in (".iso", ".xiso"):
+            STATE.set_status(f"Extracting Xbox ISO ({maps_dir.name})...")
+            STATE.log(f"=== Extracting Xbox ISO: {maps_dir.name} ===")
+            maps_dir = core.extract_iso(maps_dir, out_dir.parent / "_extracted_iso", log_fn=STATE.log)
+            STATE.log(f"Using extracted maps folder: {maps_dir}")
+
         required = core.REQUIRED_MAPS_ALL if mode == "all" else core.REQUIRED_MAPS_MP
         maps_files: dict[str, Path] = {}
         for name in required:
@@ -267,9 +307,15 @@ def build_worker(
                 raise RuntimeError(f"Invalid {found.name}: {reason}")
             maps_files[name] = found
 
-        STATE.set_status("Building asset converter (halo-cook)...")
-        STATE.log("=== Building halo-cook (isolated host build, skips rust-psp) ===")
-        cook_bin = core.build_halo_cook_isolated()
+        prebuilt_cook = core.auto_find_halo_cook()
+        if prebuilt_cook is not None:
+            STATE.set_status(f"Using prebuilt converter ({prebuilt_cook.name})...")
+            STATE.log(f"=== Using prebuilt halo-cook ({prebuilt_cook.name}) — zero Rust build! ===")
+            cook_bin = prebuilt_cook
+        else:
+            STATE.set_status("Building asset converter (halo-cook)...")
+            STATE.log("=== Building halo-cook (isolated host build, skips rust-psp) ===")
+            cook_bin = core.build_halo_cook_isolated()
         STATE.log(f"Ready: {cook_bin}")
 
         packs_dir = out_dir / "packs"
@@ -284,7 +330,7 @@ def build_worker(
         STATE.log("\n=== Converting HUD pack (hud.hpak) ===")
         run_step([str(cook_bin), str(maps_files["bloodgulch"]), "--hud", "--out", str(ui_out)])
 
-        STATE.set_status("Converting first-person weapons pack (all 7 weapons)...")
+        STATE.set_status("Converting first-person weapons pack (all 8 weapons)...")
         STATE.log("\n=== Converting FP weapons pack (fp_weapons.hpak) ===")
         run_step([str(cook_bin), str(maps_files["bloodgulch"]), "--fp", "--out", str(ui_out)])
 
@@ -765,10 +811,10 @@ class Handler(BaseHTTPRequestHandler):
             if not tools["ok"]:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"started": False, "error": "Missing required build tools (see Step 1)."})
                 return
-            if not packs_only and platform.system() == "Windows":
+            if not packs_only and platform.system() == "Windows" and not tools.get("prebuilt_eboot"):
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
-                    {"started": False, "error": "Building EBOOT.PBP requires macOS, Linux, or Windows WSL2 (Ubuntu)."},
+                    {"started": False, "error": "Building EBOOT.PBP from source requires macOS, Linux, or Windows WSL2. Place a prebuilt EBOOT.PBP in this folder to build on native Windows!"},
                 )
                 return
             mode = body.get("mode", "mp")

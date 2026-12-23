@@ -12,6 +12,8 @@ pub mod script_pack;
 pub mod hud_pack;
 pub mod strip;
 pub mod ui_pack;
+pub mod wizard;
+pub mod xiso;
 
 use halo_tags::{ai::SbspPathfinding, bitmap::DecodedBitmap, BspSection, ShaderSurfaceKind};
 use far_terrain::{build_far_terrain_with_overflow, is_outdoor_terrain_shader};

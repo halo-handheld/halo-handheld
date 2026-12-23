@@ -78,6 +78,7 @@ jobs:
           mkdir -p release-artifacts/PSP/GAME/HALO
           cp target/mipsel-sony-psp/release/EBOOT.PBP release-artifacts/EBOOT.PBP
           cp target/mipsel-sony-psp/release/EBOOT.PBP release-artifacts/PSP/GAME/HALO/EBOOT.PBP
+          cp docs/ERROR_CODES.txt release-artifacts/PSP/GAME/HALO/ERROR_CODES.txt
           (cd release-artifacts && zip -r "halo-handheld-${GITHUB_REF_NAME}-psp.zip" PSP)
       - name: Upload PSP artifacts
         uses: actions/upload-artifact@v4
@@ -86,6 +87,64 @@ jobs:
           path: |
             release-artifacts/EBOOT.PBP
             release-artifacts/halo-handheld-*-psp.zip
+
+  build-cook:
+    name: Build halo-cook (${{ matrix.label }})
+    needs: verify-and-test
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x64
+            bin: halo-cook
+            out: halo-cook-linux-x64
+          - os: macos-latest
+            label: macos-arm64
+            bin: halo-cook
+            out: halo-cook-macos-arm64
+          - os: windows-latest
+            label: windows-x64
+            bin: halo-cook.exe
+            out: halo-cook-windows-x64.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain from rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-01
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+      - name: Build isolated halo-cook (zero rust-psp dependency)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p cook-ws/crates cook-artifacts
+          cp -r crates/pack-format crates/halo-tags crates/halo-cook cook-ws/crates/
+          cat > cook-ws/Cargo.toml <<'EOF'
+          [workspace]
+          resolver = "2"
+          members = ["crates/pack-format", "crates/halo-tags", "crates/halo-cook"]
+
+          [workspace.package]
+          edition = "2021"
+          license = "AGPL-3.0-only"
+          publish = false
+
+          [workspace.dependencies]
+          bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
+          miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+          pack-format = { path = "crates/pack-format" }
+          halo-tags = { path = "crates/halo-tags" }
+          EOF
+          cargo build --release --manifest-path cook-ws/Cargo.toml -p halo-cook
+          cp "cook-ws/target/release/${{ matrix.bin }}" "cook-artifacts/${{ matrix.out }}"
+      - name: Upload halo-cook binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: cook-${{ matrix.label }}
+          path: cook-artifacts/${{ matrix.out }}
 
   build-linux-server:
     name: Build Linux Server & Directory
@@ -119,7 +178,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-psp, build-linux-server]
+    needs: [build-psp, build-cook, build-linux-server]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -129,11 +188,40 @@ jobs:
           path: dist
       - uses: actions/download-artifact@v4
         with:
+          name: cook-linux-x64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: cook-macos-arm64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: cook-windows-x64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
           name: server-artifacts
           path: dist
+      - name: Package deterministic zero-toolchain Setup bundles (Windows / macOS / Linux)
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          for spec in \
+            "linux-x64:halo-cook-linux-x64:halo-cook-${TAG}-linux-x64" \
+            "macos-arm64:halo-cook-macos-arm64:halo-cook-${TAG}-macos-arm64" \
+            "windows-x64:halo-cook-windows-x64.exe:halo-cook-${TAG}-windows-x64.exe"; do
+            IFS=':' read -r label src tagged <<< "$spec"
+            python3 tools/release.py \
+              --build-bundle "${TAG}" \
+              --bundle-label "${label}" \
+              --bundle-eboot dist/EBOOT.PBP \
+              --bundle-cook "dist/${src}" \
+              --bundle-out "dist/halo-handheld-setup-${TAG}-${label}.zip"
+            mv "dist/${src}" "dist/${tagged}"
+          done
       - name: Generate SHA256SUMS.txt & sanitized release notes
         run: |
-          (cd dist && sha256sum EBOOT.PBP halo-handheld-*.zip halo-server-*.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum EBOOT.PBP halo-handheld-*.zip halo-cook-* halo-server-*.tar.gz > SHA256SUMS.txt)
           python3 tools/release.py --extract-notes "${GITHUB_REF_NAME}" > release-notes.md
           cat release-notes.md
       - name: Publish GitHub Release
@@ -149,6 +237,7 @@ jobs:
           gh release create "$TAG" \
             dist/EBOOT.PBP \
             dist/halo-handheld-*.zip \
+            dist/halo-cook-* \
             dist/halo-server-*.tar.gz \
             dist/SHA256SUMS.txt \
             --title "Halo Handheld ${TITLE}" \

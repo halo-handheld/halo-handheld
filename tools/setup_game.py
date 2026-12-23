@@ -86,16 +86,17 @@ def ensure_path_env() -> None:
     os.environ["PATH"] = os.pathsep.join(parts)
 
 
-def check_tools(need_eboot: bool) -> list[str]:
+def check_tools(need_eboot: bool, need_cook: bool = True) -> list[str]:
     """Check required command-line tools and return plain-English problems."""
     ensure_path_env()
     missing: list[str] = []
 
-    if shutil.which("cargo") is None or shutil.which("rustc") is None:
+    if (need_cook or need_eboot) and (shutil.which("cargo") is None or shutil.which("rustc") is None):
         missing.append(
             "Rust compiler (cargo / rustc)\n"
             "  Install it from https://rustup.rs (run the one-line command there),\n"
-            "  then close and reopen your terminal."
+            "  then close and reopen your terminal.\n"
+            "  (Tip: Download the prebuilt setup bundle from GitHub Releases to skip Rust completely!)"
         )
 
     if need_eboot:
@@ -184,7 +185,7 @@ def prompt_maps_dir() -> Path:
 def prompt_mode() -> str:
     print()
     print("Which maps do you want to convert?")
-    print("  1) Multiplayer only  (faster, ~40 MB)  - ui, Battle Creek, Blood Gulch, Hang 'Em High")
+    print("  1) Multiplayer only  (faster, ~45 MB)  - ui + all 6 MP maps (Battle Creek, Blood Gulch, Hang 'Em High, Chill Out, Wizard, Damnation)")
     print("  2) Campaign + MP     (larger, ~180 MB) - adds Pillar of Autumn, Halo, Silent Cartographer")
     while True:
         choice = input("Choose 1 or 2 [1]: ").strip().lower()
@@ -217,7 +218,7 @@ def cook_maps(cook_bin: Path, maps_files: dict[str, Path], out_dir: Path, mode: 
     print_header("Converting visor HUD pack (hud.hpak)")
     run_cmd([str(cook_bin), str(maps_files["bloodgulch"]), "--hud", "--out", str(ui_out)])
 
-    # 3. Shared first-person weapon & hands pack (bloodgulch has all 7 supported weapons)
+    # 3. Shared first-person weapon & hands pack (bloodgulch has all 8 supported weapons)
     print_header("Converting first-person weapons pack (fp_weapons.hpak)")
     run_cmd([str(cook_bin), str(maps_files["bloodgulch"]), "--fp", "--out", str(ui_out)])
 
@@ -240,6 +241,100 @@ def cook_maps(cook_bin: Path, maps_files: dict[str, Path], out_dir: Path, mode: 
                 run_cmd([str(cook_bin), str(maps_files[name]), "--bsp", str(bsp), "--out", str(m_out)])
             run_cmd([str(cook_bin), str(maps_files[name]), "--props", "--out", str(m_out)])
             run_cmd([str(cook_bin), str(maps_files[name]), "--scripts", "--out", str(m_out)])
+
+
+def auto_find_halo_cook() -> Path | None:
+    """Look for a prebuilt halo-cook binary next to the repo/bundle or on PATH (zero Rust needed)."""
+    exe = "halo-cook.exe" if platform.system() == "Windows" else "halo-cook"
+    candidates = [
+        ROOT / exe,
+        ROOT / "bin" / exe,
+        ROOT / "dist" / exe,
+        ROOT / "target" / "cook-only" / "release" / exe,
+    ]
+    for folder in (ROOT, ROOT / "bin", ROOT / "releases"):
+        if folder.is_dir():
+            pat = "halo-cook-*.exe" if platform.system() == "Windows" else "halo-cook-*"
+            for match in sorted(folder.glob(pat), reverse=True):
+                if match.is_file() and not match.name.endswith((".zip", ".tar.gz", ".sha256")):
+                    candidates.append(match)
+    on_path = shutil.which("halo-cook")
+    if on_path:
+        candidates.append(Path(on_path))
+    for cand in candidates:
+        if cand.is_file():
+            if platform.system() != "Windows":
+                try:
+                    mode = cand.stat().st_mode
+                    if (mode & 0o111) == 0:
+                        cand.chmod(mode | 0o755)
+                except OSError:
+                    pass
+            return cand
+    return None
+
+
+def find_extract_xiso() -> Path | None:
+    """Locate extract-xiso (bundled next to setup, in Downloads, or on PATH)."""
+    exe = "extract-xiso.exe" if platform.system() == "Windows" else "extract-xiso"
+    candidates = [
+        ROOT / exe,
+        ROOT / "bin" / exe,
+        Path.home() / "Downloads" / exe,
+    ]
+    on_path = shutil.which("extract-xiso")
+    if on_path:
+        candidates.append(Path(on_path))
+    for cand in candidates:
+        if cand.is_file():
+            if platform.system() != "Windows":
+                try:
+                    mode = cand.stat().st_mode
+                    if (mode & 0o111) == 0:
+                        cand.chmod(mode | 0o755)
+                except OSError:
+                    pass
+            return cand
+    return None
+
+
+def extract_iso(iso_path: Path, dest_dir: Path, log_fn=None) -> Path:
+    """Extract an original Xbox Halo CE .iso/.xiso using extract-xiso and return its maps/ folder."""
+    xiso = find_extract_xiso()
+    if xiso is None:
+        raise RuntimeError(
+            "extract-xiso was not found. Download it from "
+            "https://github.com/XboxDev/extract-xiso/releases, put it next to this folder "
+            "(or in Downloads / PATH), and try again."
+        )
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [str(xiso), "-x", str(iso_path), "-d", str(dest_dir)]
+    msg = "  > " + " ".join(cmd)
+    if log_fn:
+        log_fn(msg)
+    else:
+        print(msg)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        line = line.rstrip()
+        if log_fn:
+            log_fn(line)
+        else:
+            print(line)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"extract-xiso failed (exit code {rc}) on {iso_path.name}")
+    maps_dir, _ = resolve_maps_dir(dest_dir)
+    if not any(e.is_file() and e.suffix.lower() == ".map" for e in maps_dir.iterdir()):
+        # Check one level deeper (some ISOs nest inside a subfolder)
+        for sub in dest_dir.iterdir():
+            if sub.is_dir():
+                cand, _ = resolve_maps_dir(sub)
+                if cand.is_dir() and any(f.is_file() and f.suffix.lower() == ".map" for f in cand.iterdir()):
+                    return cand
+        raise RuntimeError(f"Extracted {iso_path.name}, but could not find any .map files inside {dest_dir}")
+    return maps_dir
 
 
 def auto_find_eboot() -> Path | None:
@@ -402,6 +497,11 @@ def parse_args() -> argparse.Namespace:
         help="Path to a prebuilt EBOOT.PBP or halo-handheld-*-psp.zip (skips cargo-psp & PSPDEV)",
     )
     p.add_argument(
+        "--cook-bin",
+        type=str,
+        help="Path to a prebuilt halo-cook binary (skips Rust completely)",
+    )
+    p.add_argument(
         "--build-eboot",
         action="store_true",
         help="Force building EBOOT.PBP from source (requires cargo-psp)",
@@ -440,23 +540,35 @@ def main() -> int:
         else:
             prebuilt_eboot = auto_find_eboot()
 
+    prebuilt_cook: Path | None = None
+    if args.cook_bin:
+        prebuilt_cook = clean_user_path(args.cook_bin)
+        if not prebuilt_cook.is_file():
+            print(f"\nError: --cook-bin file does not exist: {prebuilt_cook}")
+            return 1
+    else:
+        prebuilt_cook = auto_find_halo_cook()
+
     need_compile_eboot = (not args.packs_only) and (prebuilt_eboot is None)
+    need_compile_cook = prebuilt_cook is None
     need_eboot = not args.packs_only
 
     # 1. Check required tools
-    missing = check_tools(need_eboot=need_compile_eboot)
+    missing = check_tools(need_eboot=need_compile_eboot, need_cook=need_compile_cook)
     if missing:
         print_header("Missing Build Tools")
         print("Before running setup, please install these free tools:\n")
         for idx, item in enumerate(missing, 1):
             print(f"{idx}. {item}\n")
-        print("Tip: Using a prebuilt EBOOT.PBP? Pass --eboot /path/to/EBOOT.PBP (or zip)")
-        print("     to skip cargo-psp and PSPDEV — only Rust is needed to cook maps!")
-        print("Full beginner guide: docs/HOW_TO_BUILD.md")
+        print("Tip: Download the prebuilt Setup zip from GitHub Releases (includes halo-cook + EBOOT.PBP)")
+        print("     to skip Rust, cargo-psp, and PSPDEV completely!")
+        print("Full guide: docs/HOW_TO_BUILD.md")
         return 1
+    if prebuilt_cook is not None:
+        print(f"\n[OK] Using prebuilt halo-cook ({prebuilt_cook.name}) — skipping Rust build!")
     if prebuilt_eboot is not None:
-        print(f"\n[OK] Using prebuilt EBOOT.PBP ({prebuilt_eboot.name}) — skipping cargo-psp & PSPDEV!")
-    print("\n[OK] All required build tools were found.")
+        print(f"[OK] Using prebuilt EBOOT.PBP ({prebuilt_eboot.name}) — skipping cargo-psp & PSPDEV!")
+    print("\n[OK] Ready to convert your maps.")
 
     # 2. Choose mode (mp vs all)
     if args.mode:
@@ -479,19 +591,35 @@ def main() -> int:
         print("\nError: please pass --maps /path/to/your/maps")
         return 1
 
-    if not maps_dir.is_dir():
-        print(f"\nError: maps folder does not exist: {maps_dir}")
+    if not maps_dir.exists():
+        print(f"\nError: path does not exist: {maps_dir}")
         return 1
 
-    maps_dir, isos = resolve_maps_dir(maps_dir)
-    if isos:
-        names = ", ".join(p.name for p in isos[:3])
-        print(f"\nFound Xbox ISO file(s) ({names}) — please extract the .map files first!")
-        print("How to extract with extract-xiso (https://github.com/XboxDev/extract-xiso):")
-        print(f"  extract-xiso -x \"{isos[0]}\"")
-        print("Then re-run setup and pick the newly extracted folder (or its 'maps' subfolder).")
-        print("Full step-by-step instructions: docs/HOW_TO_BUILD.md")
+    iso_to_extract: Path | None = None
+    if maps_dir.is_file() and maps_dir.suffix.lower() in (".iso", ".xiso"):
+        iso_to_extract = maps_dir
+    elif maps_dir.is_dir():
+        maps_dir, isos = resolve_maps_dir(maps_dir)
+        if isos:
+            iso_to_extract = isos[0]
+    else:
+        print(f"\nError: expected a maps/ folder or Xbox .iso/.xiso file: {maps_dir}")
         return 1
+
+    if iso_to_extract is not None:
+        xiso = find_extract_xiso()
+        if xiso is None:
+            print(f"\nFound Xbox ISO file ({iso_to_extract.name}) — extract-xiso not found!")
+            print("Download extract-xiso from https://github.com/XboxDev/extract-xiso/releases,")
+            print(f"or unpack it yourself with:\n  extract-xiso -x \"{iso_to_extract}\"")
+            return 1
+        print_header(f"Extracting Xbox ISO: {iso_to_extract.name}")
+        extract_dest = clean_user_path(args.out).parent / "_extracted_iso"
+        try:
+            maps_dir = extract_iso(iso_to_extract, extract_dest)
+        except RuntimeError as exc:
+            print(f"\nERROR: {exc}")
+            return 1
 
     print_header(f"Checking your .map files ({maps_dir})")
     maps_files: dict[str, Path] = {}
@@ -522,11 +650,15 @@ def main() -> int:
 
     out_dir = clean_user_path(args.out)
 
-    # 4. Build halo-cook (isolated — never clones rust-psp!) and convert maps
-    print_header("Building asset converter (halo-cook)")
-    print("The first build takes ~15-60 seconds. Please wait...")
+    # 4. Use prebuilt halo-cook when available (zero Rust!), else build isolated
     try:
-        cook_bin = build_halo_cook_isolated()
+        if prebuilt_cook is not None:
+            print_header(f"Using prebuilt asset converter ({prebuilt_cook.name})")
+            cook_bin = prebuilt_cook
+        else:
+            print_header("Building asset converter (halo-cook)")
+            print("The first build takes ~15-60 seconds. Please wait...")
+            cook_bin = build_halo_cook_isolated()
         cook_maps(cook_bin, maps_files, out_dir, mode)
 
         # 5. Copy prebuilt EBOOT.PBP (preferred, zero cargo-psp/PSPDEV) or build from source
@@ -537,7 +669,14 @@ def main() -> int:
             else:
                 build_eboot(out_dir)
 
-        # 6. Optional master.txt for server browser
+        # 6. Copy ERROR_CODES.txt reference into the game folder alongside EBOOT.PBP
+        for err_src in (ROOT / "ERROR_CODES.txt", ROOT / "docs" / "ERROR_CODES.txt"):
+            if err_src.is_file():
+                out_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(err_src, out_dir / "ERROR_CODES.txt")
+                break
+
+        # 7. Optional master.txt for server browser
         if args.master:
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / "master.txt").write_text(args.master.strip() + "\n", encoding="utf-8")

@@ -11,16 +11,22 @@ Usage:
   python3 tools/release.py ALPHA 1.1.0 --breaking
   python3 tools/release.py --extract-notes alpha-v1.1.0
   python3 tools/release.py --verify-tag alpha-v1.1.0
+  python3 tools/release.py --build-bundle alpha-v1.1.0 --bundle-label macos-arm64 --bundle-eboot dist/EBOOT.PBP --bundle-cook target/cook-only/release/halo-cook --bundle-out dist/halo-handheld-setup-alpha-v1.1.0-macos-arm64.zip
 """
 from __future__ import annotations
 
 import argparse
 import datetime
 import glob
+import hashlib
 import os
+import platform
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -260,6 +266,128 @@ def update_deploy_versions(phase: str, maj: int, min_: int, pat: int, breaking: 
                 hp.write_text(hv2, encoding="utf-8")
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def host_bundle_label() -> str:
+    sys_name = platform.system()
+    mach = platform.machine().lower()
+    if sys_name == "Darwin":
+        arch = "arm64" if "arm" in mach or "aarch64" in mach else "x64"
+        return f"macos-{arch}"
+    if sys_name == "Windows":
+        return "windows-x64"
+    arch = "arm64" if "aarch64" in mach or "arm64" in mach else "x64"
+    return f"linux-{arch}"
+
+
+def build_readme_setup(tag: str) -> bytes:
+    return (
+        f"Halo Handheld ({tag}) — Easy Setup (No Rust / PSPDEV Needed!)\n\n"
+        "1. Double-click:\n"
+        '     - Windows: "Setup Halo Handheld.bat" (requires Python 3)\n'
+        '     - macOS:   "Setup Halo Handheld.command"\n'
+        "     - Linux:   run ./setup-gui.sh\n"
+        "2. Pick your original Xbox Halo CE maps/ folder (or Halo.iso if extract-xiso is installed).\n"
+        "3. Click Build — outputs dist/HALO/ containing EBOOT.PBP + packs/.\n"
+        "4. Copy the HALO folder to PSP/GAME/HALO on your PSP (2000/3000/Go) or PPSSPP!\n\n"
+        "Updating later?\n"
+        "  - Code/UI-only updates: replace PSP/GAME/HALO/EBOOT.PBP.\n"
+        "  - New maps/weapons/SFX updates: re-run Setup to refresh packs/ AND replace EBOOT.PBP.\n"
+    ).encode("utf-8")
+
+
+def _zip_write_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes, executable: bool) -> None:
+    zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.create_system = 3  # Unix attributes for consistent permissions everywhere
+    mode = (stat.S_IFREG | 0o755) if executable else (stat.S_IFREG | 0o644)
+    zi.external_attr = mode << 16
+    zf.writestr(zi, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+
+
+def build_deterministic_setup_bundle(
+    tag: str,
+    label: str,
+    eboot_path: Path,
+    cook_bin_path: Path,
+    out_zip: Path,
+) -> str:
+    """Create a reproducible, zero-toolchain Setup zip bundling EBOOT.PBP + updated halo-cook."""
+    if not eboot_path.is_file() or eboot_path.stat().st_size == 0:
+        raise RuntimeError(f"Missing or empty EBOOT.PBP: {eboot_path}")
+    if not cook_bin_path.is_file() or cook_bin_path.stat().st_size == 0:
+        raise RuntimeError(f"Missing or empty halo-cook binary: {cook_bin_path}")
+
+    is_win = label.startswith("windows")
+    cook_name = "halo-cook.exe" if is_win else "halo-cook"
+    prefix = "Halo-Handheld-Setup"
+    entries: list[tuple[str, bytes, bool]] = [
+        (f"{prefix}/EBOOT.PBP", eboot_path.read_bytes(), False),
+        (f"{prefix}/{cook_name}", cook_bin_path.read_bytes(), not is_win),
+        (f"{prefix}/README-SETUP.txt", build_readme_setup(tag), False),
+        (f"{prefix}/ERROR_CODES.txt", (ROOT / "docs" / "ERROR_CODES.txt").read_bytes(), False),
+        (f"{prefix}/Setup Halo Handheld.bat", (ROOT / "Setup Halo Handheld.bat").read_bytes(), False),
+        (f"{prefix}/Setup Halo Handheld.command", (ROOT / "Setup Halo Handheld.command").read_bytes(), True),
+        (f"{prefix}/setup-gui.sh", (ROOT / "setup-gui.sh").read_bytes(), True),
+        (f"{prefix}/setup.sh", (ROOT / "setup.sh").read_bytes(), True),
+        (f"{prefix}/tools/setup_game.py", (ROOT / "tools" / "setup_game.py").read_bytes(), True),
+        (f"{prefix}/tools/setup_gui.py", (ROOT / "tools" / "setup_gui.py").read_bytes(), True),
+    ]
+    entries.sort(key=lambda item: item[0])
+
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for arcname, data, executable in entries:
+            _zip_write_bytes(zf, arcname, data, executable)
+    return sha256_file(out_zip)
+
+
+def build_local_release_bundles(tag: str, dist_dir: Path) -> None:
+    """Build fresh EBOOT.PBP + isolated halo-cook and package the deterministic Setup zip locally."""
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import setup_game  # noqa: E402
+
+    print("\n[release] Building fresh isolated halo-cook (Rule 16)...")
+    cook_bin = setup_game.build_halo_cook_isolated()
+    label = host_bundle_label()
+    cook_ext = ".exe" if label.startswith("windows") else ""
+    tagged_cook = dist_dir / f"halo-cook-{tag}-{label}{cook_ext}"
+    shutil.copy2(cook_bin, tagged_cook)
+
+    print("\n[release] Building fresh release EBOOT.PBP (MEMSIZE=1, profiler off)...")
+    eboot_dst = dist_dir / "EBOOT.PBP"
+    if platform.system() != "Windows":
+        env = os.environ.copy()
+        env["CARGO_BUILD_JOBS"] = "1"
+        env["PATH"] = f"{Path.home() / '.cargo' / 'bin'}:{Path.home() / 'pspdev' / 'bin'}:{env.get('PATH', '')}"
+        run([str(ROOT / "tools" / "build-eboot.sh"), "--release", "--no-default-features"], env=env)
+        built_eboot = ROOT / "target" / "mipsel-sony-psp" / "release" / "EBOOT.PBP"
+        shutil.copy2(built_eboot, eboot_dst)
+    elif not eboot_dst.is_file():
+        raise RuntimeError(f"Building EBOOT.PBP on Windows requires WSL2/CI (or pre-placed {eboot_dst}).")
+
+    bundle_zip = dist_dir / f"halo-handheld-setup-{tag}-{label}.zip"
+    digest = build_deterministic_setup_bundle(tag, label, eboot_dst, tagged_cook, bundle_zip)
+
+    sums_path = dist_dir / f"SHA256SUMS-{tag}.txt"
+    sum_lines = [
+        f"{sha256_file(eboot_dst)}  {eboot_dst.name}",
+        f"{sha256_file(tagged_cook)}  {tagged_cook.name}",
+        f"{digest}  {bundle_zip.name}",
+    ]
+    sums_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+    print(f"[release] Deterministic bundle ready: {bundle_zip} (SHA256={digest[:16]}...)")
+    print(f"[release] Checksums saved to: {sums_path}")
+
+
 def run(cmd: list[str], env: dict[str, str] | None = None) -> None:
     print("+", " ".join(cmd))
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
@@ -273,14 +401,32 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="Preview changes and sanitized notes without editing/tagging")
     ap.add_argument("--allow-dirty", action="store_true", help="Allow cutting from a dirty git working tree")
     ap.add_argument("--skip-tests", action="store_true", help="Skip `cargo test --locked` preflight")
+    ap.add_argument("--skip-bundle", action="store_true", help="Skip local deterministic Setup bundle build (EBOOT.PBP + halo-cook)")
     ap.add_argument("--extract-notes", metavar="TAG", help="Print sanitized 3-section release notes for TAG")
     ap.add_argument("--verify-tag", metavar="TAG", help="Verify TAG matches stamped GAME_VERSION")
+    ap.add_argument("--build-bundle", metavar="TAG", help="Build a deterministic zero-toolchain Setup zip (used by both local cuts and CI)")
+    ap.add_argument("--bundle-label", help="Platform label for --build-bundle (e.g. macos-arm64, linux-x64, windows-x64)")
+    ap.add_argument("--bundle-eboot", help="Path to EBOOT.PBP for --build-bundle")
+    ap.add_argument("--bundle-cook", help="Path to halo-cook binary for --build-bundle")
+    ap.add_argument("--bundle-out", help="Output .zip path for --build-bundle")
     args = ap.parse_args()
 
     if args.extract_notes:
         return cmd_extract_notes(args.extract_notes)
     if args.verify_tag:
         return cmd_verify_tag(args.verify_tag)
+    if args.build_bundle:
+        if not all([args.bundle_label, args.bundle_eboot, args.bundle_cook, args.bundle_out]):
+            ap.error("--build-bundle requires --bundle-label, --bundle-eboot, --bundle-cook, and --bundle-out")
+        digest = build_deterministic_setup_bundle(
+            args.build_bundle,
+            args.bundle_label,
+            Path(args.bundle_eboot),
+            Path(args.bundle_cook),
+            Path(args.bundle_out),
+        )
+        print(f"OK: built deterministic bundle {args.bundle_out} (SHA256={digest})")
+        return 0
 
     if not args.phase or not args.version:
         ap.error("Provide PHASE and VERSION (e.g. `ALPHA 1.1.0`), or use --extract-notes / --verify-tag.")
@@ -318,7 +464,10 @@ def main() -> int:
     sanitized = sanitize_changelog_block(unrel_block)
 
     if args.dry_run:
+        lbl = host_bundle_label()
         print(f"[DRY RUN] Would cut {display} (tag `{tag}`, SIMULATION_REVISION={next_sim}, breaking={args.breaking})")
+        if not args.skip_bundle:
+            print(f"[DRY RUN] Would build deterministic bundle: dist/halo-handheld-setup-{tag}-{lbl}.zip (fresh EBOOT.PBP + halo-cook)")
         print("\n--- Sanitized Public / Discord / GitHub Release Notes ---")
         print(sanitized)
         return 0
@@ -354,6 +503,9 @@ def main() -> int:
             run(["git", "add", rel])
     run(["git", "commit", "-m", f"chore(release): cut {display} ({tag})"])
     run(["git", "tag", "-a", tag, "-m", f"Halo Handheld {display}"])
+
+    if not args.skip_bundle:
+        build_local_release_bundles(tag, dist_dir)
 
     print(f"\nRelease {display} tagged locally as `{tag}`!")
     print(f"Sanitized public release notes saved to: {notes_path}")

@@ -7,7 +7,93 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!("Usage: halo-cook <map_file> [--out <dir>] [--bsp <index>] [--no-split]");
+        eprintln!("       halo-cook --wizard [--no-open] [--port <port>]");
+        eprintln!("       halo-cook --extract-iso <file.iso> --out <dir> [--maps a,b,c]");
         process::exit(2);
+    }
+
+    if args[0] == "--wizard" {
+        let mut no_open = false;
+        let mut port: u16 = 0;
+        let mut j = 1;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--no-open" => no_open = true,
+                "--port" => {
+                    j += 1;
+                    port = args.get(j).and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                other => {
+                    eprintln!("Unknown --wizard arg: {}", other);
+                    process::exit(2);
+                }
+            }
+            j += 1;
+        }
+        process::exit(halo_cook::wizard::run_wizard(no_open, port));
+    }
+
+    if args[0] == "--extract-iso" {
+        let Some(iso_arg) = args.get(1) else {
+            eprintln!("Usage: halo-cook --extract-iso <file.iso> --out <dir> [--maps a,b,c]");
+            process::exit(2);
+        };
+        let mut ext_out = Path::new("extracted_maps").to_path_buf();
+        let mut filter_maps: Option<Vec<String>> = None;
+        let mut j = 2;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--out" => {
+                    j += 1;
+                    if let Some(d) = args.get(j) {
+                        ext_out = Path::new(d).to_path_buf();
+                    }
+                }
+                "--maps" => {
+                    j += 1;
+                    if let Some(list) = args.get(j) {
+                        filter_maps = Some(
+                            list.split(',')
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect(),
+                        );
+                    }
+                }
+                other => {
+                    eprintln!("Unknown --extract-iso arg: {}", other);
+                    process::exit(2);
+                }
+            }
+            j += 1;
+        }
+        let mut reader = halo_cook::xiso::XisoReader::open(Path::new(iso_arg)).unwrap_or_else(|e| {
+            eprintln!("ISO error: {}", e);
+            process::exit(1);
+        });
+        println!("Opened Xbox ISO (partition base 0x{:X})", reader.partition_base());
+        let entries = reader.list_maps().unwrap_or_else(|e| {
+            eprintln!("ISO list failed: {}", e);
+            process::exit(1);
+        });
+        let mut extracted = 0usize;
+        for entry in entries {
+            let Some(stem) = entry.map_stem() else { continue };
+            if let Some(ref flt) = filter_maps {
+                if !flt.iter().any(|k| k == &stem) {
+                    continue;
+                }
+            }
+            let dest = ext_out.join(&entry.name);
+            reader.extract_file(&entry, &dest).unwrap_or_else(|e| {
+                eprintln!("Extract failed for {}: {}", entry.path, e);
+                process::exit(1);
+            });
+            println!("  Extracted {} -> {} ({:.1} MB)", entry.path, dest.display(), entry.size as f64 / (1024.0 * 1024.0));
+            extracted += 1;
+        }
+        println!("Done — extracted {} .map file(s) into {}", extracted, ext_out.display());
+        return;
     }
 
     let mut map_path = None;
