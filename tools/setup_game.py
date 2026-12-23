@@ -254,10 +254,11 @@ def auto_find_halo_cook() -> Path | None:
     ]
     for folder in (ROOT, ROOT / "bin", ROOT / "releases"):
         if folder.is_dir():
-            pat = "halo-cook-*.exe" if platform.system() == "Windows" else "halo-cook-*"
-            for match in sorted(folder.glob(pat), reverse=True):
-                if match.is_file() and not match.name.endswith((".zip", ".tar.gz", ".sha256")):
-                    candidates.append(match)
+            pats = ("halo-standalone-cook-*.exe", "halo-cook-*.exe") if platform.system() == "Windows" else ("halo-standalone-cook-*", "halo-cook-*")
+            for pat in pats:
+                for match in sorted(folder.glob(pat), reverse=True):
+                    if match.is_file() and not match.name.endswith((".zip", ".tar.gz", ".sha256")):
+                        candidates.append(match)
     on_path = shutil.which("halo-cook")
     if on_path:
         candidates.append(Path(on_path))

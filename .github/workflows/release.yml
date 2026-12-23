@@ -213,9 +213,9 @@ jobs:
           set -euo pipefail
           TAG="${RELEASE_TAG}"
           for spec in \
-            "linux-x64:halo-cook-linux-x64:halo-cook-${TAG}-linux-x64" \
-            "macos-arm64:halo-cook-macos-arm64:halo-cook-${TAG}-macos-arm64" \
-            "windows-x64:halo-cook-windows-x64.exe:halo-cook-${TAG}-windows-x64.exe"; do
+            "linux-x64:halo-cook-linux-x64:halo-standalone-cook-${TAG}-linux-x64" \
+            "macos-arm64:halo-cook-macos-arm64:halo-standalone-cook-${TAG}-macos-arm64" \
+            "windows-x64:halo-cook-windows-x64.exe:halo-standalone-cook-${TAG}-windows-x64.exe"; do
             IFS=':' read -r label src tagged <<< "$spec"
             python3 tools/release.py \
               --build-bundle "${TAG}" \
@@ -227,7 +227,7 @@ jobs:
           done
       - name: Generate SHA256SUMS.txt & sanitized release notes
         run: |
-          (cd dist && sha256sum EBOOT.PBP halo-handheld-installer-*.zip halo-cook-* halo-server-*.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum EBOOT.PBP halo-handheld-installer-*.zip halo-standalone-cook-* halo-server-*.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           python3 tools/release.py --extract-notes "${RELEASE_TAG}" > release-notes.md
           cat release-notes.md
@@ -253,7 +253,7 @@ jobs:
           gh release create "$TAG" \
             dist/EBOOT.PBP \
             dist/halo-handheld-installer-*.zip \
-            dist/halo-cook-* \
+            dist/halo-standalone-cook-* \
             dist/halo-server-*.tar.gz \
             dist/SHA256SUMS.txt \
             --title "Halo Handheld ${TITLE}" \

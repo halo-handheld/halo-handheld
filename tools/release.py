@@ -359,7 +359,7 @@ def build_local_release_bundles(tag: str, dist_dir: Path) -> None:
     cook_bin = setup_game.build_halo_cook_isolated()
     label = host_bundle_label()
     cook_ext = ".exe" if label.startswith("windows") else ""
-    tagged_cook = dist_dir / f"halo-cook-{tag}-{label}{cook_ext}"
+    tagged_cook = dist_dir / f"halo-standalone-cook-{tag}-{label}{cook_ext}"
     shutil.copy2(cook_bin, tagged_cook)
 
     print("\n[release] Building fresh release EBOOT.PBP (MEMSIZE=1, profiler off)...")
