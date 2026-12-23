@@ -141,6 +141,8 @@ pub struct AiState {
     pub surprise_ticks: u8,
     /// Throttles firing-position LOS occlusion checks to keep `cpu_ai_ms` fast on PSP-3000.
     pub cover_recheck_cd: u8,
+    /// Per-bot minimum cooldown between A* navmesh repaths (prevents every-tick thrashing on PSP-3000).
+    pub repath_cd: u8,
     /// Recent attacker index (`-1` = none) & persistence ticks so bots immediately return fire at elevated snipers!
     pub revenge_idx: i16,
     pub revenge_ticks: u16,
@@ -195,6 +197,7 @@ impl AiState {
         lunge_yaw: 0.0,
         surprise_ticks: 0,
         cover_recheck_cd: 0,
+        repath_cd: 0,
         revenge_idx: -1,
         revenge_ticks: 0,
     };
@@ -350,11 +353,12 @@ pub fn compute_nav_waypoint_with_doors_col(
     compute_nav_waypoint_full(from_pos, goal_pos, nav_nodes, machines, &[], cached_node, col)
 }
 
-pub const MAX_NAV_OVERLAY_NODES: usize = 1024;
+pub const MAX_NAV_OVERLAY_NODES: usize = 2048;
+const MAX_SEAM_SCAN_NODES: usize = 1024;
 const NAV_EDGE_BRIDGE_BIT: u16 = 0x8000;
 
 /// Zero-alloc precomputed reverse-edge, seam/drop-bridge, and teleporter-portal overlay
-/// for compact indoor/MP navmeshes (`<= 1024` nodes).
+/// for compact MP navmeshes (`<= 2048` nodes; indoor seam/drop bridging `<= 1024` nodes).
 ///
 /// Built ONCE per map load (like `PropCollisionGrid`), eliminating the catastrophic
 /// O(MAX_ASTAR * N) reverse-edge scans and per-iteration BSP raycasts inside A* on PSP-3000!
@@ -470,8 +474,10 @@ impl NavEdgeOverlay {
             }
         }
 
-        // 2. Runtime seam & balcony drop-off bridging (computed ONCE at map load instead of per A* call!)
+        // 2. Runtime seam & balcony drop-off bridging (compact indoor MP maps <= 1024 nodes;
+        // open canyons like Blood Gulch 1966 nodes don't have indoor balcony seams and skip this O(N^2) pass!).
         let has_col = !bsp_col.tris.is_empty();
+        if n <= MAX_SEAM_SCAN_NODES {
         for cur_n in 0..n {
             let ncnt = (nav_nodes[cur_n].neighbor_count as usize).min(4);
             let ec = self.counts[cur_n] as usize;
@@ -568,6 +574,7 @@ impl NavEdgeOverlay {
                 }
             }
             self.counts[cur_n] = cur_ec as u8;
+        }
         }
 
         // 3. Cache teleporter `(from_node, to_node, tp_idx)` mappings once per map!
@@ -693,6 +700,7 @@ pub fn compute_nav_waypoint_full(
     }
 
     const MAX_ASTAR: usize = 384;
+    let has_locked_doors = machines.iter().any(|m| m.is_blocking() && m.is_locked());
     let mut node_id = [u16::MAX; MAX_ASTAR];
     let mut g_cost = [f32::MAX; MAX_ASTAR];
     let mut f_cost = [f32::MAX; MAX_ASTAR];
@@ -709,6 +717,7 @@ pub fn compute_nav_waypoint_full(
     let mut best_slot = 0usize;
     let mut best_h = h0;
     let compact_mp = nav_nodes.len() <= MAX_NAV_OVERLAY_NODES;
+    let seam_mp = nav_nodes.len() <= MAX_SEAM_SCAN_NODES;
     let has_col = !bsp_col.tris.is_empty();
     let mut open_heap = [0u16; MAX_ASTAR];
     let mut heap_len = 1usize;
@@ -861,7 +870,7 @@ pub fn compute_nav_waypoint_full(
                     }
                 }
             }
-            if compact_mp && adj_len <= 2 && adj_len < 8 {
+            if seam_mp && adj_len <= 2 && adj_len < 8 {
                 let mut best_seam: Option<(u16, f32)> = None;
                 let mut best_drop: Option<(u16, f32)> = None;
                 for (ri, rn) in nav_nodes.iter().enumerate() {
@@ -974,14 +983,16 @@ pub fn compute_nav_waypoint_full(
                 }
                 sc
             };
-            for m in machines {
-                if m.is_blocking() && m.is_locked() {
-                    let dx = nb_c[0] - m.pos[0];
-                    let dy = nb_c[1] - m.pos[1];
-                    let dz = (nb_c[2] - m.pos[2]).abs();
-                    if dx * dx + dy * dy < 2.25 && dz < 2.2 {
-                        step_cost += 24.0;
-                        break;
+            if has_locked_doors {
+                for m in machines {
+                    if m.is_blocking() && m.is_locked() {
+                        let dx = nb_c[0] - m.pos[0];
+                        let dy = nb_c[1] - m.pos[1];
+                        let dz = (nb_c[2] - m.pos[2]).abs();
+                        if dx * dx + dy * dy < 2.25 && dz < 2.2 {
+                            step_cost += 24.0;
+                            break;
+                        }
                     }
                 }
             }
@@ -1832,7 +1843,8 @@ impl World {
         }
         stats.group_30hz_size = count_30hz;
 
-        // 3. Run AI brain for each scheduled actor this tick.
+        // 3. Run AI brain for each scheduled actor this tick (cap A* repaths at 1/tick when scheduler is on).
+        let mut astar_budget: u8 = 1;
         for k in 0..run_len {
             let idx = run_list[k];
             let dt_scale: u16 = match self.ai[idx].tier {
@@ -1840,7 +1852,7 @@ impl World {
                 AiTier::Hz10 => 3,
                 AiTier::Hz2 => 15,
             };
-            self.update_one_ai(idx, dt_scale, scheduler_enabled, col, nav_nodes, firing_positions, &mut stats);
+            self.update_one_ai(idx, dt_scale, scheduler_enabled, col, nav_nodes, firing_positions, &mut astar_budget, &mut stats);
         }
 
         // Clear per-tick sound events after AI have heard them.
@@ -1859,6 +1871,7 @@ impl World {
         col: CollisionWorld<'_>,
         nav_nodes: &[PackNavNode],
         firing_positions: &[PackFiringPos],
+        astar_budget: &mut u8,
         stats: &mut AiStepStats,
     ) {
         let my_team = self.bipeds[idx].team;
@@ -1891,6 +1904,7 @@ impl World {
         self.ai[idx].special_fire_cd = self.ai[idx].special_fire_cd.saturating_sub(dt_scale);
         self.ai[idx].surprise_ticks = self.ai[idx].surprise_ticks.saturating_sub(dt_u8);
         self.ai[idx].cover_recheck_cd = self.ai[idx].cover_recheck_cd.saturating_sub(dt_u8);
+        self.ai[idx].repath_cd = self.ai[idx].repath_cd.saturating_sub(dt_u8);
         self.ai[idx].lunge_recover_ticks = self.ai[idx].lunge_recover_ticks.saturating_sub(dt_u8);
         self.ai[idx].revenge_ticks = self.ai[idx].revenge_ticks.saturating_sub(dt_scale);
         if self.ai[idx].revenge_ticks == 0 {
@@ -3495,25 +3509,40 @@ impl World {
                 && danger_grenade.is_none()
                 && (dist_sq_3(my_pos, gp) > 2.5 * 2.5 || (my_pos[2] - gp[2]).abs() > 0.95)
                 && !nav_nodes.is_empty();
-            let waypoint = if use_nav {
+            let (waypoint, steer_override, set_waypoint) = if use_nav {
                 let reached_cached = !self.ai[idx].has_waypoint
                     || dist_sq_3(my_pos, self.ai[idx].next_waypoint) < 1.1 * 1.1
                     || dist_sq_3(my_pos, self.ai[idx].next_waypoint) > 45.0 * 45.0;
+                let staggered_slot = ((self.tick_count as usize + idx * 7) % 16) == 0;
                 let stuck_repath = self.ai[idx].stuck_ticks >= 12
                     && (self.ai[idx].stuck_ticks % 16) == 12;
-                let need_repath = !scheduler_enabled
-                    || reached_cached
+                let initial_slot = !self.ai[idx].has_waypoint;
+                let want_repath = !scheduler_enabled
+                    || (self.ai[idx].has_waypoint && reached_cached)
                     || new_behavior != prev_behavior
                     || stuck_repath
-                    || ((self.tick_count as usize + idx * 7) % 16) == 0;
-                if need_repath {
+                    || staggered_slot
+                    || initial_slot;
+                let can_repath = !scheduler_enabled
+                    || (*astar_budget > 0 && (self.ai[idx].repath_cd == 0 || (stuck_repath && self.ai[idx].repath_cd <= 4)));
+                if want_repath && can_repath {
+                    if scheduler_enabled {
+                        *astar_budget -= 1;
+                    }
                     if stuck_repath {
                         nav_node = -1;
                     }
                     let tps = &self.teleporters[..(self.teleporter_count as usize).min(crate::MAX_TELEPORTERS)];
-                    compute_nav_waypoint_full(my_pos, gp, nav_nodes, &self.machines, tps, &mut nav_node, col)
+                    let wp = compute_nav_waypoint_full(my_pos, gp, nav_nodes, &self.machines, tps, &mut nav_node, col);
+                    let wp_d2 = dist_sq_3(my_pos, wp);
+                    self.ai[idx].repath_cd = if wp_d2 < 0.95 * 0.95 { 12 } else { 8 };
+                    (wp, wp, true)
+                } else if self.ai[idx].has_waypoint {
+                    let cached = self.ai[idx].next_waypoint;
+                    let steer = if dist_sq_3(my_pos, cached) < 0.6 * 0.6 { gp } else { cached };
+                    (cached, steer, true)
                 } else {
-                    self.ai[idx].next_waypoint
+                    (gp, gp, false)
                 }
             } else if self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
                 let effective_goal = if let Some((_ti, _d, tpos)) = best_seen {
@@ -3527,16 +3556,17 @@ impl World {
                 } else {
                     gp
                 };
-                route_battlecreek_waypoint(my_pos, effective_goal)
+                let wp = route_battlecreek_waypoint(my_pos, effective_goal);
+                (wp, wp, true)
             } else {
-                gp
+                (gp, gp, true)
             };
             self.ai[idx].nav_node = nav_node;
             self.ai[idx].next_waypoint = waypoint;
-            self.ai[idx].has_waypoint = true;
+            self.ai[idx].has_waypoint = set_waypoint;
 
-            let mut dx = waypoint[0] - my_pos[0];
-            let mut dy = waypoint[1] - my_pos[1];
+            let mut dx = steer_override[0] - my_pos[0];
+            let mut dy = steer_override[1] - my_pos[1];
             let d = sqrtf_approx(dx * dx + dy * dy);
             let mut spd = actor_move_speed_wu(actor_kind, new_behavior, self.ai[idx].evade_ticks > 0);
             if actor_kind == ACTOR_HUNTER && self.bipeds[idx].berserk {
@@ -3726,8 +3756,9 @@ impl World {
                 let mut ny = dy / fl;
                 // Bottomless-chasm / lethal cliff guard: only needed on maps with lethal open voids
                 // (e.g. Damnation's hydro chasm or campaign); skips 2 BSP raycasts/bot/tick on enclosed MP maps!
-                let need_abyss_guard = self.script_vm.mission_id == pack_format::campaign::DAMNATION_MISSION_ID
-                    || !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+                let need_abyss_guard = ((self.tick_count as usize + idx) & 1) == 0
+                    && (self.script_vm.mission_id == pack_format::campaign::DAMNATION_MISSION_ID
+                        || !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id));
                 if need_abyss_guard && self.bipeds[idx].on_ground && !self.bipeds[idx].on_ladder && !in_bc_door_tunnel && !col.tris.is_empty() {
                     let bsp_only = col.without_props();
                     let is_abyss_step = |ux: f32, uy: f32| -> bool {
