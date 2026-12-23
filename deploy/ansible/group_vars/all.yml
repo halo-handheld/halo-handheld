@@ -57,7 +57,7 @@ halo_lobbies:
     enabled: true
     port: 27400
     map: beavercreek
-    rotation: "beavercreek,bloodgulch,hangemhigh,chillout"
+    rotation: "beavercreek,bloodgulch,hangemhigh,chillout,wizard,damnation"
     mode: ffa
     max_players: 6
     score_limit: 15
@@ -71,7 +71,7 @@ halo_lobbies:
     enabled: true
     port: 27401
     map: bloodgulch
-    rotation: "bloodgulch,hangemhigh,beavercreek,chillout"
+    rotation: "bloodgulch,hangemhigh,beavercreek,chillout,wizard,damnation"
     mode: team
     max_players: 6
     score_limit: 25
@@ -85,7 +85,7 @@ halo_lobbies:
     enabled: true
     port: 27402
     map: hangemhigh
-    rotation: "hangemhigh,chillout,beavercreek,bloodgulch"
+    rotation: "hangemhigh,chillout,beavercreek,bloodgulch,wizard,damnation"
     mode: ffa
     max_players: 6
     score_limit: 15
