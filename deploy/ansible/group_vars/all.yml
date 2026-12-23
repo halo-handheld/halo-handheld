@@ -36,7 +36,7 @@ grafana_loki_filter_mode: "stats"
 # ── Host Paths & Build Strategy ──────────────────────────────────────────────
 halo_dir: /opt/halo
 halo_packs_dir: /opt/halo/packs
-halo_server_image: "halo-server:alpha-2.0.1"
+halo_server_image: "halo-server:alpha-2.0.2"
 
 # `remote`: streams clean `git archive HEAD` (~2 MB, zero game assets) and builds on the VPS
 #           (requires NO Docker on your Mac!).

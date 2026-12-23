@@ -21,6 +21,18 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ---
 
+## [ALPHA 2.0.2] — 2026-12-23
+*Tag: `alpha-v2.0.2` | `SIMULATION_REVISION = 18` (wire-compatible)*
+
+### New features:
+
+### Improvements:
+
+### Bug fixes:
+- Fixed Local Practice bot matches (including Hang 'Em High and Wizard) falsely showing `MISSION COMPLETE` and returning players to the main menu mid-match.
+- Fixed Battle Creek crouching and bot movement clipping through canyon walls or falling under the map along overhanging rock banks.
+---
+
 ## [ALPHA 2.0.1] — 2026-12-22
 *Tag: `alpha-v2.0.1` | `SIMULATION_REVISION = 18` (wire-compatible)*
 
