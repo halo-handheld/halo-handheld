@@ -11,7 +11,7 @@ Usage:
   python3 tools/release.py ALPHA 1.1.0 --breaking
   python3 tools/release.py --extract-notes alpha-v1.1.0
   python3 tools/release.py --verify-tag alpha-v1.1.0
-  python3 tools/release.py --build-bundle alpha-v1.1.0 --bundle-label macos-arm64 --bundle-eboot dist/EBOOT.PBP --bundle-cook target/cook-only/release/halo-cook --bundle-out dist/halo-handheld-setup-alpha-v1.1.0-macos-arm64.zip
+  python3 tools/release.py --build-bundle alpha-v1.1.0 --bundle-label macos-arm64 --bundle-eboot dist/EBOOT.PBP --bundle-cook target/cook-only/release/halo-cook --bundle-out dist/halo-handheld-installer-alpha-v1.1.0-macos-arm64.zip
 """
 from __future__ import annotations
 
@@ -374,7 +374,7 @@ def build_local_release_bundles(tag: str, dist_dir: Path) -> None:
     elif not eboot_dst.is_file():
         raise RuntimeError(f"Building EBOOT.PBP on Windows requires WSL2/CI (or pre-placed {eboot_dst}).")
 
-    bundle_zip = dist_dir / f"halo-handheld-setup-{tag}-{label}.zip"
+    bundle_zip = dist_dir / f"halo-handheld-installer-{tag}-{label}.zip"
     digest = build_deterministic_setup_bundle(tag, label, eboot_dst, tagged_cook, bundle_zip)
 
     sums_path = dist_dir / f"SHA256SUMS-{tag}.txt"
@@ -467,7 +467,7 @@ def main() -> int:
         lbl = host_bundle_label()
         print(f"[DRY RUN] Would cut {display} (tag `{tag}`, SIMULATION_REVISION={next_sim}, breaking={args.breaking})")
         if not args.skip_bundle:
-            print(f"[DRY RUN] Would build deterministic bundle: dist/halo-handheld-setup-{tag}-{lbl}.zip (fresh EBOOT.PBP + halo-cook)")
+            print(f"[DRY RUN] Would build deterministic bundle: dist/halo-handheld-installer-{tag}-{lbl}.zip (fresh EBOOT.PBP + halo-cook)")
         print("\n--- Sanitized Public / Discord / GitHub Release Notes ---")
         print(sanitized)
         return 0

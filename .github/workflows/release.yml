@@ -222,12 +222,12 @@ jobs:
               --bundle-label "${label}" \
               --bundle-eboot dist/EBOOT.PBP \
               --bundle-cook "dist/${src}" \
-              --bundle-out "dist/halo-handheld-setup-${TAG}-${label}.zip"
+              --bundle-out "dist/halo-handheld-installer-${TAG}-${label}.zip"
             mv "dist/${src}" "dist/${tagged}"
           done
       - name: Generate SHA256SUMS.txt & sanitized release notes
         run: |
-          (cd dist && sha256sum EBOOT.PBP halo-handheld-setup-*.zip halo-cook-* halo-server-*.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum EBOOT.PBP halo-handheld-installer-*.zip halo-cook-* halo-server-*.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           python3 tools/release.py --extract-notes "${RELEASE_TAG}" > release-notes.md
           cat release-notes.md
@@ -252,7 +252,7 @@ jobs:
           TITLE="$(echo "$TAG" | sed -E 's/^alpha-v/ALPHA /; s/^beta-v/BETA /; s/^v//')"
           gh release create "$TAG" \
             dist/EBOOT.PBP \
-            dist/halo-handheld-setup-*.zip \
+            dist/halo-handheld-installer-*.zip \
             dist/halo-cook-* \
             dist/halo-server-*.tar.gz \
             dist/SHA256SUMS.txt \
