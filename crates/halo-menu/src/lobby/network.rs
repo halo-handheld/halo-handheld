@@ -292,7 +292,6 @@ impl<B: Backend> Network<B> {
         let mut buf = [0u8; 48];
         let msg = format_version_mismatch(&mut buf, required);
         self.exit(menu, side, Some(msg));
-        menu.status_ticks = 240;
     }
 
     fn exit(&mut self, menu: &mut MenuState, side: Seat, error: Option<&str>) {
@@ -313,6 +312,9 @@ impl<B: Backend> Network<B> {
         menu.network = Some(Display::new(side, self.playable));
         if let Some(message) = error {
             menu.set_status(message);
+            // Keep lobby-bounce errors readable on the Server Browser for 10s (instead of 4s)
+            // so players never miss why a join bounced back.
+            menu.status_ticks = 300;
             menu.last_sfx = MenuSfx::Error;
         }
     }
@@ -609,7 +611,7 @@ fn refusal(reason: Refusal) -> &'static str {
         Refusal::Full => "ROOM FULL",
         Refusal::Closed => "ROOM CLOSED",
         Refusal::Simulation => "GAME VERSIONS DIFFER",
-        Refusal::Map => "MAP MISSING OR DIFFERENT",
+        Refusal::Map => "MAP PACK MISMATCH - RE-RUN SETUP",
         Refusal::UnsupportedRules => "ROOM RULES NOT SUPPORTED",
     }
 }
@@ -716,5 +718,15 @@ mod version_tests {
             Some(future_rel.format_str(&mut vbuf))
         );
         assert_eq!(format_version_mismatch(&mut buf, GAME_VERSION), "GAME UPDATE REQUIRED");
+    }
+
+    #[test]
+    fn map_refusal_message_is_actionable_and_fits_status_bar() {
+        let msg = refusal(Refusal::Map);
+        assert_eq!(msg, "MAP PACK MISMATCH - RE-RUN SETUP");
+        assert!(msg.len() <= 43, "must fit inside browser status bar");
+        let mut m = MenuState::new(MenuScreen::DedicatedServer, 0, false);
+        m.set_status(msg);
+        assert_eq!(m.status_str(), msg);
     }
 }

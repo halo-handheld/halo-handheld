@@ -944,6 +944,30 @@ impl Arena {
                         let c = self.clients[slot].as_mut().unwrap();
                         let prev_ready = c.lobby.is_ready(Seat::Guest);
                         if let Ok(reply) = c.admission.receive(&mut c.lobby, src_id, now, payload) {
+                            if let Some(ref pkt) = reply {
+                                match pkt.message {
+                                    protocol::Message::Reject(reason) => {
+                                        println!(
+                                            "Rejected seat {} from {}: {:?} (map={:?} srv_digest={:08x})",
+                                            slot + 1,
+                                            c.addr,
+                                            reason,
+                                            self.rules.map,
+                                            self.manifest.maps[self.rules.map]
+                                        );
+                                    }
+                                    protocol::Message::RejectVersion { required, revision } => {
+                                        let mut vbuf = [0u8; 20];
+                                        let req = required.format_str(&mut vbuf);
+                                        println!(
+                                            "Rejected seat {} from {}: VersionMismatch (required={req} srv_sim={revision})",
+                                            slot + 1,
+                                            c.addr
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                             // Process a protocol leave before the vote tally and
                             // before a reconnect can reuse the same endpoint.
                             if c.joined.is_some() && !c.lobby.has_guest() {

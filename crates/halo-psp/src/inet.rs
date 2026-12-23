@@ -199,10 +199,15 @@ unsafe fn rx_ring_pop(out: &mut [u8; RECEIVE_CAP]) -> Option<(u32, usize)> {
 
 // Batch `mp_trace.txt` writes in RAM and flush only at milestone/error/close boundaries
 // so opening the Server Browser never triggers 20-30 synchronous Memory Stick open/close stalls.
+// Truncate only once per boot (or when crossing 64 KiB) so reopening the Server Browser after
+// a lobby refusal or completed match preserves the rejection / `mp_net` diagnostics!
 const TRACE_BUF_CAP: usize = 4096;
+const TRACE_FILE_CAP: usize = 64 * 1024;
 static mut TRACE_BUF: [u8; TRACE_BUF_CAP] = [0; TRACE_BUF_CAP];
 static mut TRACE_LEN: usize = 0;
 static mut TRACE_TRUNCATE: bool = false;
+static mut TRACE_STARTED_THIS_BOOT: bool = false;
+static mut TRACE_FILE_BYTES: usize = 0;
 
 fn flush_trace_inet() {
     unsafe {
@@ -223,6 +228,11 @@ fn flush_trace_inet() {
             }
             let _ = sys::sceIoClose(fd);
         }
+        if trunc {
+            TRACE_FILE_BYTES = len;
+        } else {
+            TRACE_FILE_BYTES = TRACE_FILE_BYTES.saturating_add(len);
+        }
         TRACE_LEN = 0;
         TRACE_TRUNCATE = false;
     }
@@ -232,11 +242,19 @@ fn trace_inet(truncate: bool, msg: &str) {
     let bytes = msg.as_bytes();
     let need = bytes.len() + 1;
     unsafe {
-        if truncate {
+        let should_trunc = truncate
+            && (!TRACE_STARTED_THIS_BOOT || TRACE_FILE_BYTES >= TRACE_FILE_CAP);
+        if should_trunc {
             TRACE_LEN = 0;
             TRACE_TRUNCATE = true;
-        } else if TRACE_LEN + need > TRACE_BUF_CAP {
-            flush_trace_inet();
+            TRACE_STARTED_THIS_BOOT = true;
+        } else {
+            if truncate {
+                TRACE_STARTED_THIS_BOOT = true;
+            }
+            if TRACE_LEN + need > TRACE_BUF_CAP {
+                flush_trace_inet();
+            }
         }
         let dst = &mut *(&raw mut TRACE_BUF);
         let avail = TRACE_BUF_CAP.saturating_sub(TRACE_LEN + 1);
@@ -248,6 +266,16 @@ fn trace_inet(truncate: bool, msg: &str) {
             TRACE_LEN += 1;
         }
     }
+}
+
+/// Record a lobby refusal / disconnect banner in `mp_trace.txt` so returning to the Server Browser
+/// never hides why a join bounced back.
+pub fn trace_lobby_event(msg: &str) {
+    use core::fmt::Write;
+    let mut buf = halo_prof::StackBuf::<96>::new();
+    let _ = write!(buf, "lobby_exit status={msg}");
+    trace_inet(false, buf.as_str());
+    flush_trace_inet();
 }
 
 fn trace_inet_rc(stage: &str, rc: i32) {

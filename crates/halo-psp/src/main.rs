@@ -2115,19 +2115,27 @@ unsafe fn psp_main_inner() {
                 }
             }
         } else {
-            // On 32 MB systems the OSK needs the same reserved utility space
-            // as network setup. Drain the GE before releasing the section slots.
-            if menu.screen == MenuScreen::AdHocLobby
-                || (menu.server.browser.open && !boot_mem.full_40mb && !boot_mem.is_net_compact())
-                || (menu.text_request().is_some() && !boot_mem.full_40mb && !boot_mem.is_net_compact())
+            // On 32 MB systems the OSK and network stack need reserved utility space.
+            // Drain the GE once right before compacting the section slots (never every frame
+            // in AdHocLobby, which would bypass VBlank pacing, GE timing, and audio signaling!).
+            if (menu.screen == MenuScreen::AdHocLobby
+                || menu.server.browser.open
+                || menu.text_request().is_some())
+                && !boot_mem.full_40mb
+                && !boot_mem.is_net_compact()
             {
                 if ge_in_flight {
                     let _ = sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+                    last_ge_ms = us_to_ms(elapsed_us(ge_kick_us, GE_FINISH_US.load(Ordering::Relaxed)));
+                    audio::signal_vblank_window();
+                    let now_vcount = sys::sceDisplayGetVcount();
+                    last_vcount = now_vcount;
+                    next_vblank = now_vcount.wrapping_add(VBLANKS_PER_FRAME);
                     sys::sceGuSwapBuffers();
                     draw_fb_parity = !draw_fb_parity;
                     ge_in_flight = false;
                 }
-                if !boot_mem.full_40mb && !boot_mem.is_net_compact() && streamer.drain_for_reload() {
+                if streamer.drain_for_reload() {
                     tex_pixel_ptrs.fill(ptr::null());
                     loaded_nav_nodes = 0;
                     let ((a_ptr, a_len), (b_ptr, b_len)) = boot_mem.enter_net_mode();
@@ -2151,7 +2159,14 @@ unsafe fn psp_main_inner() {
                 || menu.screen == MenuScreen::AdHocLobby
                 || !duel_session.is_idle()
             {
+                let was_lobby = menu.screen == MenuScreen::AdHocLobby;
                 multiplayer.frame(&mut menu, pad_tick, now_ms);
+                if was_lobby && menu.screen != MenuScreen::AdHocLobby {
+                    let st = menu.status_str();
+                    if !st.is_empty() {
+                        inet::trace_lobby_event(st);
+                    }
+                }
                 if TRACE_ENABLED && menu.network_progress() != last_lobby {
                     last_lobby = menu.network_progress();
                     mark!("MP {}", last_lobby);
@@ -4878,35 +4893,11 @@ unsafe fn psp_main_inner() {
         let cpu_list_ms = us_to_ms(elapsed_us(t_list_start, t_list_end));
         let arena_hw_kb = boot_mem.mission_arena.high_water_kb();
 
-        let debug_metrics_on = controls_cfg.debug_overlay || debug_log_flag || show_debug_overlay;
+        let debug_overlay_on = controls_cfg.debug_overlay || debug_log_flag || show_debug_overlay;
         let fps_est = if last_vblanks > 0 { 60.0f32 / (last_vblanks as f32) } else { 30.0f32 };
         let pstats = persist::end_frame();
-        if debug_metrics_on {
+        if debug_overlay_on {
             let active_bipeds_cnt = world.bipeds.iter().filter(|b| b.active && b.health > 0.0).count();
-            let active_proj_cnt = world.projectiles.iter().filter(|pr| pr.active).count();
-            let mut ai_combat_cnt = 0u32;
-            let mut ai_speed_sum = 0.0f32;
-            let mut ai_alive_cnt = 0u32;
-            let mut ai_enabled = 0u32;
-            let mut ai_riders = 0u32;
-            let mut ai_paused = 0u32;
-            let mut ai_orders = 0u32;
-            let mut ai_grounded = 0u32;
-            for (bi, b) in world.bipeds.iter().enumerate() {
-                if bi != world.player_index && b.active && b.health > 0.0 {
-                    ai_alive_cnt += 1;
-                    ai_enabled += world.ai[bi].enabled as u32;
-                    ai_riders += (b.riding_obj_name_idx >= 0) as u32;
-                    ai_paused += b.braindead as u32;
-                    ai_orders += (b.cmd_status >= 2) as u32;
-                    ai_grounded += b.on_ground as u32;
-                    ai_speed_sum += psp_math::sqrtf_approx(b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1]);
-                    if world.ai[bi].enabled && world.ai[bi].target_idx >= 0 {
-                        ai_combat_cnt += 1;
-                    }
-                }
-            }
-            let ai_avg_speed = if ai_alive_cnt > 0 { ai_speed_sum / (ai_alive_cnt as f32) } else { 0.0 };
             use core::fmt::Write;
             let w_short = match sim_w.kind {
                 WeaponKind::AssaultRifle => "AR",
@@ -4971,93 +4962,121 @@ unsafe fn psp_main_inner() {
                 font::draw_text_msx(106, 10, 0xFFA8_FFAA, l2.as_str());
             }
 
-            let (aud_underruns, aud_max_gap_ms, aud_restarts, _aud_mhash) = audio::take_deep_audio_stats();
-            let mut csv_line = halo_prof::StackBuf::<512>::new();
-            let _ = writeln!(
-                csv_line,
-                "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-                frame_idx,
-                world.tick_count,
-                active_mission_id,
-                streamer.active_bsp,
-                fps_est,
-                cpu_sim_ms,
-                cpu_ai_ms,
-                cpu_list_ms,
-                last_ge_ms,
-                triangles_drawn,
-                texture_changes,
-                near_plane,
-                player.pos[0], player.pos[1], player.pos[2],
-                player.vel[0], player.vel[1], player.vel[2],
-                player.yaw, player.pitch,
-                player.on_ground as u8,
-                player.crouching as u8,
-                player.health, player.shield,
-                w_short,
-                sim_w.mag_ammo,
-                player.plasma_heat,
-                player.plasma_charge,
-                active_bipeds_cnt,
-                active_proj_cnt,
-                arena_hw_kb,
-                hud_mismatches,
-                ai_combat_cnt,
-                ai_avg_speed,
-                pstats.obj_pops,
-                pstats.obj_skipped,
-                pstats.lod_flickers,
-                pstats.prop_tri_overrun,
-                ai_enabled,
-                ai_riders,
-                ai_paused,
-                ai_orders,
-                ai_grounded,
-                pstats.lod_changes,
-                pstats.lod_oscillations,
-                pstats.near_lod_downgrades,
-                pstats.near_billboards,
-                aud_underruns,
-                aud_max_gap_ms,
-                aud_restarts,
-                world.hs_vm.cinematic_active as u8,
-                world.hs_vm.player_in_cryotube as u8,
-                world.hs_vm.input_enabled as u8,
-                world.wall_crossings
-            );
-            debug_log_push(csv_line.as_str());
-            if debug_log_flag && (frame_idx == 10 || frame_idx == 60 || frame_idx == 120 || frame_idx == 200 || frame_idx == 250) {
-                let pp = prop_renderer::LAST_PROP_PROF;
-                let mut pb = halo_prof::StackBuf::<448>::new();
-                let _ = writeln!(
-                    pb,
-                    "f={} total_list={:.2}ms | near={:.2} sky={:.2}({}t) bsp={:.2}(clip:{}t dma:{}t) bsp2={:.2}({}t) ft={:.2}(near:{}t far:{}t) obj={:.2}({}t) hw={:.2}({}t) prop={:.2}({}t) fp={:.2}({}t) | prop_detail: cull={:.2} pose={:.2} skin={:.2}({}v) clip={:.2}({}t) draw={:.2} spec={}t tex={}",
-                    frame_idx, cpu_list_ms,
-                    us_to_ms(us_near), us_to_ms(us_sky), t_sky_tris,
-                    us_to_ms(us_bsp), t_bsp_clip_tris, t_bsp_dma_tris,
-                    us_to_ms(us_bsp2), t_bsp2_tris,
-                    us_to_ms(us_ft), t_ft_near_tris, far_tile_triangles,
-                    us_to_ms(us_obj), t_obj_tris.saturating_sub(t_hw_tris),
-                    us_to_ms(us_hw), t_hw_tris,
-                    us_to_ms(us_prop), t_prop_tris,
-                    us_to_ms(us_fp), t_fp_tris,
-                    us_to_ms(pp[0]), us_to_ms(pp[1]), us_to_ms(pp[2]), pp[5],
-                    us_to_ms(pp[3]), pp[6], us_to_ms(pp[4]), pp[7], texture_changes,
-                );
-                paths::mkdir_app("perf", 0o777);
-                let flags = if frame_idx == 10 {
-                    IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
-                } else {
-                    IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
-                };
-                let fd = paths::open_app_file("perf/pass_breakdown.txt", flags, 0o777);
-                if fd.0 >= 0 {
-                    sys::sceIoWrite(fd, pb.as_bytes().as_ptr() as *const c_void, pb.as_bytes().len());
-                    sys::sceIoClose(fd);
+            // Only stream `debug_metrics.csv` to Memory Stick when `debug_log.flag` is present;
+            // toggling the Settings FPS overlay stays 100% zero-I/O with no 64 KB flush hitches!
+            if debug_log_flag {
+                let active_proj_cnt = world.projectiles.iter().filter(|pr| pr.active).count();
+                let mut ai_combat_cnt = 0u32;
+                let mut ai_speed_sum = 0.0f32;
+                let mut ai_alive_cnt = 0u32;
+                let mut ai_enabled = 0u32;
+                let mut ai_riders = 0u32;
+                let mut ai_paused = 0u32;
+                let mut ai_orders = 0u32;
+                let mut ai_grounded = 0u32;
+                for (bi, b) in world.bipeds.iter().enumerate() {
+                    if bi != world.player_index && b.active && b.health > 0.0 {
+                        ai_alive_cnt += 1;
+                        ai_enabled += world.ai[bi].enabled as u32;
+                        ai_riders += (b.riding_obj_name_idx >= 0) as u32;
+                        ai_paused += b.braindead as u32;
+                        ai_orders += (b.cmd_status >= 2) as u32;
+                        ai_grounded += b.on_ground as u32;
+                        ai_speed_sum += psp_math::sqrtf_approx(b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1]);
+                        if world.ai[bi].enabled && world.ai[bi].target_idx >= 0 {
+                            ai_combat_cnt += 1;
+                        }
+                    }
                 }
-            }
-            if record_video && (frame_idx % 90) == 89 {
-                debug_log_flush();
+                let ai_avg_speed = if ai_alive_cnt > 0 { ai_speed_sum / (ai_alive_cnt as f32) } else { 0.0 };
+                let (aud_underruns, aud_max_gap_ms, aud_restarts, _aud_mhash) = audio::take_deep_audio_stats();
+                let mut csv_line = halo_prof::StackBuf::<512>::new();
+                let _ = writeln!(
+                    csv_line,
+                    "{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{:.1},{:.1},{},{},{:.3},{:.3},{},{},{},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    frame_idx,
+                    world.tick_count,
+                    active_mission_id,
+                    streamer.active_bsp,
+                    fps_est,
+                    cpu_sim_ms,
+                    cpu_ai_ms,
+                    cpu_list_ms,
+                    last_ge_ms,
+                    triangles_drawn,
+                    texture_changes,
+                    near_plane,
+                    player.pos[0], player.pos[1], player.pos[2],
+                    player.vel[0], player.vel[1], player.vel[2],
+                    player.yaw, player.pitch,
+                    player.on_ground as u8,
+                    player.crouching as u8,
+                    player.health, player.shield,
+                    w_short,
+                    sim_w.mag_ammo,
+                    player.plasma_heat,
+                    player.plasma_charge,
+                    active_bipeds_cnt,
+                    active_proj_cnt,
+                    arena_hw_kb,
+                    hud_mismatches,
+                    ai_combat_cnt,
+                    ai_avg_speed,
+                    pstats.obj_pops,
+                    pstats.obj_skipped,
+                    pstats.lod_flickers,
+                    pstats.prop_tri_overrun,
+                    ai_enabled,
+                    ai_riders,
+                    ai_paused,
+                    ai_orders,
+                    ai_grounded,
+                    pstats.lod_changes,
+                    pstats.lod_oscillations,
+                    pstats.near_lod_downgrades,
+                    pstats.near_billboards,
+                    aud_underruns,
+                    aud_max_gap_ms,
+                    aud_restarts,
+                    world.hs_vm.cinematic_active as u8,
+                    world.hs_vm.player_in_cryotube as u8,
+                    world.hs_vm.input_enabled as u8,
+                    world.wall_crossings
+                );
+                debug_log_push(csv_line.as_str());
+                if frame_idx == 10 || frame_idx == 60 || frame_idx == 120 || frame_idx == 200 || frame_idx == 250 {
+                    let pp = prop_renderer::LAST_PROP_PROF;
+                    let mut pb = halo_prof::StackBuf::<448>::new();
+                    let _ = writeln!(
+                        pb,
+                        "f={} total_list={:.2}ms | near={:.2} sky={:.2}({}t) bsp={:.2}(clip:{}t dma:{}t) bsp2={:.2}({}t) ft={:.2}(near:{}t far:{}t) obj={:.2}({}t) hw={:.2}({}t) prop={:.2}({}t) fp={:.2}({}t) | prop_detail: cull={:.2} pose={:.2} skin={:.2}({}v) clip={:.2}({}t) draw={:.2} spec={}t tex={}",
+                        frame_idx, cpu_list_ms,
+                        us_to_ms(us_near), us_to_ms(us_sky), t_sky_tris,
+                        us_to_ms(us_bsp), t_bsp_clip_tris, t_bsp_dma_tris,
+                        us_to_ms(us_bsp2), t_bsp2_tris,
+                        us_to_ms(us_ft), t_ft_near_tris, far_tile_triangles,
+                        us_to_ms(us_obj), t_obj_tris.saturating_sub(t_hw_tris),
+                        us_to_ms(us_hw), t_hw_tris,
+                        us_to_ms(us_prop), t_prop_tris,
+                        us_to_ms(us_fp), t_fp_tris,
+                        us_to_ms(pp[0]), us_to_ms(pp[1]), us_to_ms(pp[2]), pp[5],
+                        us_to_ms(pp[3]), pp[6], us_to_ms(pp[4]), pp[7], texture_changes,
+                    );
+                    paths::mkdir_app("perf", 0o777);
+                    let flags = if frame_idx == 10 {
+                        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::TRUNC
+                    } else {
+                        IoOpenFlags::WR_ONLY | IoOpenFlags::CREAT | IoOpenFlags::APPEND
+                    };
+                    let fd = paths::open_app_file("perf/pass_breakdown.txt", flags, 0o777);
+                    if fd.0 >= 0 {
+                        sys::sceIoWrite(fd, pb.as_bytes().as_ptr() as *const c_void, pb.as_bytes().len());
+                        sys::sceIoClose(fd);
+                    }
+                }
+                if record_video && (frame_idx % 90) == 89 {
+                    debug_log_flush();
+                }
             }
         }
 
