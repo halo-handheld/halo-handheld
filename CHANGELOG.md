@@ -12,6 +12,18 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
+
+### Bug fixes:
+
+### New features:
+
+### Improvements:
+
+---
+
+## [ALPHA 2.0.0] — 2026-12-22
+*Tag: `alpha-v2.0.0` | `SIMULATION_REVISION = 18` (breaking wire/sim cut)*
+
 *Target next cut: `ALPHA 2.0.0` (`SIMULATION_REVISION = 18`, breaking wire/sim cut — staged locally for playtesting, not yet tagged or published)*
 
 ### Bug fixes:
@@ -95,7 +107,6 @@ For **Discord / public announcements**, use the same 3-section template and omit
 - Tightened `halo-server` per-client lobby chat spam throttle from `800 ms` to `2000 ms` (1 message per 2 seconds).
 - Updated `README.md` and `docs/HOW_TO_BUILD.md` for the simplified `--cook-only` + prebuilt `EBOOT.PBP` setup flow, Chill Out map requirement, PSP-2000/3000 (`ms0:`), PSP Go (`ef0:`), CategoryLite, and `--banlist` flag.
 - Replaced a live VPS IP literal in `deploy/monitoring/test_halo_metrics_agent.py` with RFC 5737 documentation IP `198.51.100.10`.
-
 ---
 
 ## [ALPHA 1.1.0] — 2026-12-21

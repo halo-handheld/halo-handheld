@@ -36,7 +36,7 @@ grafana_loki_filter_mode: "stats"
 # ── Host Paths & Build Strategy ──────────────────────────────────────────────
 halo_dir: /opt/halo
 halo_packs_dir: /opt/halo/packs
-halo_server_image: "halo-server:alpha-1.1.0"
+halo_server_image: "halo-server:alpha-2.0.0"
 
 # `remote`: streams clean `git archive HEAD` (~2 MB, zero game assets) and builds on the VPS
 #           (requires NO Docker on your Mac!).
@@ -63,7 +63,7 @@ halo_lobbies:
     score_limit: 15
     countdown_secs: 5
     bot_backfill: false
-    require_version: "ALPHA:1.1.0"
+    require_version: "ALPHA:2.0.0"
 
   - name: halo-bloodgulch
     title: "BLOOD GULCH"
@@ -77,7 +77,7 @@ halo_lobbies:
     score_limit: 25
     countdown_secs: 5
     bot_backfill: false
-    require_version: "ALPHA:1.1.0"
+    require_version: "ALPHA:2.0.0"
 
   - name: halo-hangemhigh
     title: "HANG 'EM HIGH"
@@ -91,4 +91,4 @@ halo_lobbies:
     score_limit: 15
     countdown_secs: 5
     bot_backfill: false
-    require_version: "ALPHA:1.1.0"
+    require_version: "ALPHA:2.0.0"
