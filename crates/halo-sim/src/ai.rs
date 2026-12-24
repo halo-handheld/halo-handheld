@@ -360,7 +360,116 @@ pub fn compute_nav_waypoint_with_doors_col(
 
 pub const MAX_NAV_OVERLAY_NODES: usize = 2048;
 const MAX_SEAM_SCAN_NODES: usize = 1024;
+/// Max precomputed portal detour points (concave node pairs whose centroid line crosses a void/wall).
+const MAX_NAV_VIA: usize = 64;
+const FLANK_OFFSET: f32 = 0.26;
+const FLANK_STEP: f32 = 0.5;
+const FLANK_RAISE: f32 = 0.45;
 const NAV_EDGE_BRIDGE_BIT: u16 = 0x8000;
+
+/// Physically verifies a seam/drop bridge edge by walking a biped capsule from `from` to `to` through the real
+/// BSP (`sweep_and_resolve_biped_world`, same gravity + walk speed as the AI). Rejects edges whose centroids are
+/// close but separated by an unclimbable lip (e.g. the side of a ramp that only meets the deck 3 wu further on).
+fn bridge_edge_walkable(from: [f32; 3], to: [f32; 3], bsp_col: CollisionWorld<'_>) -> bool {
+    let mut pos = [from[0], from[1], from[2] + 0.05];
+    let mut vel = [0.0f32; 3];
+    let mut on_ground = false;
+    // Walk time at 1.8 wu/s plus settle/fall headroom: failed candidates stop early instead of burning 180 sweeps.
+    let dxy = sqrtf_approx((to[0] - from[0]) * (to[0] - from[0]) + (to[1] - from[1]) * (to[1] - from[1]));
+    let max_ticks = ((dxy / (1.8 * crate::DT)) as usize) + 36;
+    for _ in 0..max_ticks {
+        let dx = to[0] - pos[0];
+        let dy = to[1] - pos[1];
+        let d = sqrtf_approx(dx * dx + dy * dy);
+        if d < 0.30 && (pos[2] - to[2]).abs() < 0.45 {
+            return true;
+        }
+        let inv = 1.0 / d.max(1e-4);
+        vel[0] = dx * inv * 1.8;
+        vel[1] = dy * inv * 1.8;
+        if !on_ground {
+            vel[2] += crate::GRAVITY * crate::DT;
+        }
+        let next = [pos[0] + vel[0] * crate::DT, pos[1] + vel[1] * crate::DT, pos[2] + vel[2] * crate::DT];
+        // Exactly the integrator moving AI bipeds in `World::tick_controls_world`: 1-pass BSP sweep.
+        let (res, _) = crate::collision::sweep_and_resolve_biped_world(
+            pos,
+            next,
+            vel,
+            crate::PLAYER_RADIUS,
+            crate::PLAYER_HEIGHT_STAND,
+            1,
+            bsp_col,
+        );
+        pos = res.pos;
+        vel = res.vel;
+        on_ground = res.on_ground;
+        if pos[2] < from[2].min(to[2]) - 3.0 {
+            return false;
+        }
+    }
+    false
+}
+
+#[inline]
+fn bsp_col_tris_empty(col: CollisionWorld<'_>) -> bool {
+    col.tris.is_empty()
+}
+
+/// True when a biped can walk the straight line `a -> b` on continuous floor (no wall, no void/step bigger than
+/// ~0.6 wu under any 0.3 wu sample). Used to find node pairs whose centroid-to-centroid line is not walkable.
+fn segment_floor_continuous(a: [f32; 3], b: [f32; 3], bsp_col: CollisionWorld<'_>) -> bool {
+    if crate::collision::check_wall_segment([a[0], a[1], a[2] + 0.30], [b[0], b[1], b[2] + 0.30], bsp_col).is_some() {
+        return false;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = sqrtf_approx(dx * dx + dy * dy);
+    let samples = (len / 0.30) as usize;
+    for i in 1..=samples {
+        let f = (i as f32 * 0.30 / len.max(1e-3)).min(1.0);
+        let z = a[2] + (b[2] - a[2]) * f;
+        let hit = crate::collision::raycast_world([a[0] + dx * f, a[1] + dy * f, z + 0.50], [0.0, 0.0, -1.0], 1.20, bsp_col);
+        match hit {
+            Some(h) if h.normal[2] >= 0.45 && (h.point[2] - z).abs() <= 0.60 => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Finds the shortest bend point `P` such that `a -> P -> b` is continuous floor (the shared portal of two
+/// concave nav polygons, e.g. a narrow ramp mouth beside a wide landing).
+fn find_portal_detour(a: [f32; 3], b: [f32; 3], bsp_col: CollisionWorld<'_>) -> Option<[f32; 3]> {
+    let (min_x, max_x) = (a[0].min(b[0]) - 1.6, a[0].max(b[0]) + 1.6);
+    let (min_y, max_y) = (a[1].min(b[1]) - 1.6, a[1].max(b[1]) + 1.6);
+    let (zlo, zhi) = (a[2].min(b[2]) - 0.35, a[2].max(b[2]) + 0.35);
+    let mut best: Option<(f32, [f32; 3])> = None;
+    let mut y = min_y;
+    while y <= max_y {
+        let mut x = min_x;
+        while x <= max_x {
+            let zr = (a[2] + b[2]) * 0.5;
+            if let Some(h) = crate::collision::raycast_world([x, y, zhi + 0.50], [0.0, 0.0, -1.0], zhi - zlo + 1.00, bsp_col) {
+                if h.normal[2] >= 0.45 && h.point[2] >= zlo && h.point[2] <= zhi {
+                    let p = [x, y, h.point[2]];
+                    let l1 = sqrtf_approx((p[0] - a[0]) * (p[0] - a[0]) + (p[1] - a[1]) * (p[1] - a[1]));
+                    let l2 = sqrtf_approx((p[0] - b[0]) * (p[0] - b[0]) + (p[1] - b[1]) * (p[1] - b[1]));
+                    let score = l1 + l2 + (p[2] - zr).abs() * 0.5;
+                    if best.map_or(true, |(bs, _)| score < bs)
+                        && segment_floor_continuous(a, p, bsp_col)
+                        && segment_floor_continuous(p, b, bsp_col)
+                    {
+                        best = Some((score, p));
+                    }
+                }
+            }
+            x += 0.40;
+        }
+        y += 0.40;
+    }
+    best.map(|(_, p)| p)
+}
 
 /// Zero-alloc precomputed reverse-edge, seam/drop-bridge, and teleporter-portal overlay
 /// for compact MP navmeshes (`<= 2048` nodes; indoor seam/drop bridging `<= 1024` nodes).
@@ -376,6 +485,9 @@ pub struct NavEdgeOverlay {
     counts: [u8; MAX_NAV_OVERLAY_NODES],
     tp_links: [(u16, u16, u8); 4],
     tp_link_cnt: u8,
+    /// Portal detour points `(node_a, node_b, via)` for concave node pairs (see `find_portal_detour`).
+    via: [(u16, u16, [f32; 3]); MAX_NAV_VIA],
+    via_cnt: u8,
     valid: bool,
 }
 
@@ -389,6 +501,8 @@ impl NavEdgeOverlay {
         counts: [0; MAX_NAV_OVERLAY_NODES],
         tp_links: [(u16::MAX, u16::MAX, 0); 4],
         tp_link_cnt: 0,
+        via: [(u16::MAX, u16::MAX, [0.0; 3]); MAX_NAV_VIA],
+        via_cnt: 0,
         valid: false,
     };
 
@@ -433,6 +547,7 @@ impl NavEdgeOverlay {
         self.key_tris = bsp_col.tris.len();
         self.key_tp_hash = Self::tp_hash(teleporters);
         self.tp_link_cnt = 0;
+        self.via_cnt = 0;
 
         if nav_nodes.is_empty() || nav_nodes.len() > MAX_NAV_OVERLAY_NODES {
             return;
@@ -491,8 +606,22 @@ impl NavEdgeOverlay {
                 continue;
             }
             let cur_c = nav_nodes[cur_n].centroid;
-            let mut best_seam: Option<(u16, f32)> = None;
-            let mut best_drop: Option<(u16, f32)> = None;
+            // Closest 3 geometrically-clear candidates per kind; the expensive walk simulation then runs only on these
+            // (in distance order) after the scan, not on every improving candidate.
+            let mut seam_c: [(u16, f32); 3] = [(u16::MAX, f32::MAX); 3];
+            let mut drop_c: [(u16, f32); 3] = [(u16::MAX, f32::MAX); 3];
+            fn push_cand(c: &mut [(u16, f32); 3], id: u16, d2: f32) {
+                if d2 >= c[2].1 {
+                    return;
+                }
+                c[2] = (id, d2);
+                if c[2].1 < c[1].1 {
+                    c.swap(2, 1);
+                }
+                if c[1].1 < c[0].1 {
+                    c.swap(1, 0);
+                }
+            }
             for ri in 0..n {
                 if ri == cur_n || nav_nodes[ri].neighbor_count == 0 {
                     continue;
@@ -525,7 +654,7 @@ impl NavEdgeOverlay {
                 }
                 let dz = rc[2] - cur_c[2];
                 if dz.abs() <= 0.45 {
-                    if best_seam.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                    if dxy2 < seam_c[2].1 {
                         let clear = !has_col
                             || (crate::collision::check_wall_segment(cur_c, rc, bsp_col).is_none()
                                 && crate::collision::raycast_world(
@@ -540,11 +669,11 @@ impl NavEdgeOverlay {
                                 )
                                 .is_some_and(|h| h.normal[2] >= 0.45));
                         if clear {
-                            best_seam = Some((ri_u16, dxy2));
+                            push_cand(&mut seam_c, ri_u16, dxy2);
                         }
                     }
                 } else if dz <= -1.10 && dz >= -2.45 && dxy2 >= 0.85 * 0.85 && dxy2 <= 2.40 * 2.40 {
-                    if best_drop.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                    if dxy2 < drop_c[2].1 {
                         let drop_dist = (cur_c[2] - rc[2]).max(0.5) + 0.65;
                         let clear = !has_col
                             || (crate::collision::check_wall_segment(
@@ -561,11 +690,24 @@ impl NavEdgeOverlay {
                                 )
                                 .is_some_and(|h| h.normal[2] >= 0.45 && h.point[2] <= rc[2] + 0.35));
                         if clear {
-                            best_drop = Some((ri_u16, dxy2));
+                            push_cand(&mut drop_c, ri_u16, dxy2);
                         }
                     }
                 }
             }
+            let pick = |cands: &[(u16, f32); 3]| -> Option<(u16, f32)> {
+                for &(id, d2) in cands {
+                    if id == u16::MAX {
+                        break;
+                    }
+                    if !has_col || bridge_edge_walkable(cur_c, nav_nodes[id as usize].centroid, bsp_col) {
+                        return Some((id, d2));
+                    }
+                }
+                None
+            };
+            let best_seam = pick(&seam_c);
+            let best_drop = pick(&drop_c);
             let mut cur_ec = ec;
             if let Some((si, _)) = best_seam {
                 if cur_ec < 4 {
@@ -581,6 +723,42 @@ impl NavEdgeOverlay {
             }
             self.counts[cur_n] = cur_ec as u8;
         }
+        }
+
+        // 2b. Portal detours: a regular graph edge whose centroid-to-centroid line leaves the floor (narrow ramp mouth
+        // next to a wide landing) would walk bots off the lip. Precompute the bend point once per map (compact maps only).
+        if n <= MAX_SEAM_SCAN_NODES && has_col {
+            'via_scan: for a in 0..n {
+                let na = &nav_nodes[a];
+                let nc = (na.neighbor_count as usize).min(4);
+                for k in 0..nc {
+                    let b = na.neighbors[k] as usize;
+                    if b >= n || b == a || nav_nodes[b].neighbor_count == 0 {
+                        continue;
+                    }
+                    let nb = &nav_nodes[b];
+                    let reciprocal = nb.neighbors[..(nb.neighbor_count as usize).min(4)].iter().any(|&x| x as usize == a);
+                    if reciprocal && b < a {
+                        continue;
+                    }
+                    let (ca, cb) = (na.centroid, nb.centroid);
+                    let dxy2 = (ca[0] - cb[0]) * (ca[0] - cb[0]) + (ca[1] - cb[1]) * (ca[1] - cb[1]);
+                    if dxy2 < 0.9 * 0.9 || dxy2 > 6.0 * 6.0 || (ca[2] - cb[2]).abs() > 1.65 {
+                        continue;
+                    }
+                    if segment_floor_continuous(ca, cb, bsp_col) {
+                        continue;
+                    }
+                    if let Some(p) = find_portal_detour(ca, cb, bsp_col) {
+                        if (self.via_cnt as usize) < MAX_NAV_VIA {
+                            self.via[self.via_cnt as usize] = (a as u16, b as u16, p);
+                            self.via_cnt += 1;
+                        } else {
+                            break 'via_scan;
+                        }
+                    }
+                }
+            }
         }
 
         // 3. Cache teleporter `(from_node, to_node, tp_idx)` mappings once per map!
@@ -609,6 +787,23 @@ pub fn compute_nav_waypoint_full(
     teleporters: &[crate::Teleporter],
     cached_node: &mut i16,
     col: CollisionWorld<'_>,
+) -> [f32; 3] {
+    compute_nav_waypoint_ex(from_pos, goal_pos, nav_nodes, machines, teleporters, cached_node, col, true)
+}
+
+/// [`compute_nav_waypoint_full`] with optional string-pulling. `allow_pull == false` is used by the stuck-recovery
+/// repath: when a bot is snagged on a curb/stair edge its shortcut across the corner of the spine is the likely cause,
+/// so it steers to the plain next spine node (guaranteed 0.3+ wu wall clearance) instead.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_nav_waypoint_ex(
+    from_pos: [f32; 3],
+    goal_pos: [f32; 3],
+    nav_nodes: &[PackNavNode],
+    machines: &[crate::props::SimMachine],
+    teleporters: &[crate::Teleporter],
+    cached_node: &mut i16,
+    col: CollisionWorld<'_>,
+    allow_pull: bool,
 ) -> [f32; 3] {
     if nav_nodes.is_empty() {
         return goal_pos;
@@ -711,6 +906,7 @@ pub fn compute_nav_waypoint_full(
     }
 
     const MAX_ASTAR: usize = 384;
+    let has_bsp_tris = !bsp_col.tris.is_empty();
     let has_locked_doors = machines.iter().any(|m| m.is_blocking() && m.is_locked());
     let mut node_id = [u16::MAX; MAX_ASTAR];
     let mut g_cost = [f32::MAX; MAX_ASTAR];
@@ -961,8 +1157,18 @@ pub fn compute_nav_waypoint_full(
                 break;
             }
             let tp_from = teleporters[ti as usize].from_pos;
+            // Nodes merely *near* a pad only get the portal edge when nothing solid sits between them and the pad
+            // (Chill Out's pads live in 0.6 wu alcoves; a node on the far side of the alcove wall must walk around).
             let at_pad = cur_n as u16 == fn_u16
-                || ((cur_c[2] - tp_from[2]).abs() <= 0.75 && dist_sq_3(cur_c, tp_from) <= 1.85 * 1.85);
+                || ((cur_c[2] - tp_from[2]).abs() <= 0.75
+                    && dist_sq_3(cur_c, tp_from) <= 1.85 * 1.85
+                    && (!has_bsp_tris
+                        || crate::collision::check_wall_segment(
+                            [cur_c[0], cur_c[1], cur_c[2] + 0.35],
+                            [tp_from[0], tp_from[1], tp_from[2] + 0.35],
+                            bsp_col,
+                        )
+                        .is_none()));
             if at_pad && !adj[..adj_len].iter().any(|&(id, _)| id == tn_u16) {
                 adj[adj_len] = (tn_u16, 1);
                 adj_len += 1;
@@ -996,6 +1202,11 @@ pub fn compute_nav_waypoint_full(
                     sc += 2.5;
                 } else if edge_kind == 2 && step_dz < -1.0 {
                     sc += 2.2; // Slight preference for ramps over balcony jumps when close in distance
+                } else if edge_kind == 2 && step_dz > 0.25 {
+                    // A raised seam bridge is a curb/ramp-side lip whose real step height varies along the edge
+                    // (Hang 'Em High east ramp: 0.3 wu at the node centroid but 0.5 wu where bots actually walk).
+                    // Prefer the regular flush graph connection whenever one exists within a few wu.
+                    sc += 3.5;
                 }
                 sc
             };
@@ -1084,9 +1295,40 @@ pub fn compute_nav_waypoint_full(
         let tp_from = teleporters[ti as usize].from_pos;
         let p0_c = nav_nodes[rev_path[0] as usize].centroid;
         let p0_at_pad = rev_path[0] == fn_u16
-            || ((p0_c[2] - tp_from[2]).abs() <= 0.75 && dist_sq_3(p0_c, tp_from) <= 1.85 * 1.85);
+            || ((p0_c[2] - tp_from[2]).abs() <= 0.75
+                && dist_sq_3(p0_c, tp_from) <= 1.85 * 1.85
+                && (!has_bsp_tris
+                    || (crate::collision::check_wall_segment(
+                        [p0_c[0], p0_c[1], p0_c[2] + 0.35],
+                        [tp_from[0], tp_from[1], tp_from[2] + 0.35],
+                        bsp_col,
+                    )
+                    .is_none()
+                        && crate::collision::check_wall_segment(
+                            [from_pos[0], from_pos[1], from_pos[2] + 0.35],
+                            [tp_from[0], tp_from[1], tp_from[2] + 0.35],
+                            bsp_col,
+                        )
+                        .is_none())));
         if p0_at_pad && rev_path[1] == tn_u16 {
             return tp_from;
+        }
+    }
+
+    // Concave node pair (narrow ramp mouth beside a wide landing): the centroid line leaves the floor, so route via the
+    // precomputed portal bend point first, then continue to the next node once the bot is through the portal.
+    if let Some(ov) = overlay {
+        let (a, b) = (rev_path[0], rev_path[1]);
+        for &(va, vb, vp) in &ov.via[..ov.via_cnt as usize] {
+            if (va == a && vb == b) || (va == b && vb == a) {
+                let dvx = vp[0] - from_pos[0];
+                let dvy = vp[1] - from_pos[1];
+                if dvx * dvx + dvy * dvy > 0.65 * 0.65 || (vp[2] - from_pos[2]).abs() > 0.9 {
+                    return vp;
+                }
+                *cached_node = b as i16;
+                return nav_nodes[b as usize].centroid;
+            }
         }
     }
 
@@ -1095,7 +1337,7 @@ pub fn compute_nav_waypoint_full(
     // polygon (e.g. Chill Out nodes 192 <-> 2 -> 56, 57 <-> 6 -> 33) where `path[1]` is behind us,
     // while NEVER cutting across an ascending ramp's side wall or skipping a teleporter pad!
     let mut chosen_k = 1usize;
-    let max_look = (plen - 1).min(3);
+    let max_look = if allow_pull { (plen - 1).min(3) } else { 1 };
     if max_look >= 2 {
         let bsp_col = col.without_props();
         let has_col = !bsp_col.tris.is_empty();
@@ -1123,7 +1365,13 @@ pub fn compute_nav_waypoint_full(
             // Allow `k == 2` across a verified open-air drop-off (`dz >= -2.45`) ONLY when `path[1]`
             // is strictly backtracking behind `from_pos -> path[2]` (kills `A <-> B -> drop` loops!).
             let dz = cand_c[2] - from_pos[2];
-            if dz > 0.22 || dz < -2.45 {
+            // A short ramp mouth (`dz <= 0.45`) may be pulled when `path[1]` is strictly behind us (the classic
+            // `A <-> B` dither at a ramp foot); the dense floor-continuity + wall checks below still guard curbs.
+            let backtrack_pull = k == 2 && dz > 0.22 && dz <= 0.45 && {
+                let p1 = nav_nodes[rev_path[1] as usize].centroid;
+                (p1[0] - from_pos[0]) * (cand_c[0] - from_pos[0]) + (p1[1] - from_pos[1]) * (cand_c[1] - from_pos[1]) < 0.0
+            };
+            if (dz > 0.22 && !backtrack_pull) || dz < -2.45 {
                 continue;
             }
             let is_drop_pull = dz < -0.95;
@@ -1193,6 +1441,38 @@ pub fn compute_nav_waypoint_full(
                     if crate::collision::check_wall_segment(from_pos, cand_c, bsp_col).is_some() {
                         continue;
                     }
+                    // Raised-obstacle clearance: a stair/ramp/curb edge beside the line (floor higher than the interpolated
+                    // height by > FLANK_RAISE within the body radius) drags the bot onto a slope it cannot climb or
+                    // wedges it against the edge. Only pulls are rejected; the spine path (`path[1]`) is unaffected.
+                    {
+                        let ldx = cand_c[0] - from_pos[0];
+                        let ldy = cand_c[1] - from_pos[1];
+                        let ll = sqrtf_approx(ldx * ldx + ldy * ldy).max(1e-3);
+                        let (ox, oy) = (-ldy / ll * FLANK_OFFSET, ldx / ll * FLANK_OFFSET);
+                        let steps = ((ll / FLANK_STEP) as usize).max(1);
+                        let mut raised = false;
+                        'flank: for si in 0..=steps {
+                            let f = (si as f32 / steps as f32).min(1.0);
+                            let (px, py) = (from_pos[0] + ldx * f, from_pos[1] + ldy * f);
+                            let pz = from_pos[2] + (cand_c[2] - from_pos[2]) * f;
+                            for sgn in [-1.0f32, 1.0] {
+                                if let Some(h) = crate::collision::raycast_world(
+                                    [px + ox * sgn, py + oy * sgn, pz + 1.0],
+                                    [0.0, 0.0, -1.0],
+                                    1.8,
+                                    bsp_col,
+                                ) {
+                                    if h.point[2] > pz + FLANK_RAISE && h.point[2] < pz + 1.2 {
+                                        raised = true;
+                                        break 'flank;
+                                    }
+                                }
+                            }
+                        }
+                        if raised {
+                            continue;
+                        }
+                    }
                     // Verify solid walkable floor exists beneath intermediate sample points so bots
                     // NEVER shortcut across open balcony/atrium voids or clip ramp side walls!
                     let samples = if k == 2 { 1usize } else { 2usize };
@@ -1242,6 +1522,22 @@ pub fn compute_nav_waypoint_full(
         *cached_node = next_idx as i16;
     }
     let mut out_wp = nav_nodes[next_idx].centroid;
+    // Corner-cut guard: a bot standing off the node-centroid spine (e.g. west of a narrow deck bridge) must not cut
+    // straight across a void to the next node. Re-center on the current node first; its centroid line to the next
+    // node is already vetted (flush edge) or has a precomputed portal bend.
+    if chosen_k == 1 && !bsp_col_tris_empty(col) {
+        let bsp_col = col.without_props();
+        let cur_c = nav_nodes[rev_path[0] as usize].centroid;
+        if dist_sq_3(from_pos, out_wp) > 1.2 * 1.2
+            && dist_sq_3(from_pos, cur_c) > 0.55 * 0.55
+            && (cur_c[2] - from_pos[2]).abs() < 0.9
+            && (out_wp[2] - cur_c[2]).abs() < 0.5 // flat hops only: drops/ramps legitimately leave the continuous floor
+            && !segment_floor_continuous(from_pos, out_wp, bsp_col)
+            && segment_floor_continuous(from_pos, cur_c, bsp_col)
+        {
+            return cur_c;
+        }
+    }
     // Drop-off lip push-past: when dropping >= 0.95 wu off a balcony/ledge, steer slightly past
     // the landing centroid along the drop direction so the bot's 0.24 wu capsule clears the lip
     // instead of halting with 2 cm of its toe caught on the upper deck edge.
@@ -1392,15 +1688,15 @@ fn wrap_angle_pi(mut a: f32) -> f32 {
     a
 }
 
-pub(crate) fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
+pub fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
     if mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
         const PTS: [[f32; 3]; 8] = [
-            [86.5, -142.0, 0.50], // Red Base front
+            [86.52, -142.79, 1.05], // Red Base front (snapped onto cooked floor/navmesh; old (86.5,-142.0) had no floor)
             [74.0, -130.0, 0.70], // Red side hill
             [68.0, -118.0, 0.60], // Mid-canyon ridge
             [81.0, -112.0, 1.30], // East cliff overlook
             [56.0, -124.0, 0.70], // West cliff cave path
-            [60.0, -104.0, 0.55], // Blue mid-field
+            [60.0, -104.0, 1.05], // Blue mid-field (z snapped onto floor z=1.03)
             [49.5, -93.0, 0.50],  // Blue Base front
             [43.5, -82.0, 1.75],  // Blue Base roof
         ];
@@ -1408,7 +1704,7 @@ pub(crate) fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
     } else if mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
         const PTS: [[f32; 3]; 8] = [
             [19.2, 13.75, -0.18], // Red Base outside front entrance
-            [17.0, 17.5, -0.18],  // Red north flank
+            [17.86, 17.58, -0.18], // Red north flank (snapped onto floor; old (17.0,17.5) is a hole -> bots fell out of the world)
             [17.0, 10.0, -0.18],  // Red south flank
             [13.5, 13.7, -0.35],  // Creek center bridge
             [11.3, 18.5, -0.18],  // North boulder overlook
@@ -3152,7 +3448,9 @@ impl World {
                                 if let Some(hp) = hunt_pt {
                                     Some(hp)
                                 } else if let Some(cp) = mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp) {
-                                    if dist_sq_3(my_pos, cp) < 3.5 * 3.5 {
+                                    // Arrival also requires being on the control point's floor (`|dz| < 0.9`):
+                                    // a bot walking under a balcony/roof must not mark its upper-deck patrol point as visited.
+                                    if dist_sq_3(my_pos, cp) < 3.5 * 3.5 && (my_pos[2] - cp[2]).abs() < 0.9 {
                                         self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1 + (self.next_rand_u32() % 3) as u8);
                                     }
                                     mp_control_point(self.script_vm.mission_id, self.ai[idx].patrol_wp)
@@ -3616,13 +3914,19 @@ impl World {
                         nav_node = -1;
                     }
                     let tps = &self.teleporters[..(self.teleporter_count as usize).min(crate::MAX_TELEPORTERS)];
-                    let wp = compute_nav_waypoint_full(my_pos, gp, nav_nodes, &self.machines, tps, &mut nav_node, col);
+                    let wp = compute_nav_waypoint_ex(my_pos, gp, nav_nodes, &self.machines, tps, &mut nav_node, col, !stuck_repath);
                     let wp_d2 = dist_sq_3(my_pos, wp);
                     self.ai[idx].repath_cd = if wp_d2 < 0.95 * 0.95 { 12 } else { 8 };
                     (wp, wp, true)
                 } else if self.ai[idx].has_waypoint {
                     let cached = self.ai[idx].next_waypoint;
-                    let steer = if dist_sq_3(my_pos, cached) < 0.6 * 0.6 { gp } else { cached };
+                    // Only cut straight to the goal on the final approach: with the goal still far away, a mid-route
+                    // waypoint (e.g. a ramp-mouth portal bend) must keep steering until the next repath hands over.
+                    let steer = if dist_sq_3(my_pos, cached) < 0.6 * 0.6 && dist_sq_3(my_pos, gp) < 4.5 * 4.5 {
+                        gp
+                    } else {
+                        cached
+                    };
                     (cached, steer, true)
                 } else {
                     (gp, gp, false)
