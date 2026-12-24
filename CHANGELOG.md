@@ -26,6 +26,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 - `halo-server --no-discovery` no longer drops direct LAN / favorite `Ping` probes; it now only skips public `--master` registration.
 - Fixed XMB `DISC_VERSION` stamping (`2.1.0` now shows `2.10`, not `2.01`) in `tools/build-eboot.sh`.
 - PSP: replaced 6 runtime `unwrap()`s with graceful guards (an unexpected state now fails the load cleanly instead of aborting the game) and declared the `trailer-cam` feature.
+- Fixed mid-match (JIP) lobby rosters hiding other waiting joiners (each joiner previously saw only active players + themselves) and defaulting all waiting joiners to Red team instead of balanced alternating Red/Blue teams (`halo-server`).
 
 ---
 

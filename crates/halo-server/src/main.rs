@@ -375,6 +375,41 @@ impl Arena {
         if red <= blue { 0 } else { 1 }
     }
 
+    fn balanced_team_for_jip(&self, exclude_slot: usize, g: &Round<'_>) -> u8 {
+        if !self.rules.mode.is_team() {
+            return 0;
+        }
+        let mut red = 0usize;
+        let mut blue = 0usize;
+        let active_n = g.player_count().min(self.max_players);
+        let hmask = g.human_mask();
+        let tmask = g.team_mask();
+        for s in 0..active_n {
+            if (hmask & (1 << s)) == 0 {
+                continue;
+            }
+            if (tmask & (1 << s)) != 0 {
+                blue += 1;
+            } else {
+                red += 1;
+            }
+        }
+        for (slot, entry) in self.clients[..self.max_players].iter().enumerate() {
+            if slot == exclude_slot || self.round_seats.contains(&Some(slot)) {
+                continue;
+            }
+            let Some(c) = entry.as_ref().filter(|c| c.joined.is_some() && c.lobby.has_guest()) else {
+                continue;
+            };
+            if c.team == 1 {
+                blue += 1;
+            } else {
+                red += 1;
+            }
+        }
+        if red <= blue { 0 } else { 1 }
+    }
+
     fn lobby_teams_balanced(&self) -> bool {
         if !self.rules.mode.is_team() {
             return true;
@@ -555,31 +590,50 @@ impl Arena {
         let mut count = g.player_count().min(self.max_players);
         let mut slots = self.seat_profiles;
         let mut ready_mask = g.human_mask();
-        let team_mask = g.team_mask();
-        let my_prof = self.clients[target_slot]
-            .as_ref()
-            .map_or(PlayerProfile::DEFAULT, |c| c.lobby.profile(Seat::Guest));
-        let my_ready = self.clients[target_slot]
-            .as_ref()
-            .is_some_and(|c| c.lobby.is_ready(Seat::Guest));
-        // Preview the seat this join-in-progress client will claim (bot -> vacated -> next fresh seat).
-        let local_idx = (0..count)
-            .find(|&s| (g.bot_mask() & (1 << s)) != 0)
-            .or_else(|| (0..count).find(|&s| (g.human_mask() & (1 << s)) == 0))
-            .unwrap_or_else(|| {
-                if count < self.max_players {
-                    let idx = count;
-                    count += 1;
-                    idx
-                } else {
-                    count.saturating_sub(1)
-                }
-            });
-        slots[local_idx] = my_prof;
-        if my_ready {
-            ready_mask |= 1 << local_idx;
-        } else {
-            ready_mask &= !(1 << local_idx);
+        let mut team_mask = g.team_mask();
+        let mut local_idx = count.saturating_sub(1);
+        let bot_mask = g.bot_mask();
+        let human_mask = g.human_mask();
+        let mut claimed_mask: u8 = 0;
+
+        // Include ALL waiting lobby joiners (not only `target_slot`) so everyone in the room
+        // sees the real player count, names, ready flags, and balanced team prefixes.
+        for (slot, entry) in self.clients[..self.max_players].iter().enumerate() {
+            if self.round_seats.contains(&Some(slot)) {
+                continue;
+            }
+            let Some(c) = entry.as_ref().filter(|c| c.lobby.has_guest() && (slot == target_slot || c.joined.is_some())) else {
+                continue;
+            };
+            let idx = (0..count)
+                .find(|&s| (bot_mask & (1 << s)) != 0 && (claimed_mask & (1 << s)) == 0)
+                .or_else(|| {
+                    (0..count).find(|&s| (human_mask & (1 << s)) == 0 && (claimed_mask & (1 << s)) == 0)
+                })
+                .unwrap_or_else(|| {
+                    if count < self.max_players {
+                        let next = count;
+                        count += 1;
+                        next
+                    } else {
+                        count.saturating_sub(1)
+                    }
+                });
+            claimed_mask |= 1 << idx;
+            slots[idx] = c.lobby.profile(Seat::Guest);
+            if c.lobby.is_ready(Seat::Guest) {
+                ready_mask |= 1 << idx;
+            } else {
+                ready_mask &= !(1 << idx);
+            }
+            if self.rules.mode.is_team() && c.team == 1 {
+                team_mask |= 1 << idx;
+            } else {
+                team_mask &= !(1 << idx);
+            }
+            if slot == target_slot {
+                local_idx = idx;
+            }
         }
         let mask = ((1u16 << count) - 1) as u8;
         let roster = ArenaRoster {
@@ -1176,7 +1230,11 @@ impl Arena {
                                     );
                                 }
                                 if let Some(g) = game.as_deref() {
-                                    // Never auto-ready joiners: players explicitly choose JOIN WARMUP.
+                                    // Assign balanced team for waiting JIP joiners and never auto-ready.
+                                    let assigned_team = self.balanced_team_for_jip(slot, g);
+                                    if let Some(c) = self.clients[slot].as_mut() {
+                                        c.team = assigned_team;
+                                    }
                                     let (roster, host_prof) = self.build_jip_roster_for(slot, g);
                                     let Some(c) = self.clients[slot].as_mut() else { continue };
                                     c.lobby.set_arena_roster(Some(roster));
@@ -3851,6 +3909,42 @@ mod tests {
             assert_eq!(s.last_winner, u8::MAX);
             assert_eq!(s.last_kills, [0; MAX_PLAYERS]);
             assert!(s.last_carnage.is_none() && s.carnage_seq == 0);
+        }
+
+        #[test]
+        fn jip_waiting_joiners_see_all_players_and_balanced_teams() {
+            let Some((bsp, props)) = packs() else { return };
+            let mut s = warm_arena(6);
+            s.rules.mode = pack_format::campaign::MpMode::TeamSlayer;
+            for i in 0..2u32 {
+                admit(&mut s, 71 + i, format!("127.0.0.1:{}", 33171 + i).parse().unwrap(), true);
+            }
+            let mut world = World::new([0.; 3], 0.);
+            let g = round_for(&mut s, &mut world, &bsp, &props, 2);
+            // Add 3 waiting lobby joiners mid-match with balanced teams.
+            for (k, name) in ["EMU1", "EMU2", "EMU3"].iter().enumerate() {
+                let slot = 2 + k;
+                admit(&mut s, 81 + k as u32, format!("127.0.0.1:{}", 33181 + k).parse().unwrap(), k == 1);
+                let assigned = s.balanced_team_for_jip(slot, &g);
+                if let Some(c) = s.clients[slot].as_mut() {
+                    c.team = assigned;
+                    c.lobby.set_profile(Seat::Guest, PlayerProfile::from_str_with_color(name, 0));
+                }
+            }
+            let (r1, _) = s.build_jip_roster_for(2, &g);
+            let (r2, _) = s.build_jip_roster_for(3, &g);
+            let (r3, _) = s.build_jip_roster_for(4, &g);
+            assert_eq!(r1.count, 5);
+            assert_eq!(r2.count, 5);
+            assert_eq!(r3.count, 5);
+            assert_eq!((r1.local_seat, r2.local_seat, r3.local_seat), (2, 3, 4));
+            assert_eq!(r1.slots[2].as_str(), "EMU1");
+            assert_eq!(r1.slots[3].as_str(), "EMU2");
+            assert_eq!(r1.slots[4].as_str(), "EMU3");
+            assert_eq!(r1.ready_mask, 0b00011 | (1 << 3)); // active 0,1 + ready EMU2
+            let t_active = g.team_mask() & 0b00011;
+            let waiting_blues = (r1.team_mask >> 2).count_ones();
+            assert_eq!(waiting_blues, if t_active.count_ones() <= 1 { 2 } else { 1 });
         }
     }
 }
