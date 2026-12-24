@@ -3357,3 +3357,191 @@ fn plasma_pistol_battery_rate_and_overcharge_bolt_visibility() {
     assert!((spd - 16.0).abs() < 0.2, "EMP bolt speed should be 16.0 wu/s, got {spd}");
     assert!(emp.pos[0] < 1.2, "EMP bolt must start visibly near the pistol barrel, got pos={:?}", emp.pos);
 }
+
+// ---- Warmup Arena: fast respawn, zero win, zero-reload reset_for_live -------------------------
+
+fn kill_and_count_respawn(warmup: bool) -> u16 {
+    let mut world = World::new([0.; 3], 0.);
+    let tris = floor();
+    let mut d = duel(&mut world, &tris, Seat::Host);
+    d.set_warmup(warmup);
+    d.world.bipeds[1].health = 0.;
+    for t in 1..=200u16 {
+        idle(&mut d, 1);
+        if d.world().bipeds[1].health > 0. {
+            return t;
+        }
+    }
+    panic!("seat never respawned");
+}
+
+#[test]
+fn warmup_respawns_after_exactly_one_second_live_keeps_three() {
+    assert_eq!(kill_and_count_respawn(true), crate::WARMUP_RESPAWN_TICKS);
+    assert_eq!(crate::WARMUP_RESPAWN_TICKS, 30);
+    assert_eq!(kill_and_count_respawn(false), RESPAWN_TICKS);
+}
+
+#[test]
+fn warmup_never_triggers_a_win_but_live_does() {
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    let mut host = driver(&mut w, &tris, Seat::Host);
+    start_host(&mut host);
+    assert_eq!(host.phase(), PlayPhase::Playing);
+    host.set_warmup(true);
+    assert!(host.is_warmup());
+    host.world_mut_for_test().bipeds[0].kills = Rules::DUEL.score_limit;
+    host.world_mut_for_test().bipeds[1].deaths = Rules::DUEL.score_limit;
+    for i in 0..4 {
+        host.step(3100 + i, Movement::default()).unwrap();
+    }
+    assert_eq!(host.phase(), PlayPhase::Playing, "warmup score must never end the round");
+    assert!(host.result().is_none());
+    assert_eq!(host.world().mp_winner, -1);
+    host.set_warmup(false);
+    host.step(3200, Movement::default()).unwrap();
+    assert_eq!(host.phase(), PlayPhase::Results);
+    assert_eq!(host.world().mp_winner, 0);
+}
+
+fn dirty_duel<'a>(world: &'a mut World, tris: &'a [PackCollisionTri]) -> Duel<'a> {
+    let mut d = duel(world, tris, Seat::Host);
+    d.set_warmup(true);
+    idle(&mut d, 40);
+    let w = d.world_mut();
+    for i in 0..2 {
+        w.bipeds[i].kills = 9;
+        w.bipeds[i].deaths = 4;
+        w.bipeds[i].health = 20.;
+        w.bipeds[i].shield = 0.;
+        w.bipeds[i].grenades = 0;
+        w.bipeds[i].weapons[0].mag_ammo = 1;
+        w.bipeds[i].pos[0] += 3.0;
+    }
+    w.mp_scores = [4, 5];
+    w.projectiles[0].active = true;
+    w.pickups[1] = crate::props::SimPickup { active: true, is_dynamic_drop: true, ..crate::props::SimPickup::EMPTY };
+    d.humans[0].deaths = 4;
+    d.humans[1].respawn = Some(12);
+    d.world.bipeds[1].health = 0.;
+    d
+}
+
+#[test]
+fn reset_for_live_reseeds_every_seat_clean_and_ignores_stale_or_invalid_calls() {
+    let tris = floor();
+    let mut world = World::new([0.; 3], 0.);
+    let mut d = dirty_duel(&mut world, &tris);
+    assert_eq!(d.warmup_epoch(), 0);
+    assert!(d.world().tick_count > 0);
+    // Invalid rows (duplicate / out of range) change nothing at all.
+    let before = d.world().world_state_hash();
+    assert!(!d.reset_for_live(1, [0, 0, 0, 0, 0, 0]));
+    assert!(!d.reset_for_live(1, [0, 99, 0, 0, 0, 0]));
+    assert_eq!(d.world().world_state_hash(), before);
+    assert_eq!(d.warmup_epoch(), 0);
+    assert!(d.is_warmup());
+    // Fresh epoch applies and starts the new tick numbering.
+    assert!(d.reset_for_live(3, [2, 0, 0, 0, 0, 0]));
+    assert_eq!(d.warmup_epoch(), 3);
+    assert!(!d.is_warmup());
+    assert_eq!(d.world().tick_count, 0);
+    assert_eq!(d.world().mp_winner, -1);
+    assert_eq!(d.world().mp_scores, [0, 0]);
+    assert!(d.world().projectiles.iter().all(|p| !p.active));
+    assert!(d.world().pickups.iter().all(|p| !p.is_dynamic_drop));
+    let fresh = Biped::human([0.; 3], 0.);
+    for (seat, x) in [(0usize, 10.0f32), (1, -4.0)] {
+        let b = d.player_seat(seat);
+        assert!(b.active && b.health > 0.);
+        assert_eq!((b.kills, b.deaths), (0, 0));
+        assert_eq!(b.pos[0], x, "seat {seat} respawns on its fresh start row");
+        assert_eq!(b.grenades, fresh.grenades);
+        assert_eq!(b.weapons[0].mag_ammo, fresh.weapons[0].mag_ammo);
+        assert_eq!(b.shield, b.max_shield);
+    }
+    assert!(d.humans.iter().all(|h| h.respawn.is_none() && h.deaths == 0));
+    // A stale epoch (and a resend of the applied one) is ignored: progress survives.
+    d.world.bipeds[0].kills = 2;
+    assert!(!d.reset_for_live(2, [0, 1, 0, 0, 0, 0]));
+    assert!(d.reset_for_live(3, [0, 1, 0, 0, 0, 0]));
+    assert!(d.reset_for_live(3, [1, 0, 0, 0, 0, 0]));
+    assert_eq!(d.world().bipeds[0].kills, 2);
+    assert_eq!(d.player_seat(0).pos[0], 10.0);
+    // The Live match plays at the normal 3 s respawn and a real win is possible again.
+    d.world.bipeds[1].health = 0.;
+    for _ in 0..(RESPAWN_TICKS - 1) { idle(&mut d, 1); }
+    assert!(d.world().bipeds[1].health <= 0.);
+    idle(&mut d, 1);
+    assert!(d.world().bipeds[1].health > 0.);
+}
+
+#[test]
+fn reset_for_live_is_deterministic_across_independent_replicas() {
+    let tris = floor();
+    let (mut wa, mut wb) = (World::new([0.; 3], 0.), World::new([0.; 3], 0.));
+    let mut a = dirty_duel(&mut wa, &tris);
+    let mut b = duel(&mut wb, &tris, Seat::Host);
+    b.set_warmup(true);
+    // Different warmup histories converge to bit-identical Live worlds.
+    idle(&mut b, 7);
+    assert!(a.reset_for_live(5, [1, 2, 0, 0, 0, 0]));
+    assert!(b.reset_for_live(5, [1, 2, 0, 0, 0, 0]));
+    assert_eq!(a.world().world_state_hash(), b.world().world_state_hash());
+    idle(&mut a, 20);
+    idle(&mut b, 20);
+    assert_eq!(a.world().world_state_hash(), b.world().world_state_hash());
+}
+
+#[test]
+fn warmup_dedicated_arena_starts_hand_out_fresh_rows_without_moving_anyone() {
+    let tris = floor();
+    let mut world = World::new([0.; 3], 0.);
+    let mut d = dirty_duel(&mut world, &tris);
+    let poses = [d.world().bipeds[0].pos, d.world().bipeds[1].pos];
+    let rows = d.dedicated_arena_starts(0xC0FFEE);
+    assert_ne!(rows[0], rows[1]);
+    assert!(rows[..2].iter().all(|&r| (r as usize) < d.starts.len));
+    assert_eq!([d.world().bipeds[0].pos, d.world().bipeds[1].pos], poses);
+    assert!(d.reset_for_live(1, rows));
+}
+
+#[test]
+fn network_reset_clears_buffers_and_drops_late_snapshots_from_the_old_start_nonce() {
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    let mut host = driver(&mut w, &tris, Seat::Host);
+    let first = start_host(&mut host);
+    host.set_warmup(true);
+    assert!(host.is_warmup());
+    let old_start = first.start;
+    assert!(host.begin_live_reset(1));
+    assert_eq!(host.warmup_epoch(), 1);
+    assert_eq!(host.phase(), PlayPhase::Waiting);
+    assert!(!host.is_warmup());
+    assert_eq!(host.world().tick_count, 0);
+    let (history_clear, accepted, acked, stale) = host.reset_state_for_test();
+    assert!(history_clear && accepted.is_none() && !acked);
+    assert_eq!(stale, old_start);
+    assert!(!host.begin_live_reset(0), "stale epoch ignored");
+    assert!(host.begin_live_reset(1), "resend of applied epoch is a no-op success");
+    assert_eq!(host.phase(), PlayPhase::Waiting);
+}
+
+#[test]
+fn network_chat_toasts_pass_through_with_zero_wire_state() {
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    let mut host = driver(&mut w, &tris, Seat::Host);
+    for i in 0..5 {
+        host.push_chat_toast("P1", if i % 2 == 0 { "gg" } else { "hello" });
+    }
+    assert_eq!(host.chat_toasts().len(), 3);
+    start_host(&mut host);
+    // Sim frames age toasts automatically (30 Hz): 150 host ticks expire them.
+    for i in 0..150 {
+        host.step(3100 + i, Movement::default()).unwrap();
+    }
+    assert!(host.chat_toasts().is_empty());
+}

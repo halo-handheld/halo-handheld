@@ -1004,9 +1004,9 @@ impl World {
                             self.fp_weapon.carrying_flag = false;
                         }
                     }
-                    if self.mp_objective.ctf_scores[0] >= limit {
+                    if !self.is_warmup && self.mp_objective.ctf_scores[0] >= limit {
                         self.mp_winner = 0;
-                    } else if self.mp_objective.ctf_scores[1] >= limit {
+                    } else if !self.is_warmup && self.mp_objective.ctf_scores[1] >= limit {
                         self.mp_winner = 1;
                     } else if !first {
                         // Retail Halo CE (`ctf_flag_failure_sound` in `game_engine_ctf.c:635`):
@@ -1062,7 +1062,7 @@ impl World {
                         }
                     }
                 }
-                if self.mp_winner < 0 {
+                if self.mp_winner < 0 && !self.is_warmup {
                     for i in 0..MAX_PLAYERS {
                         if self.mp_objective.hill_seconds[i] >= limit {
                             self.mp_winner = i as i8;
@@ -1266,7 +1266,7 @@ impl World {
                         } else {
                             SoundId::AnnBlueScore
                         });
-                        if self.mp_objective.ctf_scores[team] >= self.mp_config.score_limit {
+                        if !self.is_warmup && self.mp_objective.ctf_scores[team] >= self.mp_config.score_limit {
                             self.mp_winner = team as i8;
                             self.mp_round_end_ticks = crate::MP_ROUND_END_HOLD_TICKS;
                             self.queue_announcer(SoundId::AnnGameOver);
@@ -1339,7 +1339,7 @@ impl World {
                 self.mp_objective.hill_sub_ticks[sole_holder] = 0;
                 self.mp_objective.hill_seconds[sole_holder] =
                     self.mp_objective.hill_seconds[sole_holder].saturating_add(1);
-                if self.mp_objective.hill_seconds[sole_holder] >= self.mp_config.score_limit {
+                if !self.is_warmup && self.mp_objective.hill_seconds[sole_holder] >= self.mp_config.score_limit {
                     self.mp_winner = sole_holder as i8;
                     self.mp_round_end_ticks = crate::MP_ROUND_END_HOLD_TICKS;
                     self.queue_announcer(SoundId::AnnGameOver);

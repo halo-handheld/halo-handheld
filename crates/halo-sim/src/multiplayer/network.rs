@@ -191,6 +191,9 @@ pub struct NetworkDuel<'a> {
     pred: PredActions,
     local_zoom_level: u8,
     stats: NetStats,
+    /// `Packet.start` nonce retired by the last Warmup -> Live reset (`0` = none). Late snapshots
+    /// still carrying it must never revive the pre-reset world.
+    stale_start: u32,
 }
 
 impl<'a> PreparedDuel<'a> {
@@ -227,6 +230,7 @@ impl<'a> PreparedDuel<'a> {
             local_zoom_level: 0,
             stats: NetStats { lead_min: u8::MAX, ..NetStats::default() },
             result: None, arena_result: None, result_acked: false, last_result_tx: None,
+            stale_start: 0,
         }
     }
 }
@@ -315,6 +319,7 @@ impl Driver for NetworkDuel<'_> {
                 }
             }
             (Seat::Guest, phase, Body::Snapshot { accepted, players, pickups, projectiles, effects }) => {
+                if self.stale_start != 0 && start == self.stale_start { return; }
                 let first = matches!(phase, PlayPhase::Countdown { .. }) && self.acknowledged;
                 if !first && (phase != PlayPhase::Playing || !newer(tick, self.world().tick_count)) {
                     return;
@@ -363,6 +368,7 @@ impl Driver for NetworkDuel<'_> {
                 accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
                 pings, event, local, remotes, pickups, projectiles, vehicles, objective, effects,
             }) => {
+                if self.stale_start != 0 && start == self.stale_start { return; }
                 let jip_first = phase == PlayPhase::Waiting && self.dedicated;
                 let first = jip_first || (matches!(phase, PlayPhase::Countdown { .. }) && self.acknowledged);
                 if !first && (phase != PlayPhase::Playing || !newer(tick, self.world().tick_count)) {
@@ -631,6 +637,96 @@ impl Driver for NetworkDuel<'_> {
 
 impl NetworkDuel<'_> {
     pub fn enable_dedicated_starts(&mut self) { self.dedicated = true; }
+
+    /// Warmup rules on/off (no score-limit win, 1 s respawns, nothing persisted).
+    pub fn set_warmup(&mut self, on: bool) { self.duel.set_warmup(on); }
+    pub fn is_warmup(&self) -> bool { self.duel.is_warmup() }
+    pub fn warmup_epoch(&self) -> u8 { self.duel.warmup_epoch() }
+
+    /// Client-local Warmup chat toast (`sender: text`), zero wire cost. Newest 3 lines, 150 ticks each.
+    pub fn push_chat_toast(&mut self, sender: &str, text: &str) {
+        self.duel.world.push_chat_toast(sender, text);
+    }
+    /// Live toasts, oldest first (max 3). Aged automatically once per sim / replica frame.
+    pub fn chat_toasts(&self) -> &[crate::ChatToast] { self.duel.world.chat_toasts() }
+    pub fn step_chat_toasts(&mut self) { self.duel.world.step_chat_toasts(); }
+
+    /// Zero-reload Warmup -> Live reset, authoritative side (`starts` from
+    /// `Duel::dedicated_arena_starts` / `fresh_arena_starts`). Deterministic; ignores
+    /// `epoch < warmup_epoch()`; returns `true` without re-running if already applied.
+    /// Also clears every prediction / input-history / motion buffer and returns to `Waiting`
+    /// so the next `ArenaCountdown` nonce is accepted.
+    pub fn reset_for_live(&mut self, epoch: u8, starts: [u8; MAX_PLAYERS]) -> bool {
+        match self.duel.live_reset_state(epoch) {
+            LiveReset::Stale => return false,
+            LiveReset::Applied => return true,
+            LiveReset::Pending => {}
+        }
+        if !self.duel.reset_for_live(epoch, starts) { return false; }
+        self.clear_play_buffers();
+        true
+    }
+
+    /// Replica side of `Body::PhaseReset`: same reset, but every seat stays on its current start
+    /// row until the authoritative `ArenaCountdown` rows arrive. Ignores stale epochs.
+    pub fn begin_live_reset(&mut self, epoch: u8) -> bool {
+        match self.duel.live_reset_state(epoch) {
+            LiveReset::Stale => return false,
+            LiveReset::Applied => return true,
+            LiveReset::Pending => {}
+        }
+        if !self.duel.reset_for_live_in_place(epoch) { return false; }
+        self.clear_play_buffers();
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn world_mut_for_test(&mut self) -> &mut World { self.duel.world }
+
+    #[cfg(test)]
+    pub(super) fn reset_state_for_test(&self) -> (bool, Option<u32>, bool, u32) {
+        (self.history.0.iter().all(Option::is_none), self.last_accepted, self.acknowledged, self.stale_start)
+    }
+
+    fn clear_play_buffers(&mut self) {
+        if self.start != 0 { self.stale_start = self.start; }
+        self.phase = PlayPhase::Waiting;
+        self.timing = Timing::default();
+        self.lead = LEAD;
+        self.start = 0;
+        self.since = 0;
+        self.sent = 0;
+        self.acknowledged = false;
+        self.countdown = None;
+        self.pending_ack = false;
+        self.history = History::default();
+        self.last_accepted = None;
+        self.held = Movement::default();
+        self.next_input = 0;
+        self.pending = Movement::default();
+        self.guest_frame_open = false;
+        self.result = None;
+        self.arena_result = None;
+        self.result_acked = false;
+        self.last_result_tx = None;
+        self.motions = core::array::from_fn(|_| motion::Motion::default());
+        self.pending_pong = None;
+        self.pong_defer = 0;
+        self.last_arena_event_seq = 0;
+        self.lead_check = 0;
+        self.lead_floor = LEAD;
+        self.clean_snaps = 0;
+        self.last_decay_tick = None;
+        self.excess_snaps = 0;
+        self.shed_one = false;
+        self.flights = projectiles::History::default();
+        self.last_effect = None;
+        self.particle_frames = 0;
+        self.pred = PredActions::default();
+        self.local_zoom_level = 0;
+        #[cfg(feature = "duel-trace")]
+        { self.corrected = None; }
+    }
     pub fn set_armor_colors(&mut self, colors: [u8; 2]) {
         self.duel.set_armor_colors(colors);
     }
@@ -985,6 +1081,7 @@ impl NetworkDuel<'_> {
     }
 
     fn freeze_if_won(&mut self, now: u32) -> bool {
+        if self.duel.world.is_warmup { return false; }
         let scores = SEATS.map(|s| self.duel.player(s).kills);
         let deaths = SEATS.map(|s| self.duel.player(s).deaths);
         let Some(result) = RoundResult::from_totals(self.ticket, self.world().tick_count, scores, deaths)
@@ -998,6 +1095,7 @@ impl NetworkDuel<'_> {
     }
 
     fn freeze_if_arena_won(&mut self, now: u32) -> bool {
+        if self.duel.world.is_warmup { return false; }
         let n = self.arena_player_count;
         let mut kills = [0u16; MAX_PLAYERS];
         let mut deaths = [0u16; MAX_PLAYERS];
@@ -1126,6 +1224,7 @@ impl NetworkDuel<'_> {
         self.guest_frame_open = true;
         let w = &mut *self.duel.world;
         w.audio_queue.clear_tick();
+        w.step_chat_toasts();
         w.step_particles();
         self.particle_frames = self.particle_frames.saturating_add(1);
         w.last_shot_hit = false;

@@ -21,6 +21,7 @@ pub(crate) use rewind::{BulletTargets, Targets};
 mod items;
 mod projectiles;
 pub use network::{NetStats, NetworkDuel, PlayPhase};
+pub use crate::{ChatToast, CHAT_TOAST_TICKS, MAX_CHAT_TOASTS};
 
 impl From<ControlValues> for Movement {
     fn from(cv: ControlValues) -> Self {
@@ -573,6 +574,21 @@ pub struct Duel<'a> {
     starts: Starts,
     items: items::Items,
     effects: halo_net::play::effects::Effects,
+    /// Warmup -> Live reset generation (`0` until the first `reset_for_live`). Stale epochs are ignored.
+    epoch: u8,
+    /// Dedicated-server spawn nonce, kept so `reset_for_live` can reseed deterministically.
+    seed_nonce: u32,
+}
+
+/// Outcome classification for a Warmup -> Live reset request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveReset {
+    /// `epoch` is older than the current generation: ignore.
+    Stale,
+    /// This epoch was already applied and the world is live: resend, nothing to do.
+    Applied,
+    /// Fresh epoch (or still warming up): the reset will run.
+    Pending,
 }
 
 impl<'a> Duel<'a> {
@@ -772,12 +788,14 @@ impl<'a> Duel<'a> {
             footsteps: [0; MAX_PLAYERS], server_seed: None,
             armor_colors: default_colors, helmets: [0; MAX_PLAYERS], visors: [0; MAX_PLAYERS],
             parts: [pack_format::campaign::Armor::STOCK; MAX_PLAYERS], effects: Default::default(),
+            epoch: 0, seed_nonce: 0,
         })
     }
 
     // Keep the exact cooked row order on both devices. The authority picks
     // indices only once and sends them with the countdown in each view's order.
     pub fn dedicated_starts(&mut self, mut seed: u32) -> [usize; 2] {
+        if self.seed_nonce == 0 { self.seed_nonce = seed; }
         let initial = [self.humans[0].next_start - 1, self.humans[1].next_start - 1];
         if self.world.tick_count != 0 { return initial; }
         let mode = self.world.mp_config.mode;
@@ -810,11 +828,17 @@ impl<'a> Duel<'a> {
     /// In Team Slayer & CTF, strictly spawns Red seats on Red side and Blue seats on Blue side.
     /// In FFA / KotH, spreads all seats across the entire map (`player_count == 2` matches `dedicated_starts` bit-exact).
     pub fn dedicated_arena_starts(&mut self, mut seed: u32) -> [u8; MAX_PLAYERS] {
+        if self.seed_nonce == 0 { self.seed_nonce = seed; }
         let mut out = [0u8; MAX_PLAYERS];
         for i in 0..self.player_count {
             out[i] = self.humans[i].next_start.saturating_sub(1) as u8;
         }
         if self.world.tick_count != 0 {
+            // While warming up the world is already ticking: hand out fresh Live spawn rows
+            // without touching any seat (the real placement happens in `reset_for_live`).
+            if self.world.is_warmup {
+                return self.fresh_arena_starts(seed);
+            }
             return out;
         }
         if self.player_count == 2 {
@@ -902,6 +926,139 @@ impl<'a> Duel<'a> {
         for i in self.player_count..MAX_PLAYERS {
             self.world.bipeds[i] = Biped::EMPTY;
         }
+        true
+    }
+
+    /// Pick fresh, well-separated, team-side-correct Live spawn rows for every seat WITHOUT
+    /// moving anyone (safe mid-Warmup). Falls back to the seats' current rows if the pool is too small.
+    pub fn fresh_arena_starts(&mut self, mut seed: u32) -> [u8; MAX_PLAYERS] {
+        let mut out = [0u8; MAX_PLAYERS];
+        for i in 0..self.player_count {
+            out[i] = self.humans[i].next_start.saturating_sub(1) as u8;
+        }
+        let mode = self.world.mp_config.mode;
+        let mid = self.world.script_vm.mission_id;
+        let mut positions = [[0.0f32; 3]; MAX_PLAYERS];
+        let mut used_mask = 0u32;
+        let mut picked = [0u8; MAX_PLAYERS];
+        for i in 0..self.player_count {
+            let tf = mode.is_team().then(|| (mid, seat_team(mode, i, self.team_mask)));
+            let Some(idx) = self.starts.rated_multi_team(&mut seed, &positions[..i], used_mask, tf) else {
+                return out;
+            };
+            picked[i] = idx as u8;
+            positions[i] = self.starts.entries[idx].position;
+            if idx < 32 { used_mask |= 1u32 << idx; }
+        }
+        picked
+    }
+
+    /// Enable / disable Warmup rules (no score-limit win, 1 s respawns, no persistent stats).
+    pub fn set_warmup(&mut self, on: bool) { self.world.is_warmup = on; }
+    pub fn is_warmup(&self) -> bool { self.world.is_warmup }
+    /// Current Warmup -> Live reset generation (`0` = never reset).
+    pub fn warmup_epoch(&self) -> u8 { self.epoch }
+
+    /// Classify a reset request against the current generation (wrap-aware `u8` compare).
+    pub fn live_reset_state(&self, epoch: u8) -> LiveReset {
+        let ahead = epoch.wrapping_sub(self.epoch);
+        if ahead >= 128 {
+            LiveReset::Stale
+        } else if ahead == 0 && !self.world.is_warmup {
+            LiveReset::Applied
+        } else {
+            LiveReset::Pending
+        }
+    }
+
+    fn live_starts_valid(&self, starts: &[u8; MAX_PLAYERS]) -> bool {
+        for i in 0..self.player_count {
+            if (self.active_mask & (1 << i)) == 0 {
+                continue;
+            }
+            let idx = starts[i] as usize;
+            if idx >= self.starts.len || (0..i).any(|j| (self.active_mask & (1 << j)) != 0 && starts[j] == starts[i]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Deterministic zero-reload Warmup -> Live reset. Returns `false` (and changes nothing) when
+    /// `epoch` is stale (`< warmup_epoch()`) or `starts` is invalid for an active seat; returns
+    /// `true` without re-running when this epoch is already live (safe for resent `PhaseReset`).
+    /// On success: world/score/objective/pickup/vehicle/effect state is cleared
+    /// (`World::reset_mp_for_live`), `tick_count = 0`, every seat respawns at `starts` with full
+    /// shield / ammo / grenades, per-seat life state and footstep/effect rings are cleared, items are
+    /// re-installed, and the RNG / server spawn seed are re-derived from `(seed_nonce, epoch)`.
+    pub fn reset_for_live(&mut self, epoch: u8, starts: [u8; MAX_PLAYERS]) -> bool {
+        self.reset_for_live_inner(epoch, Some(starts))
+    }
+
+    /// Client replica half: same reset but keeps every seat on its current start row; the
+    /// authoritative `ArenaCountdown` rows re-seed the poses via `configure_arena`.
+    pub(crate) fn reset_for_live_in_place(&mut self, epoch: u8) -> bool {
+        self.reset_for_live_inner(epoch, None)
+    }
+
+    fn reset_for_live_inner(&mut self, epoch: u8, starts: Option<[u8; MAX_PLAYERS]>) -> bool {
+        match self.live_reset_state(epoch) {
+            LiveReset::Stale => return false,
+            LiveReset::Applied => return true,
+            LiveReset::Pending => {}
+        }
+        let mut rows = [0u8; MAX_PLAYERS];
+        for i in 0..MAX_PLAYERS {
+            rows[i] = self.humans[i].next_start.saturating_sub(1) as u8;
+        }
+        let rows = starts.unwrap_or(rows);
+        if self.starts.len == 0 || !self.live_starts_valid(&rows) {
+            return false;
+        }
+        let glass = self.world.broken_glass;
+        let glass_len = self.world.broken_glass_count as usize;
+        let col = self.col.with_broken_glass(&glass[..glass_len]);
+        self.world.reset_mp_for_live_with_col(Some(col));
+        self.epoch = epoch;
+        self.world.rng_state = 0x1357_9BDF ^ (epoch as u32).wrapping_mul(0x9E37_79B9);
+        if self.server_seed.is_some() {
+            self.server_seed = Some((self.seed_nonce ^ (epoch as u32).wrapping_mul(0x9E37_79B9)).max(1));
+        }
+        let mode = self.world.mp_config.mode;
+        for i in 0..self.player_count {
+            let active = (self.active_mask & (1 << i)) != 0;
+            let idx = if active { rows[i] as usize } else { (rows[i] as usize).min(self.starts.len - 1) };
+            let team = seat_team(mode, i, self.team_mask);
+            let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
+            let mut b = spawn_seat(i, team, color, self.helmets[i], self.starts.entries[idx]);
+            b.armor_parts = self.parts[i];
+            b.visor_color = self.visors[i];
+            self.world.bipeds[i] = b;
+            self.world.apply_mp_variant_loadout(i, false);
+            if !active {
+                self.world.bipeds[i].active = false;
+                self.world.bipeds[i].health = 0.0;
+            }
+            self.humans[i] = Human { next_start: idx + 1, ..Human::default() };
+        }
+        for i in self.player_count..MAX_PLAYERS {
+            self.world.bipeds[i] = Biped::EMPTY;
+            self.humans[i] = Human::default();
+        }
+        self.footsteps = [0; MAX_PLAYERS];
+        self.effects = Default::default();
+        // Fresh pickup pool (drops gone, ammo / timers back to retail) and drop-slot cursor.
+        for p in &mut self.world.pickups {
+            *p = crate::props::SimPickup::EMPTY;
+        }
+        self.items.install(self.world, col);
+        self.items.reset_runtime();
+        let pi = self.world.player_index.min(MAX_PLAYERS - 1);
+        let kind = {
+            let b = &self.world.bipeds[pi];
+            b.weapons[(b.active_weapon as usize).min(1)].kind
+        };
+        self.world.fp_weapon = crate::fp_weapon::FpWeaponController::new(kind);
         true
     }
 
@@ -2202,6 +2359,11 @@ impl<'a> Duel<'a> {
             w.pickup_hud.prompt_active = false;
         }
         for i in 0..n { self.update_life_seat(i); }
+        if self.world.is_warmup {
+            // Warmup is never scored: no result can ever latch.
+            self.world.mp_winner = -1;
+            self.world.mp_round_end_ticks = 0;
+        }
         Ok(())
     }
 
@@ -2254,7 +2416,8 @@ impl<'a> Duel<'a> {
                 w.death_cam_yaw = b.yaw + core::f32::consts::PI;
             }
         }
-        let remaining = h.respawn.unwrap_or(RESPAWN_TICKS).saturating_sub(1);
+        let respawn_ticks = if w.is_warmup { crate::WARMUP_RESPAWN_TICKS } else { RESPAWN_TICKS };
+        let remaining = h.respawn.unwrap_or(respawn_ticks).saturating_sub(1);
         h.respawn = Some(remaining);
         if local {
             w.respawn_timer = remaining;

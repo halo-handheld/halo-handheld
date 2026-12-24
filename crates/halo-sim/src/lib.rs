@@ -1285,6 +1285,81 @@ pub struct World {
     pub active_veh_mask: u16,
     pub blocking_door_bsp: u16,
     pub blocking_door_tick: u32,
+    /// Warmup Arena flag (client/server state): no score-limit win, no career stats / medal persistence,
+    /// fast 1 s (`WARMUP_RESPAWN_TICKS`) respawns. Cleared by `reset_mp_for_live`.
+    pub is_warmup: bool,
+    /// Client-local Warmup chat toast ring (oldest first, capped at `MAX_CHAT_TOASTS`; never on the wire).
+    pub chat_toast_ring: [ChatToast; MAX_CHAT_TOASTS],
+    pub chat_toast_count: u8,
+}
+
+/// Warmup chat toast ring capacity (last 3 lines).
+pub const MAX_CHAT_TOASTS: usize = 3;
+/// 5.0 s (150 ticks at 30 Hz) lifetime of a Warmup chat toast.
+pub const CHAT_TOAST_TICKS: u16 = 150;
+/// Final 1.0 s (30 ticks) of a toast fades out.
+pub const CHAT_TOAST_FADE_TICKS: u16 = 30;
+pub const CHAT_TOAST_SENDER_LEN: usize = 12;
+pub const CHAT_TOAST_TEXT_LEN: usize = 36;
+/// Warmup respawn delay: 1.0 s (30 ticks).
+pub const WARMUP_RESPAWN_TICKS: u16 = 30;
+
+/// One client-local Warmup chat line (printable ASCII only, fixed-size, zero heap).
+#[derive(Clone, Copy)]
+pub struct ChatToast {
+    sender: [u8; CHAT_TOAST_SENDER_LEN],
+    sender_len: u8,
+    text: [u8; CHAT_TOAST_TEXT_LEN],
+    text_len: u8,
+    /// Remaining lifetime in ticks (`CHAT_TOAST_TICKS` -> 0).
+    pub ttl_ticks: u16,
+}
+
+impl ChatToast {
+    pub const EMPTY: Self = Self {
+        sender: [0; CHAT_TOAST_SENDER_LEN],
+        sender_len: 0,
+        text: [0; CHAT_TOAST_TEXT_LEN],
+        text_len: 0,
+        ttl_ticks: 0,
+    };
+
+    fn fill(dst: &mut [u8], src: &str) -> u8 {
+        let mut n = 0usize;
+        for ch in src.chars() {
+            if n == dst.len() {
+                break;
+            }
+            dst[n] = if (' '..='~').contains(&ch) { ch as u8 } else { b'?' };
+            n += 1;
+        }
+        n as u8
+    }
+
+    pub fn new(sender: &str, text: &str) -> Self {
+        let mut t = Self::EMPTY;
+        t.sender_len = Self::fill(&mut t.sender, sender);
+        t.text_len = Self::fill(&mut t.text, text);
+        t.ttl_ticks = CHAT_TOAST_TICKS;
+        t
+    }
+
+    pub fn sender(&self) -> &str {
+        core::str::from_utf8(&self.sender[..self.sender_len as usize]).unwrap_or("")
+    }
+
+    pub fn text(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.text_len as usize]).unwrap_or("")
+    }
+
+    /// `255` while fresh, linearly fading to `0` across the last `CHAT_TOAST_FADE_TICKS`.
+    pub fn alpha(&self) -> u8 {
+        if self.ttl_ticks >= CHAT_TOAST_FADE_TICKS {
+            255
+        } else {
+            (self.ttl_ticks as u32 * 255 / CHAT_TOAST_FADE_TICKS as u32) as u8
+        }
+    }
 }
 
 /// 8.0 seconds (240 ticks at 30 Hz) on the post-game leaderboard before automatically launching the next MP round.
@@ -1387,6 +1462,9 @@ impl World {
         w.announcer_q_len = 0;
         w.announcer_cd_ticks = 0;
         w.blocking_door_tick = u32::MAX;
+        w.is_warmup = false;
+        w.chat_toast_ring = [ChatToast::EMPTY; MAX_CHAT_TOASTS];
+        w.chat_toast_count = 0;
         w.bipeds[0] = Biped::human(spawn_pos, spawn_facing);
     }
 
@@ -1499,6 +1577,9 @@ impl World {
             active_veh_mask: 0,
             blocking_door_bsp: 0,
             blocking_door_tick: u32::MAX,
+            is_warmup: false,
+            chat_toast_ring: [ChatToast::EMPTY; MAX_CHAT_TOASTS],
+            chat_toast_count: 0,
         };
         w.bipeds[0] = Biped::human(spawn_pos, spawn_facing);
         w
@@ -1878,6 +1959,7 @@ impl World {
     }
 
     pub fn step_announcer_and_mp_hud(&mut self) {
+        self.step_chat_toasts();
         if self.hitmarker_ticks > 0 {
             self.hitmarker_ticks -= 1;
             if self.hitmarker_ticks == 0 {
@@ -2121,7 +2203,7 @@ impl World {
                         }
                     }
                 }
-                if is_mp && self.mp_winner < 0 && !self.mp_config.mode.is_objective() {
+                if is_mp && self.mp_winner < 0 && !self.is_warmup && !self.mp_config.mode.is_objective() {
                     let mut won = false;
                     if self.mp_config.mode == pack_format::campaign::MpMode::TeamSlayer {
                         let ts = (killer_team as usize).min(1);
@@ -6946,6 +7028,152 @@ impl World {
                 }
             }
         }
+    }
+
+    /// Push one client-local Warmup chat line (`sender: text`). Keeps only the newest
+    /// `MAX_CHAT_TOASTS` lines; each lives `CHAT_TOAST_TICKS` (5 s). Zero wire cost.
+    pub fn push_chat_toast(&mut self, sender: &str, text: &str) {
+        let toast = ChatToast::new(sender, text);
+        let n = (self.chat_toast_count as usize).min(MAX_CHAT_TOASTS);
+        if n == MAX_CHAT_TOASTS {
+            self.chat_toast_ring.copy_within(1.., 0);
+            self.chat_toast_ring[MAX_CHAT_TOASTS - 1] = toast;
+        } else {
+            self.chat_toast_ring[n] = toast;
+            self.chat_toast_count = (n + 1) as u8;
+        }
+    }
+
+    /// Age every toast by one tick and drop expired ones. Called automatically once per sim /
+    /// replica frame (`step_announcer_and_mp_hud` + guest `begin_guest_frame`); UI need not call it.
+    pub fn step_chat_toasts(&mut self) {
+        let n = (self.chat_toast_count as usize).min(MAX_CHAT_TOASTS);
+        let mut kept = 0usize;
+        for i in 0..n {
+            let mut t = self.chat_toast_ring[i];
+            t.ttl_ticks = t.ttl_ticks.saturating_sub(1);
+            if t.ttl_ticks > 0 {
+                self.chat_toast_ring[kept] = t;
+                kept += 1;
+            }
+        }
+        for slot in &mut self.chat_toast_ring[kept..] {
+            *slot = ChatToast::EMPTY;
+        }
+        self.chat_toast_count = kept as u8;
+    }
+
+    /// Live toasts, oldest first (at most `MAX_CHAT_TOASTS`).
+    pub fn chat_toasts(&self) -> &[ChatToast] {
+        &self.chat_toast_ring[..(self.chat_toast_count as usize).min(MAX_CHAT_TOASTS)]
+    }
+
+    /// Zero-reload Warmup -> Live reset (world half). Cleanly clears everything a finished
+    /// warmup could have left behind without reloading the map: team/FFA scores, per-seat
+    /// kills / deaths / streaks / medals / accolade telemetry, objective state (flags home,
+    /// hill timers, `ctf_scores`), pickups & respawn timers, vehicles (occupants ejected first,
+    /// then back on their spawn pads), projectiles / grenades, visual bolts, particles, decals,
+    /// notices, kill feed and spectate state. Leaves `is_warmup = false`, `mp_winner = -1`,
+    /// `tick_count = 0`. Seat poses / health / ammo are re-seeded by `Duel::reset_for_live`.
+    pub fn reset_mp_for_live(&mut self) {
+        self.reset_mp_for_live_with_col(None);
+    }
+
+    pub(crate) fn reset_mp_for_live_with_col(&mut self, col: Option<CollisionWorld<'_>>) {
+        // Eject occupants BEFORE touching the vehicles so nobody is left seated in a
+        // respawned hull (and nobody is teleported along with a reset pad).
+        for bi in 0..MAX_BIPEDS {
+            if self.biped_vehicle(bi).is_some() {
+                match col {
+                    Some(c) => {
+                        self.exit_vehicle_with_col(bi, c);
+                    }
+                    None => {
+                        self.exit_vehicle(bi);
+                    }
+                }
+            }
+        }
+        for vi in 0..MAX_VEHICLES {
+            let v = &self.vehicles[vi];
+            if v.active || v.respawn_ticks > 0 || v.spawn_pos != [0.0; 3] {
+                self.respawn_vehicle_slot(vi);
+            }
+        }
+        for p in &mut self.projectiles {
+            *p = Projectile::EMPTY;
+        }
+        self.visual_bolts = [VisualBolt::EMPTY; MAX_VISUAL_BOLTS];
+        self.visual_bolt_cursor = 0;
+        for pt in &mut self.particles {
+            *pt = Particle::EMPTY;
+        }
+        self.particle_cursor = 0;
+        for d in &mut self.decals {
+            *d = Decal::EMPTY;
+        }
+        self.decal_cursor = 0;
+        for bd in &mut self.blood_decals {
+            *bd = Decal::EMPTY;
+        }
+        self.blood_decal_cursor = 0;
+        self.broken_glass = [u32::MAX; 48];
+        self.broken_glass_count = 0;
+        // Pickups: dynamic drops vanish, map pickups return to ready on their spawn pads.
+        for pk in &mut self.pickups {
+            if pk.is_dynamic_drop {
+                *pk = props::SimPickup::EMPTY;
+            } else if pk.bsp_mask != 0 && pk.model_index != u16::MAX {
+                pk.active = true;
+                pk.pos = pk.spawn_pos;
+                pk.respawn_ticks = 0;
+            }
+        }
+        self.pickup_hud = props::PickupHudState::EMPTY;
+        // Per-seat scoreboard / career telemetry.
+        for b in &mut self.bipeds {
+            b.kills = 0;
+            b.deaths = 0;
+            b.current_spree = 0;
+            b.best_spree = 0;
+            b.headshot_kills = 0;
+            b.grenade_kills = 0;
+            b.melee_kills = 0;
+            b.splatter_kills = 0;
+            b.weapon_kills = [0; 8];
+            b.last_hit_flags = 0;
+            b.last_kill_flags = 0;
+        }
+        self.mp_scores = [0; 2];
+        self.mp_kills = 0;
+        self.mp_deaths = 0;
+        self.mp_winner = -1;
+        self.mp_round_end_ticks = 0;
+        self.mp_round_number = 1;
+        self.mp_bot_respawn = [0; MAX_BIPEDS];
+        self.mp_notice_kind = 0;
+        self.mp_notice_seat = 0;
+        self.mp_notice_ticks = 0;
+        self.enemy_kills_count = 0;
+        self.mp_objective.reset_for_map(self.script_vm.mission_id);
+        if !self.mp_config.mode.hill_moves() {
+            self.mp_objective.hill_move_ticks = 0;
+        }
+        self.reset_mp_hud_and_announce();
+        self.spectate_target = None;
+        self.death_cam_ticks = 0;
+        self.respawn_timer = 0;
+        self.pending_death_revert = false;
+        self.last_damage_ticks = 0;
+        self.last_shot_hit = false;
+        self.hitmarker_ticks = 0;
+        self.hitmarker_kind = HITMARKER_NONE;
+        self.hitmarker_audio_pending = HITMARKER_NONE;
+        self.teleport_flash_ticks = 0;
+        self.hs_vm.shake_intensity = 0.0;
+        self.mp_round_restarted = true;
+        self.is_warmup = false;
+        self.tick_count = 0;
     }
 
     pub fn restart_mp_round(&mut self) {
@@ -16504,5 +16732,242 @@ mod tier2_opence_parity_tests {
         w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
         w.script_vm.mission_id = 1; // Campaign a10
         assert_eq!(w.update_death_spectate(false, true), None, "campaign must not spectate");
+    }
+}
+
+#[cfg(test)]
+mod warmup_reset_tests {
+    use super::*;
+    use crate::collision::make_collision_tri;
+    use crate::vehicle::VehicleKind;
+    use halo_net::play::objective::{FLAG_AT_BASE, FLAG_CARRIED, HILL_NEUTRAL};
+    use pack_format::campaign::{MpMode, BLOOD_GULCH_MISSION_ID};
+
+    fn dirty_ctf_world() -> World {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = MpMode::CaptureTheFlag;
+        w.mp_config.score_limit = 3;
+        w.init_mp_objective();
+        for i in 0..4 {
+            w.bipeds[i] = Biped::human([i as f32 * 3.0, 0.0, 0.0], 0.0);
+            w.bipeds[i].kills = 7 + i as u16;
+            w.bipeds[i].deaths = 3;
+            w.bipeds[i].current_spree = 4;
+            w.bipeds[i].best_spree = 5;
+            w.bipeds[i].headshot_kills = 2;
+            w.bipeds[i].grenade_kills = 1;
+            w.bipeds[i].melee_kills = 1;
+            w.bipeds[i].splatter_kills = 1;
+            w.bipeds[i].weapon_kills = [3; 8];
+        }
+        w.is_warmup = true;
+        w.tick_count = 777;
+        w.mp_scores = [3, 2];
+        w.mp_kills = 9;
+        w.mp_deaths = 4;
+        w.mp_winner = 1;
+        w.mp_round_end_ticks = 100;
+        w.mp_objective.ctf_scores = [2, 1];
+        w.mp_objective.flags[0].state = FLAG_CARRIED;
+        w.mp_objective.flags[0].carrier = 1;
+        w.mp_objective.flags[0].pos = [50.0, 50.0, 5.0];
+        w.mp_objective.hill_seconds[2] = 44;
+        w.mp_objective.hill_sub_ticks[2] = 12;
+        w.mp_objective.hill_owner = 2;
+        w.mp_objective.banner_ticks = 50;
+        // Pickups: a consumed map pickup waiting on its respawn timer plus a live dropped weapon.
+        w.pickups[0] = props::SimPickup {
+            active: false, respawn_ticks: 900, model_index: 0, bsp_mask: 1,
+            spawn_pos: [4.0, 4.0, 0.0], pos: [4.0, 4.0, 0.0], ..props::SimPickup::EMPTY
+        };
+        w.pickups[1] = props::SimPickup {
+            active: true, is_dynamic_drop: true, model_index: 0, pos: [9.0, 9.0, 0.0],
+            ..props::SimPickup::EMPTY
+        };
+        // Vehicles: a driven, damaged Warthog away from its pad + a wrecked Ghost waiting to respawn.
+        let wh = w.spawn_vehicle(VehicleKind::Warthog, [10.0, 10.0, 0.0], 0.5).unwrap();
+        let gh = w.spawn_vehicle(VehicleKind::Ghost, [20.0, 20.0, 0.0], 0.0).unwrap();
+        w.vehicles[wh].pos = [33.0, 44.0, 2.0];
+        w.vehicles[wh].health = 12.0;
+        w.vehicles[wh].vel = [5.0, 0.0, 0.0];
+        w.vehicles[wh].seats[0] = 0;
+        w.vehicles[wh].seats[1] = 2;
+        w.vehicles[gh].active = false;
+        w.vehicles[gh].respawn_ticks = 400;
+        // Transient effects.
+        w.projectiles[0].active = true;
+        w.projectiles[0].kind = ProjectileKind::FragGrenade;
+        w.projectiles[3].active = true;
+        w.visual_bolts[1].active = true;
+        w.particles[2].active = true;
+        w.decals[1].active = true;
+        w.blood_decals[1].active = true;
+        w.mp_notice_kind = 3;
+        w.mp_notice_ticks = 90;
+        w.push_kill_feed(KillFeedEntry { active: true, ttl_ticks: 100, ..KillFeedEntry::EMPTY });
+        w.push_mp_medal(MEDAL_KILLING_SPREE);
+        w.mp_life_streak = 5;
+        w.spectate_target = Some(3);
+        w
+    }
+
+    #[test]
+    fn reset_mp_for_live_clears_scores_stats_objective_pickups_vehicles_and_effects() {
+        let mut w = dirty_ctf_world();
+        w.reset_mp_for_live();
+        assert!(!w.is_warmup);
+        assert_eq!(w.tick_count, 0);
+        assert_eq!(w.mp_winner, -1);
+        assert_eq!(w.mp_scores, [0, 0]);
+        assert_eq!((w.mp_kills, w.mp_deaths, w.mp_round_end_ticks), (0, 0, 0));
+        for b in &w.bipeds[..4] {
+            assert_eq!((b.kills, b.deaths, b.current_spree, b.best_spree), (0, 0, 0, 0));
+            assert_eq!((b.headshot_kills, b.grenade_kills, b.melee_kills, b.splatter_kills), (0, 0, 0, 0));
+            assert_eq!(b.weapon_kills, [0; 8]);
+        }
+        // Objective: flags home, CTF scores & hill timers zero, no stale banner.
+        assert_eq!(w.mp_objective.ctf_scores, [0, 0]);
+        for f in &w.mp_objective.flags {
+            assert_eq!(f.state, FLAG_AT_BASE);
+            assert_eq!(f.pos, f.base_pos);
+        }
+        assert!(w.mp_objective.hill_seconds.iter().all(|&s| s == 0));
+        assert!(w.mp_objective.hill_sub_ticks.iter().all(|&s| s == 0));
+        assert_eq!(w.mp_objective.hill_owner, HILL_NEUTRAL);
+        assert_eq!(w.mp_objective.banner_ticks, 0);
+        // Pickups: timer cleared + ready, drops gone.
+        assert!(w.pickups[0].active);
+        assert_eq!(w.pickups[0].respawn_ticks, 0);
+        assert_eq!(w.pickups[0].pos, w.pickups[0].spawn_pos);
+        assert!(!w.pickups[1].active && !w.pickups[1].is_dynamic_drop);
+        // Vehicles back on their pads, healthy, both alive again.
+        let wh = &w.vehicles[0];
+        assert!(wh.active);
+        assert_eq!(wh.pos, [10.0, 10.0, 0.0]);
+        assert_eq!(wh.health, VehicleKind::Warthog.max_health());
+        assert_eq!(wh.vel, [0.0; 3]);
+        assert_eq!(wh.seats, [-1; 3], "occupants must be ejected");
+        let gh = &w.vehicles[1];
+        assert!(gh.active && gh.respawn_ticks == 0);
+        assert_eq!(gh.pos, [20.0, 20.0, 0.0]);
+        // Effects, notices, feeds.
+        assert!(w.projectiles.iter().all(|p| !p.active));
+        assert!(w.visual_bolts.iter().all(|b| !b.active));
+        assert!(w.particles.iter().all(|p| !p.active));
+        assert!(w.decals.iter().all(|d| !d.active));
+        assert!(w.blood_decals.iter().all(|d| !d.active));
+        assert_eq!((w.mp_notice_kind, w.mp_notice_ticks), (0, 0));
+        assert!(w.mp_kill_feed.iter().all(|e| !e.active));
+        assert!(w.mp_medals.iter().all(|m| m.ttl_ticks == 0));
+        assert_eq!(w.mp_life_streak, 0);
+        assert_eq!(w.spectate_target, None);
+    }
+
+    #[test]
+    fn reset_mp_for_live_ejects_seated_drivers_before_vehicle_returns_to_pad() {
+        let mut w = dirty_ctf_world();
+        assert_eq!(w.biped_vehicle(0).map(|(vi, _)| vi), Some(0));
+        assert_eq!(w.biped_vehicle(2).map(|(vi, _)| vi), Some(0));
+        let veh_pos = w.vehicles[0].pos;
+        w.reset_mp_for_live();
+        assert!(w.biped_vehicle(0).is_none());
+        assert!(w.biped_vehicle(2).is_none());
+        // Ejected next to the hull's pre-reset position, never carried to the pad with it.
+        let d = |p: [f32; 3]| {
+            let (dx, dy) = (p[0] - veh_pos[0], p[1] - veh_pos[1]);
+            sqrtf_approx(dx * dx + dy * dy)
+        };
+        assert!(d(w.bipeds[0].pos) < 6.0, "driver ejected at {:?}", w.bipeds[0].pos);
+        assert!(d(w.bipeds[2].pos) < 6.0, "gunner ejected at {:?}", w.bipeds[2].pos);
+        assert_ne!(w.vehicles[0].pos, veh_pos);
+    }
+
+    #[test]
+    fn warmup_kills_never_latch_a_score_limit_win_but_live_kills_do() {
+        let floor = [
+            make_collision_tri([-200.0, -200.0, 0.0], [200.0, -200.0, 0.0], [200.0, 200.0, 0.0]),
+            make_collision_tri([-200.0, -200.0, 0.0], [200.0, 200.0, 0.0], [-200.0, 200.0, 0.0]),
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+        for warmup in [true, false] {
+            let mut w = World::new([95.0, -157.5, 1.75], 2.15);
+            w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+            w.mp_config.mode = MpMode::TeamSlayer;
+            w.mp_config.score_limit = 2;
+            w.mp_config.team1_bots = 1;
+            w.mp_config.team2_bots = 2;
+            w.spawn_bloodgulch_bots();
+            w.is_warmup = warmup;
+            let enemy = (1..MAX_BIPEDS).find(|&i| w.bipeds[i].active && w.bipeds[i].team == 1).unwrap();
+            for _ in 0..4 {
+                w.bipeds[enemy].health = 0.0;
+                w.record_kill_and_blood(w.player_index, enemy, col);
+            }
+            if warmup {
+                assert_eq!(w.mp_winner, -1, "warmup must never declare a winner");
+                assert_eq!(w.mp_round_end_ticks, 0);
+            } else {
+                assert_eq!(w.mp_winner, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn warmup_objective_captures_and_hill_time_never_win() {
+        let mut w = World::new([0.0; 3], 0.0);
+        w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = MpMode::KingOfTheHill;
+        w.mp_config.score_limit = 1;
+        w.init_mp_objective();
+        w.is_warmup = true;
+        w.mp_objective.hill_seconds[0] = 500;
+        w.step_mp_objective(MAX_BIPEDS, u64::MAX, None);
+        assert_eq!(w.mp_winner, -1);
+    }
+
+    #[test]
+    fn chat_toast_ring_caps_at_three_orders_oldest_first_and_expires_at_150_ticks() {
+        let mut w = World::new([0.0; 3], 0.0);
+        assert!(w.chat_toasts().is_empty());
+        w.push_chat_toast("ALEX", "one");
+        w.push_chat_toast("BOB", "two");
+        w.push_chat_toast("CARA", "three");
+        w.push_chat_toast("DAN", "four");
+        let t = w.chat_toasts();
+        assert_eq!(t.len(), MAX_CHAT_TOASTS);
+        assert_eq!((t[0].sender(), t[0].text()), ("BOB", "two"));
+        assert_eq!((t[2].sender(), t[2].text()), ("DAN", "four"));
+        assert_eq!(t[2].alpha(), 255);
+        // Stagger: age everything 100 ticks then add a fresh line.
+        for _ in 0..100 {
+            w.step_chat_toasts();
+        }
+        w.push_chat_toast("EVE", "late");
+        assert_eq!(w.chat_toasts().len(), MAX_CHAT_TOASTS);
+        assert_eq!(w.chat_toasts()[2].text(), "late");
+        for _ in 0..49 {
+            w.step_chat_toasts();
+        }
+        assert_eq!(w.chat_toasts().len(), 3, "old lines live through tick 149");
+        assert!(w.chat_toasts()[0].alpha() < 255, "last second fades");
+        w.step_chat_toasts();
+        assert_eq!(w.chat_toasts().len(), 1, "the three 150-tick-old lines expire exactly at 150");
+        assert_eq!(w.chat_toasts()[0].text(), "late");
+        for _ in 0..150 {
+            w.step_chat_toasts();
+        }
+        assert!(w.chat_toasts().is_empty());
+    }
+
+    #[test]
+    fn chat_toast_sanitizes_and_truncates_without_heap() {
+        let mut w = World::new([0.0; 3], 0.0);
+        w.push_chat_toast("A-very-long-sender-name", "héllo\n wörld ".repeat(8).as_str());
+        let t = w.chat_toasts()[0];
+        assert_eq!(t.sender().len(), CHAT_TOAST_SENDER_LEN);
+        assert_eq!(t.text().len(), CHAT_TOAST_TEXT_LEN);
+        assert!(t.text().starts_with("h?llo? w?rld"));
+        assert!(t.text().bytes().all(|b| (0x20..=0x7E).contains(&b)));
     }
 }

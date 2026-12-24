@@ -67,6 +67,12 @@ pub struct ShotHistory {
 }
 
 impl ShotHistory {
+    /// Drop every recorded pose (Warmup -> Live reset: tick numbering restarts at 0).
+    pub fn clear(&mut self) {
+        self.tracks = Default::default();
+        self.next = None;
+    }
+
     /// Seat reuse can look like ordinary movement when both lives have zero deaths.
     pub fn forget_seat(&mut self, seat: usize) {
         if let Some(track) = self.tracks.get_mut(seat) {

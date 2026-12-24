@@ -122,6 +122,9 @@ impl Items {
             ammo_loaded: item.magazine, ammo_reserve: item.reserve, ..SimPickup::EMPTY }
     }
 
+    /// Warmup -> Live: restart the drop-slot rotation exactly like a fresh `Items::read`.
+    pub(super) fn reset_runtime(&mut self) { self.recycle = 0; }
+
     pub(super) fn ids(&self) -> impl Iterator<Item = usize> {
         (0..self.len).chain(MAP_ITEMS..SLOTS)
     }
