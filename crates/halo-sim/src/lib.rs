@@ -211,7 +211,7 @@ pub const WEAPON_AR: WeaponSpec = WeaponSpec {
     mag_size: 60,
     fire_cooldown_ticks: 2, // 15 rounds/sec at 30 Hz
     reload_ticks: 87,
-    damage: 11.0,
+    damage: 9.5,
     range_wu: 22.0,            // Close-to-mid CQC rifle cutoff (~67 m; cannot snipe across canyons!)
     autoaim_range_wu: 15.0,    // RRR = 7.5 wu (~23 m close-quarters), fades to 0 by 15.0 wu
     tag_aim_assist_rad: 0.044, // ~2.5 deg
