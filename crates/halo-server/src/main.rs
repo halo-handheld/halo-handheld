@@ -1193,11 +1193,7 @@ impl Arena {
                                 } else if !self.loading {
                                     let assigned_team = self.balanced_team_for_join(slot);
                                     self.clients[slot].as_mut().unwrap().team = assigned_team;
-                                    if self.warmup_enabled && self.vote.is_none() {
-                                        // Warmup Arena: joiners are auto-READY.
-                                        let c = self.clients[slot].as_mut().unwrap();
-                                        let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), true);
-                                    }
+                                    // Never auto-ready joiners in Warmup: players click JOIN WARMUP themselves.
                                     self.countdown_started = None;
                                     self.countdown_fast = false;
                                     let (roster, other_prof, other_ready) =
