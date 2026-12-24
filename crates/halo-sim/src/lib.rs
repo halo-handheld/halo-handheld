@@ -865,6 +865,39 @@ impl Biped {
         }
     }
 
+    /// Apply split shield/health multipliers without bleed-through inflation across shield break.
+    /// Returns the effective damage applied (for AI stimulus).
+    pub fn apply_split_damage(&mut self, base: f32, shield_mult: f32, health_mult: f32) -> f32 {
+        if self.invulnerable || base <= 0.0 {
+            return 0.0;
+        }
+        self.wake();
+        self.shield_delay_ticks = 180;
+        self.recent_damage_ticks = 90;
+        let had_shield = self.shield > 0.0;
+        self.hit_flash_ticks = if had_shield { 16 } else { 8 };
+        let mut applied = 0.0;
+        let mut rem_frac = 1.0;
+        if self.shield > 0.0 && shield_mult > 0.0 {
+            let sh_dmg = base * shield_mult;
+            if sh_dmg <= self.shield {
+                self.shield -= sh_dmg;
+                return sh_dmg;
+            }
+            applied += self.shield;
+            rem_frac = (1.0 - self.shield / sh_dmg).clamp(0.0, 1.0);
+            self.shield = 0.0;
+            self.shield_depleted_ticks = 52;
+            self.hit_flash_ticks = 22;
+        }
+        if rem_frac > 0.0 && health_mult > 0.0 {
+            let hp_dmg = base * rem_frac * health_mult;
+            self.health = (self.health - hp_dmg).max(0.0);
+            applied += hp_dmg;
+        }
+        applied
+    }
+
     /// Direct health damage bypassing hand-held shields (e.g., flanking/headshotting a Jackal behind its gauntlet!).
     pub fn apply_health_damage(&mut self, amount: f32) {
         self.apply_health_damage_ext(amount, true);
@@ -3945,9 +3978,11 @@ impl World {
                             self.bipeds[ti].flinch_ticks = self.bipeds[ti].flinch_ticks.max(24);
                         }
                         let mut dmg = spec.damage * spec.distance_damage_scale(hit_t);
+                        let is_hunter = self.ai[ti].actor_kind == ai::ACTOR_HUNTER;
                         // 1:1 Halo CE Hunter (`ACTOR_HUNTER == 8`): heavy front armor deflects bullets (0.15x),
                         // while exposed orange Lekgolo worm flesh on its back takes massive weak-spot damage (1-shot M6D Pistol)!
-                        if self.ai[ti].actor_kind == ai::ACTOR_HUNTER {
+                        let mut use_split: Option<(f32, f32)> = None;
+                        if is_hunter {
                             let (hsy, hcy) = sim_sin_cos(self.bipeds[ti].yaw);
                             let front_dot = hcy * (-aim_dir[0]) + hsy * (-aim_dir[1]);
                             if front_dot > 0.10 {
@@ -3965,7 +4000,14 @@ impl World {
                         } else if wkind == WeaponKind::Pistol && is_headshot && prev_sh <= 0.0 {
                             // OpenCE D6: M6D Pistol headshot on unshielded target is an instant lethal kill (4.0x)!
                             dmg = (dmg * 4.0).max(self.bipeds[ti].health + 1.0);
-                        } else if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) && prev_sh > 0.0 {
+                        } else if wkind == WeaponKind::AssaultRifle {
+                            // Retail Halo CE MA5B AR: 0.5x vs energy shields, 1.0x vs unshielded health.
+                            use_split = Some((0.5, 1.0));
+                        } else if wkind == WeaponKind::PlasmaRifle {
+                            // Retail Halo CE Plasma Rifle: 2.0x vs energy shields, 0.5x vs health, 2.0x headshot multiplier.
+                            let hs_mult = if is_headshot { 2.0 } else { 1.0 };
+                            use_split = Some((2.0, 0.5 * hs_mult));
+                        } else if wkind == WeaponKind::PlasmaPistol && prev_sh > 0.0 {
                             // Plasma deals bonus shield damage in Halo CE (1.5x vs shields)
                             dmg *= 1.5;
                         }
@@ -3976,7 +4018,12 @@ impl World {
                                 0
                             };
                         if self.ai[ti].actor_kind == ai::ACTOR_JACKAL {
+                            if let Some((_, hp_mult)) = use_split {
+                                dmg *= hp_mult;
+                            }
                             self.bipeds[ti].apply_health_damage(dmg);
+                        } else if let Some((sh_mult, hp_mult)) = use_split {
+                            dmg = self.bipeds[ti].apply_split_damage(dmg, sh_mult, hp_mult);
                         } else {
                             self.bipeds[ti].apply_damage(dmg);
                         }
@@ -7938,8 +7985,45 @@ mod tests {
 
         assert!(w_psp.aim_assist_active);
         assert!(w_psp.last_shot_hit);
-        assert!((w_psp.bipeds[t_psp].shield - (75.0 - WEAPON_AR.damage)).abs() < 1e-3);
+        assert!((w_psp.bipeds[t_psp].shield - (75.0 - WEAPON_AR.damage * 0.5)).abs() < 1e-3);
         assert_eq!(w_psp.player().weapons[0].mag_ammo, 59);
+    }
+
+    #[test]
+    fn ar_and_plasma_rifle_retail_shield_health_multipliers() {
+        // AR: 0.5x vs shield, 1.0x vs health.
+        let mut b = Biped::human([0.0, 0.0, 0.0], 0.0);
+        b.shield = 75.0;
+        b.health = 75.0;
+        let d_sh = b.apply_split_damage(WEAPON_AR.damage, 0.5, 1.0);
+        assert!((d_sh - 4.75).abs() < 1e-3);
+        assert!((b.shield - 70.25).abs() < 1e-3);
+        assert!((b.health - 75.0).abs() < 1e-3);
+        b.shield = 0.0;
+        let d_hp = b.apply_split_damage(WEAPON_AR.damage, 0.5, 1.0);
+        assert!((d_hp - 9.5).abs() < 1e-3);
+        assert!((b.health - 65.5).abs() < 1e-3);
+
+        // Plasma Rifle: 2.0x vs shield, 0.5x vs body health, 2.0x HS (1.0x net vs unshielded head).
+        let mut p = Biped::human([0.0, 0.0, 0.0], 0.0);
+        p.shield = 75.0;
+        p.health = 75.0;
+        let p_sh = p.apply_split_damage(WEAPON_PLASMA_RIFLE.damage, 2.0, 0.5);
+        assert!((p_sh - 19.0).abs() < 1e-3);
+        assert!((p.shield - 56.0).abs() < 1e-3);
+        assert!((p.health - 75.0).abs() < 1e-3);
+        // Shield-break bleed-through: 1 shield left absorbs 1/19th of the bolt, leaving ~4.5 body HP dmg (not 18!).
+        p.shield = 1.0;
+        p.health = 75.0;
+        p.apply_split_damage(WEAPON_PLASMA_RIFLE.damage, 2.0, 0.5);
+        assert_eq!(p.shield, 0.0);
+        assert!((p.health - (75.0 - 9.5 * (18.0 / 19.0) * 0.5)).abs() < 1e-3);
+        // Unshielded body (0.5x) vs headshot (0.5x * 2.0x = 1.0x).
+        p.health = 75.0;
+        p.apply_split_damage(WEAPON_PLASMA_RIFLE.damage, 2.0, 0.5);
+        assert!((p.health - 70.25).abs() < 1e-3);
+        p.apply_split_damage(WEAPON_PLASMA_RIFLE.damage, 2.0, 0.5 * 2.0);
+        assert!((p.health - 60.75).abs() < 1e-3);
     }
 }
 
