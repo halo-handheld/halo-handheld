@@ -1084,6 +1084,32 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
 
     if p.health <= 0.0 {
         if is_mp {
+            let mut sbuf = StackBuf::<64>::new();
+            let mut scol = HALO_CYAN_BRIGHT;
+            if let Some(spec_idx) = world.spectate_target.filter(|&i| world.can_spectate_biped(i)) {
+                let is_net_mp = world.mp_config.team1_bots == 0
+                    && world.mp_config.team2_bots == 0
+                    && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2;
+                let sname = mp_seat_name(spec_idx, is_net_mp, world.player_index, world.bipeds[spec_idx].name_id);
+                let _ = write!(&mut sbuf, "SPECTATING {}   [L] / [R]", sname);
+            } else if world.has_spectate_candidates() {
+                scol = 0xD8FF_D25C;
+                let _ = write!(&mut sbuf, "[L] / [R] SPECTATE");
+            }
+            if !sbuf.as_str().is_empty() {
+                let stxt = sbuf.as_str();
+                let sw = ((measure_text(stxt, false) as f32) * 0.78) as i16;
+                let sx = (240 - sw / 2).clamp(24, (456 - sw).max(24));
+                sys::sceGuDisable(GuState::DepthTest);
+                sys::sceGuDisable(GuState::CullFace);
+                sys::sceGuDisable(GuState::Texture2D);
+                sys::sceGuEnable(GuState::Blend);
+                sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                draw_rect(sx - 6, 224, sx + sw + 6, 238, 0x982A_1406);
+                sys::sceGuEnable(GuState::DepthTest);
+                sys::sceGuEnable(GuState::CullFace);
+                draw_text_hud_compact(sx, 227, scol, stxt);
+            }
             let secs = ((world.respawn_timer as u32) + 29) / 30;
             let mut rbuf = StackBuf::<40>::new();
             let _ = write!(&mut rbuf, "Respawning in {}...", secs.max(1));

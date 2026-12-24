@@ -1219,6 +1219,8 @@ pub struct World {
     /// OpenCE `camera/dead_camera.c`: exact 92-tick (~3.07s) orbiting 3rd-person death camera.
     pub death_cam_ticks: u16,
     pub death_cam_yaw: f32,
+    /// Client-local spectate target biped index during MP respawn countdown (never sent over the wire).
+    pub spectate_target: Option<usize>,
     pub pending_death_revert: bool,
     /// Indices of shattered `COL_FLAG_BREAKABLE` glass collision triangles.
     pub broken_glass: [u32; 48],
@@ -1451,6 +1453,7 @@ impl World {
             hs_vm: hs_vm::HsVm::EMPTY,
             death_cam_ticks: 0,
             death_cam_yaw: 0.0,
+            spectate_target: None,
             pending_death_revert: false,
             broken_glass: [u32::MAX; 48],
             broken_glass_count: 0,
@@ -2959,6 +2962,7 @@ impl World {
                     self.audio_queue.push_2d(pack_format::SoundId::PlayerRespawn, 0.92);
                 }
                 self.death_cam_ticks = 0;
+                self.spectate_target = None;
                 self.respawn_timer = 0;
                 let b = &mut self.bipeds[pi];
                 b.pos = self.spawn_pos;
@@ -2984,6 +2988,7 @@ impl World {
             }
         } else if self.bipeds[pi].active && !player_in_vehicle {
             self.death_cam_ticks = 0;
+            self.spectate_target = None;
             let b = &mut self.bipeds[pi];
             let (dyaw, dpitch) = b.apply_look(cv, self.hs_vm.invert_pitch);
             self.hs_vm.record_player_input(
@@ -3058,6 +3063,7 @@ impl World {
             if cv.melee || (carrying_flag && cv.fire) { let _ = self.player_melee(pi, eye, aim_dir, col); }
         } else if self.bipeds[pi].active && player_in_vehicle {
             self.death_cam_ticks = 0;
+            self.spectate_target = None;
             if self.seat_allows_handheld_weapons(pi) {
                 // Warthog passengers and Scorpion tread riders can aim, scope, shoot, and throw grenades!
                 let unarmed = self.fp_weapon.unarmed;
@@ -6968,6 +6974,7 @@ impl World {
         self.blood_decal_cursor = 0;
         self.broken_glass_count = 0;
         self.death_cam_ticks = 0;
+        self.spectate_target = None;
         self.respawn_timer = 0;
         self.pending_death_revert = false;
         self.last_damage_ticks = 0;
@@ -7226,6 +7233,7 @@ impl World {
             p.scoped = false;
             self.apply_mp_variant_loadout(pi, is_bg);
             self.death_cam_ticks = 0;
+            self.spectate_target = None;
             self.respawn_timer = 0;
             self.last_damage_ticks = 0;
             self.pending_death_revert = false;
@@ -7301,6 +7309,90 @@ impl World {
                 }
             }
         }
+        self.validate_spectate_target();
+    }
+
+    /// True if `idx` is a living teammate that the dead local player may spectate in team MP.
+    pub fn can_spectate_biped(&self, idx: usize) -> bool {
+        if !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
+            || !self.mp_config.mode.is_team()
+        {
+            return false;
+        }
+        let pi = self.player_index;
+        if idx >= MAX_BIPEDS || idx == pi {
+            return false;
+        }
+        let local = &self.bipeds[pi];
+        if local.active && local.health > 0.0 && self.death_cam_ticks == 0 {
+            return false;
+        }
+        let b = &self.bipeds[idx];
+        b.active && b.health > 0.0 && b.team == local.team
+    }
+
+    /// True if at least one living teammate is available to spectate while dead in team MP.
+    pub fn has_spectate_candidates(&self) -> bool {
+        (0..MAX_BIPEDS).any(|i| self.can_spectate_biped(i))
+    }
+
+    fn find_adjacent_spectate_target(&self, from: Option<usize>, dir: i32) -> Option<usize> {
+        let step = if dir < 0 { MAX_BIPEDS - 1 } else { 1 };
+        let start = match from {
+            Some(cur) if cur < MAX_BIPEDS => (cur + step) % MAX_BIPEDS,
+            _ if dir < 0 => MAX_BIPEDS - 1,
+            _ => 0,
+        };
+        for off in 0..MAX_BIPEDS {
+            let idx = (start + off * step) % MAX_BIPEDS;
+            if self.can_spectate_biped(idx) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Reconcile `spectate_target`: clear on respawn / non-MP / FFA, and auto-advance
+    /// to the next living teammate if the currently spectated teammate dies or disconnects.
+    pub fn validate_spectate_target(&mut self) -> Option<usize> {
+        let local_alive = self.bipeds[self.player_index].active
+            && self.bipeds[self.player_index].health > 0.0
+            && self.death_cam_ticks == 0;
+        if local_alive
+            || !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
+            || !self.mp_config.mode.is_team()
+        {
+            self.spectate_target = None;
+            return None;
+        }
+        if let Some(cur) = self.spectate_target {
+            if !self.can_spectate_biped(cur) {
+                self.spectate_target = self.find_adjacent_spectate_target(Some(cur), 1);
+            }
+        }
+        self.spectate_target
+    }
+
+    /// Edge-triggered client-local death-cam spectating (`[L]` prev / `[R]` next) across living
+    /// teammates during the MP respawn countdown.
+    pub fn update_death_spectate(&mut self, prev_edge: bool, next_edge: bool) -> Option<usize> {
+        let local_dead = self.death_cam_ticks > 0
+            || (self.bipeds[self.player_index].active && self.bipeds[self.player_index].health <= 0.0);
+        if !local_dead
+            || !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
+            || !self.mp_config.mode.is_team()
+        {
+            self.spectate_target = None;
+            return None;
+        }
+        if prev_edge && !next_edge {
+            self.spectate_target = self.find_adjacent_spectate_target(self.spectate_target, -1);
+        } else if next_edge && !prev_edge {
+            self.spectate_target = self.find_adjacent_spectate_target(self.spectate_target, 1);
+        } else {
+            return self.validate_spectate_target();
+        }
+        self.spectate_target
     }
 
     #[inline]
@@ -16324,5 +16416,93 @@ mod tier2_opence_parity_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn death_spectate_cycles_living_teammates_auto_advances_and_clears() {
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+        w.player_index = 0;
+
+        // Player 0 (dead, team 0)
+        w.bipeds[0].active = true;
+        w.bipeds[0].is_player = true;
+        w.bipeds[0].team = 0;
+        w.bipeds[0].health = 0.0;
+        w.death_cam_ticks = 15;
+        w.respawn_timer = 77;
+
+        // Biped 1: living teammate (team 0)
+        w.bipeds[1].active = true;
+        w.bipeds[1].team = 0;
+        w.bipeds[1].health = 75.0;
+
+        // Biped 2: dead teammate (team 0) — must be skipped
+        w.bipeds[2].active = true;
+        w.bipeds[2].team = 0;
+        w.bipeds[2].health = 0.0;
+
+        // Biped 3: living enemy (team 1) — must be skipped
+        w.bipeds[3].active = true;
+        w.bipeds[3].team = 1;
+        w.bipeds[3].health = 75.0;
+
+        // Biped 4: living teammate (team 0)
+        w.bipeds[4].active = true;
+        w.bipeds[4].team = 0;
+        w.bipeds[4].health = 60.0;
+
+        // Biped 5: disconnected/inactive teammate (team 0) — must be skipped
+        w.bipeds[5].active = false;
+        w.bipeds[5].team = 0;
+        w.bipeds[5].health = 75.0;
+
+        assert!(w.has_spectate_candidates());
+        assert!(!w.can_spectate_biped(0), "must skip self");
+        assert!(w.can_spectate_biped(1), "living teammate 1 valid");
+        assert!(!w.can_spectate_biped(2), "must skip dead teammate");
+        assert!(!w.can_spectate_biped(3), "must skip enemy");
+        assert!(w.can_spectate_biped(4), "living teammate 4 valid");
+        assert!(!w.can_spectate_biped(5), "must skip inactive/disconnected teammate");
+
+        // Forward cycling [R]: None -> 1 -> 4 -> wraps to 1
+        assert_eq!(w.update_death_spectate(false, true), Some(1));
+        assert_eq!(w.update_death_spectate(false, false), Some(1), "held/no edge keeps target");
+        assert_eq!(w.update_death_spectate(false, true), Some(4));
+        assert_eq!(w.update_death_spectate(false, true), Some(1));
+
+        // Backward cycling [L]: 1 -> wraps to 4 -> 1
+        assert_eq!(w.update_death_spectate(true, false), Some(4));
+        assert_eq!(w.update_death_spectate(true, false), Some(1));
+
+        // Auto-advance when current spectated teammate dies
+        w.bipeds[1].health = 0.0;
+        assert_eq!(w.validate_spectate_target(), Some(4), "must auto-advance to living teammate 4");
+
+        // Auto-clear when last living teammate disconnects/leaves
+        w.bipeds[4].active = false;
+        assert_eq!(w.validate_spectate_target(), None, "must clear when no living teammates remain");
+        assert!(!w.has_spectate_candidates());
+        assert_eq!(w.update_death_spectate(false, true), None);
+
+        // Respawn clears spectate_target immediately
+        w.bipeds[1].health = 75.0;
+        assert_eq!(w.update_death_spectate(false, true), Some(1));
+        w.bipeds[0].health = 75.0;
+        w.death_cam_ticks = 0;
+        w.respawn_timer = 0;
+        assert_eq!(w.validate_spectate_target(), None, "must clear immediately on respawn");
+        assert_eq!(w.update_death_spectate(false, true), None, "cannot spectate while alive");
+
+        // Non-team FFA mode and campaign never allow spectating
+        w.bipeds[0].health = 0.0;
+        w.death_cam_ticks = 10;
+        w.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+        assert_eq!(w.update_death_spectate(false, true), None, "FFA must not spectate enemies");
+
+        w.mp_config.mode = pack_format::campaign::MpMode::TeamSlayer;
+        w.script_vm.mission_id = 1; // Campaign a10
+        assert_eq!(w.update_death_spectate(false, true), None, "campaign must not spectate");
     }
 }

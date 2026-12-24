@@ -1770,6 +1770,7 @@ unsafe fn psp_main_inner() {
     let mut duel_session = mp_session::DuelSession::Idle;
     let mut last_duel_phase: Option<halo_sim::multiplayer::PlayPhase> = None;
     let mut last_duel_cd_sec: u32 = 0;
+    let mut prev_spectate_btn: u32 = 0;
     let mut local_mp_countdown_ticks: u16 = 0;
     let mut last_local_cd_sec: u16 = 0;
     let mut last_arena_roster: Option<halo_net::lobby::ArenaRoster> = None;
@@ -1924,6 +1925,12 @@ unsafe fn psp_main_inner() {
         };
 
         let now_ms = (sys::sceKernelGetSystemTimeWide() as u64 / 1000) as u32;
+        let spec_mask = halo_sim::controls::btn::L | halo_sim::controls::btn::R;
+        let cur_spec_btn = if menu.is_open() { 0 } else { pad_tick.buttons & spec_mask };
+        let spec_edges = cur_spec_btn & !prev_spectate_btn;
+        prev_spectate_btn = cur_spec_btn;
+        let spec_prev = (spec_edges & halo_sim::controls::btn::L) != 0;
+        let spec_next = (spec_edges & halo_sim::controls::btn::R) != 0;
         let select_down = (pad_tick.buttons & halo_sim::controls::btn::SELECT) != 0;
         let use_is_select = controls_cfg.table.bindings[halo_sim::controls::Action::Use as usize].primary
             == halo_sim::controls::btn::SELECT;
@@ -2108,6 +2115,9 @@ unsafe fn psp_main_inner() {
                         mp_session::DuelSession::sample_movement(controls, &controls_cfg, pad_tick, duel)
                     };
                     link_alive = multiplayer.tick_game(&mut menu, now_ms, duel, mv);
+                    if link_alive && duel.phase() == halo_sim::multiplayer::PlayPhase::Playing {
+                        duel.update_death_spectate(spec_prev, spec_next);
+                    }
                     if link_alive {
                         let ph = duel.phase();
                         match ph {
@@ -2787,6 +2797,7 @@ unsafe fn psp_main_inner() {
             let prev_mp_winner = world.mp_winner;
             world.tick_pad(pad_tick, col_world);
             world.step_multiplayer_slayer_with_col(Some(col_world));
+            world.update_death_spectate(spec_prev, spec_next);
             if prev_mp_winner < 0 && world.mp_winner >= 0
                 && pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id)
             {
@@ -3350,6 +3361,25 @@ unsafe fn psp_main_inner() {
         };
 
         let in_death_cam = !hs_cam_active && world.death_cam_ticks > 0;
+        let spec_pose = if in_death_cam {
+            world.spectate_target
+                .filter(|&si| world.can_spectate_biped(si))
+                .map(|si| {
+                    let b = &world.bipeds[si];
+                    let (pos, yaw) = if let Some(rp) = duel_overrides
+                        .as_ref()
+                        .and_then(|o| o.remotes.get(si))
+                        .and_then(|r| *r)
+                    {
+                        (rp.pos, rp.yaw)
+                    } else {
+                        (b.pos, b.yaw)
+                    };
+                    (pos, yaw, world.biped_vehicle(si).is_some())
+                })
+        } else {
+            None
+        };
         let sh_off = world.hs_vm.shake_offset;
         let sh_rot = world.hs_vm.shake_rot;
         // OpenCE `matrix4x3_rotation_from_angles` (`matrix_math.c:674-685`) for exact 1:1 Halo CE cutscene cameras!
@@ -3510,7 +3540,9 @@ unsafe fn psp_main_inner() {
                 ];
                 (f, r, u)
             } else {
-            let (cy, cp_a, cr_a) = if in_death_cam {
+            let (cy, cp_a, cr_a) = if let Some((_spos, syaw, _sv)) = spec_pose {
+                (syaw, -0.24f32, 0.0f32)
+            } else if in_death_cam {
                 (world.death_cam_yaw + core::f32::consts::PI, -0.38f32, 0.0f32)
             } else {
                 (player.yaw + sh_rot[0], (player.pitch + sh_rot[1]).clamp(-1.38, 1.38), sh_rot[2])
@@ -3546,12 +3578,25 @@ unsafe fn psp_main_inner() {
                 world.hs_vm.cam_pos[2] + sh_off[2],
             ]
         } else if in_death_cam {
-            let (dsy, dcy) = sim_sin_cos(world.death_cam_yaw);
-            let pivot = [player.pos[0], player.pos[1], player.pos[2] + 0.45];
-            let orbit_dir = [dcy, dsy, 0.42f32];
+            let (orbit_yaw, pivot, orbit_z, want_d) = if let Some((spos, syaw, sv)) = spec_pose {
+                (
+                    syaw + core::f32::consts::PI,
+                    [spos[0], spos[1], spos[2] + if sv { 1.05 } else { 0.85 }],
+                    0.30f32,
+                    if sv { 3.80f32 } else { 2.65f32 },
+                )
+            } else {
+                (
+                    world.death_cam_yaw,
+                    [player.pos[0], player.pos[1], player.pos[2] + 0.45],
+                    0.42f32,
+                    if player.death_flying { 2.85f32 } else { 2.20f32 },
+                )
+            };
+            let (dsy, dcy) = sim_sin_cos(orbit_yaw);
+            let orbit_dir = [dcy, dsy, orbit_z];
             let olen = psp_math::sqrtf_approx(orbit_dir[0] * orbit_dir[0] + orbit_dir[1] * orbit_dir[1] + orbit_dir[2] * orbit_dir[2]).max(1e-4);
             let udir = [orbit_dir[0] / olen, orbit_dir[1] / olen, orbit_dir[2] / olen];
-            let want_d = if player.death_flying { 2.85f32 } else { 2.20f32 };
             let dist = if !col_world.tris.is_empty() {
                 raycast_world(pivot, udir, want_d, col_world)
                     .map_or(want_d, |h| (h.t - 0.18).clamp(0.05, h.t * 0.85))

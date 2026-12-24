@@ -2302,6 +2302,7 @@ impl<'a> Duel<'a> {
         h.assisted = false;
         if local {
             w.death_cam_ticks = 0;
+            w.spectate_target = None;
             w.last_damage_ticks = 0;
             w.audio_queue.shield_low_timer = 0;
             w.audio_queue.push_2d(pack_format::SoundId::PlayerRespawn, 0.92);

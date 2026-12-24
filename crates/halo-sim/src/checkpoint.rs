@@ -133,6 +133,7 @@ pub fn load_checkpoint(world: &mut World, bytes: &[u8]) -> Option<CheckpointMeta
     // Clear one-shot audio queue & transient checkpoint/death flags so reload starts clean
     world.audio_queue.clear_tick();
     world.death_cam_ticks = 0;
+    world.spectate_target = None;
     world.pending_death_revert = false;
     world.script_vm.pending_checkpoint = false;
     world.script_vm.banner_ticks = 0;

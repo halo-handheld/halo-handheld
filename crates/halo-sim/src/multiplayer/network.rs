@@ -660,6 +660,10 @@ impl NetworkDuel<'_> {
         self.duel.world.hitmarker_audio_pending = crate::HITMARKER_NONE;
         k
     }
+    /// Edge-triggered client-local death-cam spectating (`[L]` prev / `[R]` next) across living teammates.
+    pub fn update_death_spectate(&mut self, prev_edge: bool, next_edge: bool) -> Option<usize> {
+        self.duel.world.update_death_spectate(prev_edge, next_edge)
+    }
     pub fn is_arena(&self) -> bool { self.arena_mode }
     pub fn local_seat(&self) -> usize {
         if self.arena_mode { self.arena_local_seat } else { slot(self.ticket.seat) }
@@ -1554,6 +1558,7 @@ impl NetworkDuel<'_> {
         w.respawn_timer = new_respawn;
         w.death_cam_ticks = local.respawn.map_or(0, |t| RESPAWN_TICKS.saturating_sub(t));
         w.death_cam_yaw = local.yaw + core::f32::consts::PI + 0.022 * w.death_cam_ticks as f32;
+        w.validate_spectate_target();
         w.tick_count = tick;
         w.step_blood_decals();
         self.sync_local_zoom();
@@ -1934,6 +1939,7 @@ impl NetworkDuel<'_> {
         w.respawn_timer = new_respawn;
         w.death_cam_ticks = local.respawn.map_or(0, |t| RESPAWN_TICKS.saturating_sub(t));
         w.death_cam_yaw = local.yaw + core::f32::consts::PI + 0.022 * w.death_cam_ticks as f32;
+        w.validate_spectate_target();
         w.tick_count = tick;
         w.step_blood_decals();
         self.sync_local_zoom();
