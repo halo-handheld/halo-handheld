@@ -195,9 +195,17 @@ unsafe fn draw_warmup_overlay(wu: &WarmupHud, is_mp_dead: bool) {
         draw_rect(200, 17, 280, 18, HALO_AMBER);
     }
     let n = (wu.toast_count as usize).min(WARMUP_TOAST_LINES);
+    let mut lines: [StackBuf<56>; WARMUP_TOAST_LINES] = [StackBuf::new(), StackBuf::new(), StackBuf::new()];
+    let mut widths: [i16; WARMUP_TOAST_LINES] = [0; WARMUP_TOAST_LINES];
+    for i in 0..n {
+        let l = &wu.toasts[i];
+        let _ = write!(lines[i], "{}: {}", l.sender(), l.text());
+        widths[i] = ((measure_text(lines[i].as_str(), false) as f32) * 0.78) as i16;
+    }
     for i in 0..n {
         let y = WARMUP_TOAST_TOP + WARMUP_TOAST_STEP * i as i16;
-        draw_rect(78, y - 1, 316, y + WARMUP_TOAST_STEP - 2, 0x7020_1004);
+        let x1 = (82 + widths[i] + 6).min(316);
+        draw_rect(78, y - 1, x1, y + WARMUP_TOAST_STEP - 2, 0x7020_1004);
     }
     sys::sceGuDisable(GuState::Blend);
     sys::sceGuEnable(GuState::DepthTest);
@@ -208,10 +216,7 @@ unsafe fn draw_warmup_overlay(wu: &WarmupHud, is_mp_dead: bool) {
     }
     for i in 0..n {
         let y = WARMUP_TOAST_TOP + WARMUP_TOAST_STEP * i as i16;
-        let l = &wu.toasts[i];
-        let mut lb = StackBuf::<56>::new();
-        let _ = write!(lb, "{}: {}", l.sender(), l.text());
-        draw_text_hud_compact(82, y, HALO_CYAN_BRIGHT, lb.as_str());
+        draw_text_hud_compact(82, y, HALO_CYAN_BRIGHT, lines[i].as_str());
     }
 }
 
@@ -1999,7 +2004,8 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
 
     // Left summary line (classic Halo CE: `Red leads Blue 19 to 11`)
     let mut lead = StackBuf::<48>::new();
-    if cfg.mode.is_team() {
+    let sb_team = cfg.mode.is_team() && !world.is_warmup;
+    if sb_team {
         let c0 = TITLE_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
         let c1 = TITLE_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
         let (s0, s1) = if cfg.mode == MpMode::CaptureTheFlag {
@@ -2034,7 +2040,7 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
     // FFA / KotH lists strictly in overall score order.
     let mut rows = [0usize; MP_BOT_NAMES.len()];
     let mut rcnt = 0usize;
-    if cfg.mode.is_team() {
+    if sb_team {
         let (s0, s1) = if cfg.mode == MpMode::CaptureTheFlag {
             (world.mp_objective.ctf_scores[0], world.mp_objective.ctf_scores[1])
         } else {
@@ -2283,7 +2289,8 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         (218i16, 314i16, 364i16, 414i16)
     };
     draw_text_hud_compact(46, 53, HALO_CYAN_BRIGHT, "PLAYER");
-    draw_text_hud_compact(x_color, 53, HALO_CYAN_BRIGHT, if cfg.mode.is_team() { "TEAM" } else { "COLOR" });
+    let sb_team = cfg.mode.is_team() && !world.is_warmup;
+    draw_text_hud_compact(x_color, 53, HALO_CYAN_BRIGHT, if sb_team { "TEAM" } else { "COLOR" });
     draw_text_hud_compact(x_kills, 53, HALO_CYAN_BRIGHT, "KILLS");
     draw_text_hud_compact(x_deaths, 53, HALO_CYAN_BRIGHT, "DEATHS");
     draw_text_hud_compact(x_diff, 53, HALO_CYAN_BRIGHT, if is_koth_sb { "HILL" } else { "+/-" });

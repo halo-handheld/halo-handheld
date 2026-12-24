@@ -2027,18 +2027,18 @@ impl World {
         if !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) {
             return false;
         }
-        if !self.mp_config.mode.is_team() || self.mp_config.friendly_fire {
+        if self.is_warmup || !self.mp_config.mode.is_team() || self.mp_config.friendly_fire {
             return false;
         }
         self.bipeds[attacker_idx].team == self.bipeds[victim_idx].team
     }
 
-    /// True when team multiplayer Friendly Fire is explicitly enabled (`mp_config.friendly_fire`).
+    /// True when team multiplayer Friendly Fire is explicitly enabled (`mp_config.friendly_fire`)
+    /// or during Warmup (Warmup is always FFA).
     #[inline]
     pub fn allows_mp_friendly_fire(&self) -> bool {
         pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
-            && self.mp_config.mode.is_team()
-            && self.mp_config.friendly_fire
+            && (self.is_warmup || (self.mp_config.mode.is_team() && self.mp_config.friendly_fire))
     }
 
     /// Record a lethal kill for scoreboard, MP team scores, enemy_kills_count, ground blood pool,

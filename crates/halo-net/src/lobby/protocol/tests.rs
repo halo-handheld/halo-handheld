@@ -288,7 +288,7 @@ fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
     let mut buf = [0u8; MAX_PACKET];
     let wire = pkt.encode(&mut buf).unwrap();
     let len = wire.len();
-    assert_eq!(len, 24 + 151);
+    assert_eq!(len, 24 + 157);
     assert_eq!(Packet::decode(wire), Ok(pkt));
     for n in 0..len {
         assert_eq!(Packet::decode(&wire[..n]), Err(Error::Length));
@@ -447,7 +447,7 @@ fn password_token_is_salted_by_attempt_and_plaintext_never_hits_the_wire() {
     assert_eq!(ta, password_token(SECRET, 5));
     let mut buf = [0; MAX_PACKET];
     let bytes = a.encode(&mut buf).unwrap();
-    assert_eq!(bytes.len(), HEADER + 58);
+    assert_eq!(bytes.len(), HEADER + 59);
     assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET));
     assert!(!bytes.windows(4).any(|w| w == b"MOSS"));
     // A token captured for one attempt cannot be replayed under another attempt id.
@@ -481,23 +481,23 @@ fn service_tags_ride_hello_hello_locked_state_and_roster_at_exact_offsets() {
     assert_eq!(tagged.service_tag_str(), "S06");
     let mut buf = [0u8; MAX_PACKET];
 
-    // Hello: 29 manifest bytes + 21-byte tagged profile = 50; tag at payload 46..50.
+    // Hello: 29 manifest bytes + 22-byte tagged profile = 51; tag at payload 47..51.
     let build = Manifest { profile: tagged, ..BUILD };
     let pkt = Packet { message: Message::Hello(build), ..hello() };
     let wire = pkt.encode(&mut buf).unwrap();
-    assert_eq!(wire.len(), HEADER + 50);
-    assert_eq!(&wire[HEADER + 29..HEADER + 50], &tagged.to_wire_tagged());
-    assert_eq!(&wire[HEADER + 46..HEADER + 50], b"S06\0");
+    assert_eq!(wire.len(), HEADER + 51);
+    assert_eq!(&wire[HEADER + 29..HEADER + 51], &tagged.to_wire_tagged());
+    assert_eq!(&wire[HEADER + 47..HEADER + 51], b"S06\0");
     assert_eq!(Packet::decode(wire), Ok(pkt));
 
-    // HelloLocked: Hello + u64 token at payload 50..58.
+    // HelloLocked: Hello + u64 token at payload 51..59.
     let locked = Packet { message: Message::HelloLocked { manifest: build, token: 0x0102_0304_0506_0708 }, ..hello() };
     let wire = locked.encode(&mut buf).unwrap();
-    assert_eq!(wire.len(), HEADER + 58);
-    assert_eq!(&wire[HEADER + 50..HEADER + 58], &0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(wire.len(), HEADER + 59);
+    assert_eq!(&wire[HEADER + 51..HEADER + 59], &0x0102_0304_0506_0708u64.to_le_bytes());
     assert_eq!(Packet::decode(wire), Ok(locked));
 
-    // State: rules(5) + ready(1) + host profile 6..27 + guest profile 27..48.
+    // State: rules(5) + ready(1) + host profile 6..28 + guest profile 28..50.
     let guest = PlayerProfile::from_bytes(b"CHIEF", 1).with_service_tag(b"117");
     let state = Packet {
         session: 1, revision: 1,
@@ -508,12 +508,12 @@ fn service_tags_ride_hello_hello_locked_state_and_roster_at_exact_offsets() {
         ..hello()
     };
     let wire = state.encode(&mut buf).unwrap();
-    assert_eq!(wire.len(), HEADER + 48);
-    assert_eq!(&wire[HEADER + 6..HEADER + 27], &tagged.to_wire_tagged());
-    assert_eq!(&wire[HEADER + 27..HEADER + 48], &guest.to_wire_tagged());
+    assert_eq!(wire.len(), HEADER + 50);
+    assert_eq!(&wire[HEADER + 6..HEADER + 28], &tagged.to_wire_tagged());
+    assert_eq!(&wire[HEADER + 28..HEADER + 50], &guest.to_wire_tagged());
     assert_eq!(Packet::decode(wire), Ok(state));
 
-    // Roster: seats at 12 + 21*i, last_kills at 138..150, countdown byte at 150, payload 151.
+    // Roster: seats at 12 + 22*i, last_kills at 144..156, countdown byte at 156, payload 157.
     let mut roster = ArenaRoster::EMPTY;
     roster.count = 6;
     roster.max_players = 6;
@@ -530,20 +530,20 @@ fn service_tags_ride_hello_hello_locked_state_and_roster_at_exact_offsets() {
         ..hello()
     };
     let wire = pkt.encode(&mut buf).unwrap();
-    assert_eq!(wire.len(), HEADER + 151);
+    assert_eq!(wire.len(), HEADER + 157);
     assert!(wire.len() <= MAX_PACKET);
     for i in 0..6 {
-        let off = HEADER + 12 + i * 21;
-        assert_eq!(&wire[off..off + 21], &roster.slots[i].to_wire_tagged());
+        let off = HEADER + 12 + i * 22;
+        assert_eq!(&wire[off..off + 22], &roster.slots[i].to_wire_tagged());
     }
-    assert_eq!(u16::from_le_bytes([wire[HEADER + 138], wire[HEADER + 139]]), 1);
-    assert_eq!(wire[HEADER + 150], 9);
+    assert_eq!(u16::from_le_bytes([wire[HEADER + 144], wire[HEADER + 145]]), 1);
+    assert_eq!(wire[HEADER + 156], 9);
     let Ok(Packet { message: Message::Roster { roster: back, .. }, .. }) = Packet::decode(wire) else { panic!() };
     assert_eq!(back.slots[4].service_tag_str(), "E4");
 
     // Corrupt service-tag bytes (lowercase / control / non-ASCII) are rejected, never sanitized.
     let mut bad = pkt.encode(&mut buf).unwrap().to_vec();
-    bad[HEADER + 12 + 17] = b'a';
+    bad[HEADER + 12 + 18] = b'a';
     assert_eq!(Packet::decode(&bad), Err(Error::Fields));
     // Legacy-length payloads from rev 18 peers (46/54/40/127 B) are length errors, not misparses.
     let legacy = Packet { message: Message::Hello(BUILD), ..hello() }.encode(&mut buf).unwrap().to_vec();
@@ -567,8 +567,8 @@ fn roster_warmup_bit6_keeps_151_bytes_and_rejects_countdown_over_60() {
     };
     let mut buf = [0u8; MAX_PACKET];
     let wire = mk(roster).encode(&mut buf).unwrap().to_vec();
-    assert_eq!(wire.len(), HEADER + 151, "roster length must not change");
-    assert_eq!(wire[HEADER + 150], 0x80 | 0x40 | 25);
+    assert_eq!(wire.len(), HEADER + 157, "roster length fits 22-byte profiles");
+    assert_eq!(wire[HEADER + 156], 0x80 | 0x40 | 25);
     let Ok(Packet { message: Message::Roster { roster: back, .. }, .. }) = Packet::decode(&wire) else { panic!() };
     assert!(back.warmup && back.in_progress);
     assert_eq!(back.countdown_secs, 25);
@@ -585,7 +585,7 @@ fn roster_warmup_bit6_keeps_151_bytes_and_rejects_countdown_over_60() {
     for secs in 61..=63u8 {
         for flags in [0u8, 0x40, 0x80, 0xC0] {
             let mut bad = wire.clone();
-            bad[HEADER + 150] = flags | secs;
+            bad[HEADER + 156] = flags | secs;
             assert_eq!(Packet::decode(&bad), Err(Error::Fields), "secs={secs} flags={flags:#x}");
         }
     }

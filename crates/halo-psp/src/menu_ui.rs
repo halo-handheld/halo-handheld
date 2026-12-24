@@ -291,6 +291,18 @@ pub unsafe fn draw_menu(
                     draw_profile_emblem(cx, cy, 5, emblem_id, armor);
                     end_2d();
                 }
+                Draw::LockIcon(x, y) => {
+                    begin_2d();
+                    // Compact 9x10 pixel gold padlock (shackle arch + body + keyhole).
+                    draw_rect(x + 2, y, x + 7, y + 1, COL_HALO_GOLD);
+                    draw_rect(x + 1, y + 1, x + 2, y + 4, COL_HALO_GOLD);
+                    draw_rect(x + 7, y + 1, x + 8, y + 4, COL_HALO_GOLD);
+                    draw_rect(x, y + 4, x + 9, y + 10, COL_HALO_GOLD);
+                    draw_rect(x + 1, y + 4, x + 8, y + 5, 0xFFFF_F0A8);
+                    draw_rect(x + 4, y + 6, x + 5, y + 8, 0xFF18_120A);
+                    draw_rect(x + 4, y + 8, x + 5, y + 9, 0xFF38_2810);
+                    end_2d();
+                }
                 Draw::ScrollBar { x, y0, y1, offset, visible, total } => {
                     if total > visible && y1 > y0 + 8 {
                         let track_h = (y1 - y0) as i32;

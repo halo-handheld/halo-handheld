@@ -22,6 +22,8 @@ pub enum Draw<'a> {
     MapThumb(i16, i16, i16, i16, u8),
     /// `(cx, cy, emblem_id, armor_color)` Spartan emblem badge drawn in lobby rows.
     Emblem(i16, i16, u8, u8),
+    /// `(x, y)` compact gold padlock icon for password-protected servers.
+    LockIcon(i16, i16),
     /// Vertical browser-style scrollbar `(x, y0, y1, offset, visible, total)` shown when `total > visible`.
     ScrollBar { x: i16, y0: i16, y1: i16, offset: u16, visible: u16, total: u16 },
 }
@@ -210,7 +212,7 @@ fn push_utf8_prefix(dst: &mut [u8], n: &mut usize, src: &str, max_bytes: usize) 
 
 fn format_host_label<'a>(buf: &'a mut [u8; 32], name: &str, tag: &str) -> &'a str {
     let mut n = 0usize;
-    push_utf8_prefix(buf, &mut n, name, 12);
+    push_utf8_prefix(buf, &mut n, name, 13);
     push_service_tag(buf, &mut n, tag);
     push_utf8_prefix(buf, &mut n, " (HOST)", 32);
     core::str::from_utf8(&buf[..n]).unwrap_or("SPARTAN (HOST)")
@@ -227,7 +229,7 @@ fn push_service_tag(dst: &mut [u8], n: &mut usize, tag: &str) {
 
 fn format_winner_label<'a>(buf: &'a mut [u8; 20], name: &str) -> &'a str {
     let mut n = 0usize;
-    push_utf8_prefix(buf, &mut n, name, 12);
+    push_utf8_prefix(buf, &mut n, name, 13);
     push_utf8_prefix(buf, &mut n, " WON", 20);
     core::str::from_utf8(&buf[..n]).unwrap_or("WON")
 }
@@ -299,7 +301,7 @@ fn format_map_vote_banner<'a>(buf: &'a mut [u8; 44], vs: super::MapVoteState) ->
 
 fn format_arena_winner<'a>(buf: &'a mut [u8; 32], name: &str, kills: u16) -> &'a str {
     let mut n = 0usize;
-    push_utf8_prefix(buf, &mut n, name, 12);
+    push_utf8_prefix(buf, &mut n, name, 13);
     push_utf8_prefix(buf, &mut n, " WON (", 32);
     let mut tmp = [0u8; 5];
     let mut k = 0usize;
@@ -514,7 +516,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
                 let mut tbuf = [0u8; 32];
                 let name = format_tagged_name(
                     &mut tbuf,
-                    r.mode.is_team().then(|| ar.team(row)),
+                    (!warmup && r.mode.is_team()).then(|| ar.team(row)),
                     prof.as_str(),
                     prof.service_tag_str(),
                 );

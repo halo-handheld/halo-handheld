@@ -321,7 +321,7 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         draw(Column(32, y, 130, ink, r.info.title()));
         draw(Text(169, y, ink, REGIONS[r.info.region as usize]));
         if r.info.locked {
-            draw(Text(217, y, Gold, "LOCK"));
+            draw(LockIcon(226, y + 1));
         }
         draw(Text(
             243,
@@ -600,7 +600,7 @@ mod tests {
         let mut m = menu_with_rows(&[(addr(1), info(true, 1, Map::BloodGulch), 20)]);
         let (mut lock, mut hint) = (0, 0);
         draw(&m, &mut |d| {
-            if let Draw::Text(_, _, _, "LOCK") = d { lock += 1; }
+            if let Draw::LockIcon(_, _) = d { lock += 1; }
             if let Draw::Text(_, _, _, "[X] ENTER PASSWORD") = d { hint += 1; }
         });
         assert_eq!((lock, hint), (1, 1));
@@ -630,7 +630,7 @@ mod tests {
         let mut m = menu_with_rows(&[(addr(2), info(false, 1, Map::BloodGulch), 20)]);
         let mut lock = 0;
         draw(&m, &mut |d| {
-            if let Draw::Text(_, _, _, "LOCK") = d { lock += 1; }
+            if let Draw::LockIcon(_, _) = d { lock += 1; }
         });
         assert_eq!(lock, 0);
         m.server.set_password(b"stale");

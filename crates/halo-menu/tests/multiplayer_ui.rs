@@ -208,7 +208,7 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     assert_eq!(m.text_request(), None);
     assert_eq!(m.status_str(), "KEYBOARD UNAVAILABLE");
     assert!(!m.profile_dirty);
-    for bad in ["", "   ", "NOT@VALID", "😀", "ABCDEFGHIJKLM", "스파르탄전"] {
+    for bad in ["", "   ", "NOT@VALID", "😀", "ABCDEFGHIJKLMN", "스파르탄전"] {
         tap(&mut m, CROSS);
         m.finish_text(Some(bad));
         assert!(!m.status_str().is_empty());
@@ -216,9 +216,9 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
         assert!(!m.profile_dirty);
     }
     tap(&mut m, CROSS);
-    m.finish_text(Some("player_1-abc"));
+    m.finish_text(Some("player_1-abcd"));
     assert_eq!(m.text_request(), None);
-    assert_eq!(m.profile.as_str(), "PLAYER_1-ABC");
+    assert_eq!(m.profile.as_str(), "PLAYER_1-ABCD");
     assert_eq!(m.profile.armor, armor);
     assert_eq!(m.profile.ffa_color, 2);
     assert_eq!(m.profile.helmet, 2);

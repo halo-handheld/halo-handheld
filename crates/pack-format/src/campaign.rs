@@ -754,17 +754,19 @@ pub const MP_BOT_NAMES: [&str; 17] = [
 ];
 
 /// Maximum ASCII characters in a multiplayer player profile name (fits 480x272 lobby & HUD).
-pub const PROFILE_NAME_MAX: usize = 12;
+pub const PROFILE_NAME_MAX: usize = 13;
 /// Magic header for `ms0:/PSP/GAME/HALO/PROFILE.BIN`.
 pub const PROFILE_FILE_MAGIC: [u8; 4] = *b"HPRF";
-pub const PROFILE_FILE_VERSION: u8 = 3;
-/// v3 = v2 body (23 bytes) + 4 service-tag bytes + 4-byte FNV checksum. v2 (27 B) and v1 (24 B) still decode.
-pub const PROFILE_FILE_SIZE: usize = 31;
+pub const PROFILE_FILE_VERSION: u8 = 4;
+/// v4 = 13-byte name + meta + emblem + helmet/visor + armor + 4 service-tag bytes + 4-byte FNV checksum.
+/// v3 (31 B), v2 (27 B), and v1 (24 B) still decode.
+pub const PROFILE_FILE_SIZE: usize = 32;
+const PROFILE_FILE_V3_SIZE: usize = 31;
 const PROFILE_FILE_V2_SIZE: usize = 27;
 /// Maximum characters in a Reach / Halo 3-style Service Tag (e.g. `117`, `S06`, `DOC`).
 pub const SERVICE_TAG_MAX: usize = 4;
-/// Size of the tagged wire profile: legacy 17-byte profile + 4 zero-padded service-tag bytes.
-pub const PROFILE_WIRE_TAGGED_SIZE: usize = 17 + SERVICE_TAG_MAX;
+/// Size of the tagged wire profile: 18-byte profile + 4 zero-padded service-tag bytes.
+pub const PROFILE_WIRE_TAGGED_SIZE: usize = 18 + SERVICE_TAG_MAX;
 
 /// Preset Spartan callsigns cycled with Triangle in the Player Profile editor.
 pub const PROFILE_NAME_PRESETS: [&str; 8] = [
@@ -974,7 +976,7 @@ fn service_tag_canonical(tag: &[u8]) -> bool {
 
 impl PlayerProfile {
     pub const DEFAULT: Self = Self {
-        name: *b"SPARTAN\0\0\0\0\0",
+        name: *b"SPARTAN\0\0\0\0\0\0",
         name_len: 7,
         ffa_color: 0, // Red
         helmet: 0,    // Mark V
@@ -984,7 +986,7 @@ impl PlayerProfile {
     };
 
     pub const GUEST_DEFAULT: Self = Self {
-        name: *b"PLAYER 2\0\0\0\0",
+        name: *b"PLAYER 2\0\0\0\0\0",
         name_len: 8,
         ffa_color: 1, // Blue
         helmet: 0,    // Mark V
@@ -1106,68 +1108,68 @@ impl PlayerProfile {
         core::str::from_utf8(&self.name[..len]).unwrap_or("SPARTAN")
     }
 
-    /// Fixed 17-byte wire layout: 12 zero-padded UTF-8 name bytes + `(color & 0x0F) | (len << 4)`
-    /// + `(helmet & 0x0F) | ((visor_color & 0x0F) << 4)`.
-    /// followed by three packed armor bytes.
-    pub fn to_wire(self) -> [u8; 17] {
-        let mut out = [0u8; 17];
+    /// Fixed 18-byte wire layout: 13 zero-padded UTF-8 name bytes + `(color & 0x0F) | (len << 4)`
+    /// + `(helmet & 0x0F) | ((visor_color & 0x0F) << 4)` followed by three packed armor bytes.
+    pub fn to_wire(self) -> [u8; 18] {
+        let mut out = [0u8; 18];
         let len = (self.name_len as usize).min(PROFILE_NAME_MAX);
         out[..len].copy_from_slice(&self.name[..len]);
         let color = self.ffa_color % (MP_COLOR_COUNT as u8);
-        out[12] = (color & 0x0F) | ((len as u8) << 4);
+        out[13] = (color & 0x0F) | ((len as u8) << 4);
         let helmet = self.helmet % (HELMET_COUNT as u8);
         let visor = self.visor_color % (VISOR_COLOR_COUNT as u8);
-        out[14..].copy_from_slice(&self.armor.packed());
-        out[13] = (helmet & 0x0F) | ((visor & 0x0F) << 4);
+        out[14] = (helmet & 0x0F) | ((visor & 0x0F) << 4);
+        out[15..18].copy_from_slice(&self.armor.packed());
         out
     }
 
     /// Strict wire decoder: rejects invalid length, color, helmet, visor, trailing garbage, or invalid UTF-8/chars.
     pub fn from_wire(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != 17 {
+        if bytes.len() != 18 {
             return None;
         }
-        let packed = bytes[13];
+        let packed = bytes[14];
         let helmet = packed & 0x0F;
         let visor = packed >> 4;
         if helmet as usize >= HELMET_COUNT || visor as usize >= VISOR_COLOR_COUNT {
             return None;
         }
-        let armor = Armor::unpack(&bytes[14..])?;
-        Self::from_wire_v1(&bytes[..13]).map(|p| p.with_helmet(helmet).with_visor(visor).with_armor(armor))
+        let armor = Armor::unpack(&bytes[15..18])?;
+        Self::from_wire_name_block(&bytes[..14], PROFILE_NAME_MAX)
+            .map(|p| p.with_helmet(helmet).with_visor(visor).with_armor(armor))
     }
 
-    /// Tagged wire layout (21 bytes): the legacy 17-byte [`Self::to_wire`] followed by 4 zero-padded
-    /// uppercase `A-Z0-9` service-tag bytes. The legacy 17-byte encoder/decoder are unchanged.
+    /// Tagged wire layout (22 bytes): [`Self::to_wire`] (18 B) followed by 4 zero-padded
+    /// uppercase `A-Z0-9` service-tag bytes.
     pub fn to_wire_tagged(self) -> [u8; PROFILE_WIRE_TAGGED_SIZE] {
         let mut out = [0u8; PROFILE_WIRE_TAGGED_SIZE];
-        out[..17].copy_from_slice(&self.to_wire());
-        out[17..].copy_from_slice(&sanitize_service_tag(&self.service_tag));
+        out[..18].copy_from_slice(&self.to_wire());
+        out[18..].copy_from_slice(&sanitize_service_tag(&self.service_tag));
         out
     }
 
-    /// Strict tagged wire decoder: requires exactly 21 bytes, a valid 17-byte profile, and a
+    /// Strict tagged wire decoder: requires exactly 22 bytes, a valid 18-byte profile, and a
     /// canonical service tag (uppercase alnum then zero padding; lowercase/punctuation/garbage rejected).
     pub fn from_wire_tagged(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != PROFILE_WIRE_TAGGED_SIZE { return None; }
-        let tag = &bytes[17..];
+        let tag = &bytes[18..];
         if !service_tag_canonical(tag) { return None; }
-        let mut p = Self::from_wire(&bytes[..17])?;
+        let mut p = Self::from_wire(&bytes[..18])?;
         p.service_tag.copy_from_slice(tag);
         Some(p)
     }
 
-    fn from_wire_v1(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 13 {
+    fn from_wire_name_block(bytes: &[u8], max_name: usize) -> Option<Self> {
+        if bytes.len() < max_name + 1 {
             return None;
         }
-        let meta = bytes[12];
+        let meta = bytes[max_name];
         let color = meta & 0x0F;
         let len = (meta >> 4) as usize;
-        if color as usize >= MP_COLOR_COUNT || len == 0 || len > PROFILE_NAME_MAX {
+        if color as usize >= MP_COLOR_COUNT || len == 0 || len > max_name {
             return None;
         }
-        for &b in &bytes[len..PROFILE_NAME_MAX] {
+        for &b in &bytes[len..max_name] {
             if b != 0 {
                 return None;
             }
@@ -1184,44 +1186,57 @@ impl PlayerProfile {
         Some(Self { name, name_len: len as u8, ffa_color: color, helmet: 0, visor_color: 0, armor: Armor::STOCK, service_tag: [0; SERVICE_TAG_MAX] })
     }
 
-    /// Encode to a 31-byte checksummed `PROFILE.BIN` file (backward-compatible with reserved bytes).
+    /// Encode to a 32-byte checksummed `PROFILE.BIN` file (v4).
     pub fn encode_file(self) -> [u8; PROFILE_FILE_SIZE] {
         self.encode_file_with_emblem(0)
     }
 
-    /// V3 retains the v1/v2 prefix (emblem, helmet/visor, armor), then adds 4 service-tag bytes before the checksum.
+    /// V4 supports 13-byte callsigns and keeps emblem, helmet/visor, armor, and 4-byte service tag before the checksum.
     pub fn encode_file_with_emblem(self, emblem: u8) -> [u8; PROFILE_FILE_SIZE] {
         let mut out = [0u8; PROFILE_FILE_SIZE];
         out[0..4].copy_from_slice(&PROFILE_FILE_MAGIC);
         out[4] = PROFILE_FILE_VERSION;
         let wire = self.to_wire();
-        out[5..18].copy_from_slice(&wire[..13]);
-        out[18] = emblem % (PROFILE_EMBLEM_NAMES.len() as u8);
-        out[19] = wire[13];
-        out[20..23].copy_from_slice(&wire[14..]);
-        out[23..27].copy_from_slice(&sanitize_service_tag(&self.service_tag));
-        let crc = fnv1a_32(&out[..27]);
-        out[27..31].copy_from_slice(&crc.to_le_bytes());
+        out[5..19].copy_from_slice(&wire[..14]);
+        out[19] = emblem % (PROFILE_EMBLEM_NAMES.len() as u8);
+        out[20] = wire[14];
+        out[21..24].copy_from_slice(&wire[15..18]);
+        out[24..28].copy_from_slice(&sanitize_service_tag(&self.service_tag));
+        let crc = fnv1a_32(&out[..28]);
+        out[28..32].copy_from_slice(&crc.to_le_bytes());
         out
     }
 
-    /// Decode and validate a legacy or current `PROFILE.BIN` file.
+    /// Decode and validate a legacy (v1/v2/v3) or current (v4) `PROFILE.BIN` file.
     pub fn decode_file(bytes: &[u8]) -> Option<Self> {
         Self::decode_file_with_emblem(bytes).map(|(p, _)| p)
     }
 
-    /// Decode a v1, v2 or v3 `PROFILE.BIN` file, returning `(profile, emblem)`.
-    /// Files saved before emblems/helmets have reserved bytes `18 == 0`, `19 == 0`; v1/v2 files decode with an empty service tag.
+    /// Decode a v1, v2, v3, or v4 `PROFILE.BIN` file, returning `(profile, emblem)`.
     pub fn decode_file_with_emblem(bytes: &[u8]) -> Option<(Self, u8)> {
         if bytes.get(..4)? != PROFILE_FILE_MAGIC { return None; }
-        let end = match (*bytes.get(4)?, bytes.len()) {
+        let ver = *bytes.get(4)?;
+        if ver == PROFILE_FILE_VERSION {
+            if bytes.len() != PROFILE_FILE_SIZE { return None; }
+            if fnv1a_32(&bytes[..28]).to_le_bytes() != bytes[28..] { return None; }
+            let mut profile = Self::from_wire_name_block(&bytes[5..19], PROFILE_NAME_MAX)?;
+            profile.armor = Armor::unpack(&bytes[21..24])?;
+            if !service_tag_canonical(&bytes[24..28]) { return None; }
+            profile.service_tag.copy_from_slice(&bytes[24..28]);
+            let packed = bytes[20];
+            profile.helmet = (packed & 0x0F) % (HELMET_COUNT as u8);
+            profile.visor_color = (packed >> 4) % (VISOR_COLOR_COUNT as u8);
+            let emblem = bytes[19] % (PROFILE_EMBLEM_NAMES.len() as u8);
+            return Some((profile, emblem));
+        }
+        let end = match (ver, bytes.len()) {
             (1, 24) => 20,
             (2, PROFILE_FILE_V2_SIZE) => 23,
-            (PROFILE_FILE_VERSION, PROFILE_FILE_SIZE) => 27,
+            (3, PROFILE_FILE_V3_SIZE) => 27,
             _ => return None,
         };
         if fnv1a_32(&bytes[..end]).to_le_bytes() != bytes[end..] { return None; }
-        let mut profile = Self::from_wire_v1(&bytes[5..18])?;
+        let mut profile = Self::from_wire_name_block(&bytes[5..18], 12)?;
         if end >= 23 { profile.armor = Armor::unpack(&bytes[20..23])?; }
         if end == 27 {
             if !service_tag_canonical(&bytes[23..27]) { return None; }
@@ -1422,7 +1437,7 @@ mod profile_tests {
             ("스파르탄", "스파르탄"),
             ("マスター", "マスター"),
             ("士官長117", "士官長117"),
-            ("스파르탄117", "스파르탄"), // cleanly truncated at 12-byte UTF-8 boundary
+            ("스파르탄117", "스파르탄1"), // cleanly truncated at 13-byte UTF-8 boundary
         ] {
             let prof = PlayerProfile::from_str_with_color(input, 2);
             assert_eq!(prof.as_str(), expected);
@@ -1432,23 +1447,23 @@ mod profile_tests {
             assert_eq!(PlayerProfile::decode_file(&f), Some(prof));
         }
 
-        // Helmet + visor selection round-trip cleanly through wire (17B) & PROFILE.BIN (byte 19).
+        // Helmet + visor selection round-trip cleanly through wire (18B) & PROFILE.BIN (v4, byte 20).
         for h in 0..(HELMET_COUNT as u8) {
             let v = h % (VISOR_COLOR_COUNT as u8);
             let prof = PlayerProfile::from_bytes(b"NOBLE SIX", 3).with_helmet(h).with_visor(v);
             assert_eq!(prof.helmet, h);
             assert_eq!(prof.visor_color, v);
             let w = prof.to_wire();
-            assert_eq!(w.len(), 17);
+            assert_eq!(w.len(), 18);
             assert_eq!(PlayerProfile::from_wire(&w), Some(prof));
             let f = prof.encode_file_with_emblem(4);
             assert_eq!(PlayerProfile::decode_file_with_emblem(&f), Some((prof, 4)));
         }
         // Invalid helmet or visor id on the wire is rejected.
         let mut bad_w = p.to_wire();
-        bad_w[13] = HELMET_COUNT as u8;
+        bad_w[14] = HELMET_COUNT as u8;
         assert_eq!(PlayerProfile::from_wire(&bad_w), None);
-        bad_w[13] = (VISOR_COLOR_COUNT as u8) << 4;
+        bad_w[14] = (VISOR_COLOR_COUNT as u8) << 4;
         assert_eq!(PlayerProfile::from_wire(&bad_w), None);
     }
 
@@ -1459,14 +1474,18 @@ mod profile_tests {
         let f = p.encode_file_with_emblem(2);
         assert_eq!(PlayerProfile::decode_file_with_emblem(&f), Some((p, 2)));
         assert!(PlayerProfile::decode_file(&f[..24]).is_none());
+        // Legacy v1 (24B) file with 12-byte name block decodes cleanly.
         let mut old = [0; 24];
-        old[..20].copy_from_slice(&f[..20]);
+        old[0..4].copy_from_slice(&PROFILE_FILE_MAGIC);
         old[4] = 1;
+        old[5..17].copy_from_slice(&f[5..17]);
+        old[17] = f[18]; // meta byte at offset 12 inside name block
+        old[18] = f[19]; // emblem
         old[19] = 0x32;
         let hash = fnv1a_32(&old[..20]);
         old[20..].copy_from_slice(&hash.to_le_bytes());
         assert_eq!(PlayerProfile::decode_file_with_emblem(&old), Some((PlayerProfile::DEFAULT.with_helmet(2).with_visor(3), 2)));
-        for i in 14..17 {
+        for i in 15..18 {
             let mut wire = p.to_wire();
             wire[i] = 255;
             assert!(PlayerProfile::from_wire(&wire).is_none());
@@ -1496,38 +1515,55 @@ mod profile_tests {
     #[test]
     fn service_tag_profile_bin_round_trip_and_old_files_decode() {
         let a = Armor { left: 2, right: 3, chest: 4, secondary: 1, detail: 2 };
-        let p = PlayerProfile::from_bytes(b"NOBLE SIX", 3)
+        let p = PlayerProfile::from_bytes(b"NOBLE SIX 117", 3)
             .with_helmet(4).with_visor(2).with_armor(a).with_service_tag(b"s06");
+        assert_eq!(p.as_str(), "NOBLE SIX 117");
         let f = p.encode_file_with_emblem(5);
         assert_eq!(f.len(), PROFILE_FILE_SIZE);
-        assert_eq!(f[4], 3);
-        assert_eq!(&f[23..27], b"S06\0");
+        assert_eq!(f[4], 4);
+        assert_eq!(&f[24..28], b"S06\0");
         assert_eq!(PlayerProfile::decode_file_with_emblem(&f), Some((p, 5)));
         // Corrupt tag byte -> checksum fails; non-canonical tag with valid checksum rejected.
         let mut bad = f;
-        bad[24] ^= 1;
+        bad[25] ^= 1;
         assert_eq!(PlayerProfile::decode_file(&bad), None);
         let mut lower = f;
-        lower[23] = b's';
-        let crc = fnv1a_32(&lower[..27]);
-        lower[27..].copy_from_slice(&crc.to_le_bytes());
+        lower[24] = b's';
+        let crc = fnv1a_32(&lower[..28]);
+        lower[28..].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(PlayerProfile::decode_file(&lower), None);
         // Empty tag round-trips.
         let e = p.with_service_tag(b"");
         assert_eq!(PlayerProfile::decode_file_with_emblem(&e.encode_file_with_emblem(1)), Some((e, 1)));
+        // Build a 12-byte-name legacy v3 (31 B) file and confirm it decodes cleanly.
+        let p12 = PlayerProfile::from_bytes(b"NOBLE SIX", 3)
+            .with_helmet(4).with_visor(2).with_armor(a).with_service_tag(b"s06");
+        let f12 = p12.encode_file_with_emblem(5);
+        let mut v3 = [0u8; 31];
+        v3[0..4].copy_from_slice(&PROFILE_FILE_MAGIC);
+        v3[4] = 3;
+        v3[5..17].copy_from_slice(&f12[5..17]);
+        v3[17] = f12[18]; // meta
+        v3[18] = f12[19]; // emblem
+        v3[19] = f12[20]; // helmet/visor
+        v3[20..23].copy_from_slice(&f12[21..24]); // armor
+        v3[23..27].copy_from_slice(&f12[24..28]); // service tag
+        let h3 = fnv1a_32(&v3[..27]);
+        v3[27..].copy_from_slice(&h3.to_le_bytes());
+        assert_eq!(PlayerProfile::decode_file_with_emblem(&v3), Some((p12, 5)));
         // Legacy v2 (27 B) file: decodes, empty tag, armor preserved.
         let mut v2 = [0u8; 27];
-        v2[..23].copy_from_slice(&f[..23]);
+        v2[..23].copy_from_slice(&v3[..23]);
         v2[4] = 2;
         let h = fnv1a_32(&v2[..23]);
         v2[23..].copy_from_slice(&h.to_le_bytes());
         let (d2, emb) = PlayerProfile::decode_file_with_emblem(&v2).unwrap();
         assert_eq!(emb, 5);
-        assert_eq!(d2, p.with_service_tag(b""));
+        assert_eq!(d2, p12.with_service_tag(b""));
         assert_eq!(d2.service_tag_len(), 0);
         // Legacy v1 (24 B) file: decodes with empty tag.
         let mut v1 = [0u8; 24];
-        v1[..20].copy_from_slice(&f[..20]);
+        v1[..20].copy_from_slice(&v3[..20]);
         v1[4] = 1;
         let h = fnv1a_32(&v1[..20]);
         v1[20..].copy_from_slice(&h.to_le_bytes());
@@ -1542,11 +1578,11 @@ mod profile_tests {
     fn service_tag_wire_round_trip_and_invalid_rejected() {
         let p = PlayerProfile::from_bytes(b"ALEX", 2).with_helmet(3).with_service_tag(b"117");
         let w = p.to_wire_tagged();
-        assert_eq!(w.len(), 21);
-        assert_eq!(&w[..17], &p.to_wire());
-        assert_eq!(&w[17..], b"117\0");
+        assert_eq!(w.len(), 22);
+        assert_eq!(&w[..18], &p.to_wire());
+        assert_eq!(&w[18..], b"117\0");
         assert_eq!(PlayerProfile::from_wire_tagged(&w), Some(p));
-        // Empty tag round-trips; legacy 17-byte wire unchanged and rejects as tagged.
+        // Empty tag round-trips; 18-byte wire unchanged and rejects as tagged.
         let e = p.with_service_tag(b"");
         assert_eq!(PlayerProfile::from_wire_tagged(&e.to_wire_tagged()), Some(e));
         assert_eq!(PlayerProfile::from_wire_tagged(&p.to_wire()), None);
@@ -1554,15 +1590,15 @@ mod profile_tests {
         // Invalid: lowercase, punctuation, garbage after padding, wrong length, bad base profile.
         for bad_tag in [*b"s06\0", *b"S 6\0", [b'S', 0, b'6', 0], [0xFF; 4], *b"AB-C"] {
             let mut b = w;
-            b[17..].copy_from_slice(&bad_tag);
+            b[18..].copy_from_slice(&bad_tag);
             assert_eq!(PlayerProfile::from_wire_tagged(&b), None, "{bad_tag:?}");
         }
-        assert_eq!(PlayerProfile::from_wire_tagged(&w[..20]), None);
-        let mut long = [0u8; 22];
-        long[..21].copy_from_slice(&w);
+        assert_eq!(PlayerProfile::from_wire_tagged(&w[..21]), None);
+        let mut long = [0u8; 23];
+        long[..22].copy_from_slice(&w);
         assert_eq!(PlayerProfile::from_wire_tagged(&long), None);
         let mut bad_base = w;
-        bad_base[13] = HELMET_COUNT as u8;
+        bad_base[14] = HELMET_COUNT as u8;
         assert_eq!(PlayerProfile::from_wire_tagged(&bad_base), None);
     }
 

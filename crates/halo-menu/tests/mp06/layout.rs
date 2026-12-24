@@ -91,6 +91,13 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
                         "emblem outside panel: {x}..{r}, {y}..{b}");
                 return;
             }
+            Draw::LockIcon(x, y) => {
+                let (r, b) = (x + 9, y + 10);
+                assert!(0 <= x && r <= 480 && 0 <= y && b <= 272);
+                assert!(panels.iter().any(|&(l, t, pr, pb)| x >= l && y >= t && r <= pr && b <= pb),
+                        "lock icon outside panel: {x}..{r}, {y}..{b}");
+                return;
+            }
             Draw::ScrollBar { x, y0, y1, offset, visible, total } => {
                 assert!(0 <= x && x + 5 <= 480 && 0 <= y0 && y0 < y1 && y1 <= 272);
                 assert!(total > visible && (offset as u32) <= (total - visible) as u32);
