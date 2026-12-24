@@ -12,20 +12,35 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
-*`SIMULATION_REVISION` 18 → 20 (wire-incompatible with ALPHA 2.0.x)*
-
-### New features:
-- Added Reach / Halo 3-style **4-character Service Tags** (e.g. `117`, `S06`, `DOC`): edit under Player Options → SERVICE TAG (on-screen keyboard), saved in `PROFILE.BIN` (v3, older saves still load), and shown as `[TAG]` next to names in lobby rosters, the scoreboard and over teammates in-game. Tags travel over the lobby wire as 21-byte tagged profiles in `Hello`/`HelloLocked`/`State`/`Roster`, and the death-spectate label reads `SPECTATING NAME [TAG]`. **Wire (`SIMULATION_REVISION` 18 → 19, not compatible with rev 18):** `Hello` payload 46→50 B, `HelloLocked` 54→58 B, `State` 40→48 B, `Roster` 127→151 B (`MAX_PACKET` header+160).
-- **Private lobbies (opt-in):** `halo-server --password <secret>` (or `HALO_SERVER_PASSWORD`) locks a server. Locked servers show `LOCK` in the Server Browser, Quick Join skips them, and joining prompts for the password via the OSK (Direct IP: `[SQ]` to pre-enter). Wrong/missing password → `Refusal::Password` (`E210: WRONG PASSWORD`); the password is never sent or logged in plaintext (salted join token). Off by default on all official servers. **Wire:** `Hello` gains an optional 8-byte token (`HelloLocked`, payload 54B), `Refusal::Password = 6`, directory `Info` lock flag = bit 7 of the region byte (`SIMULATION_REVISION` bump required on integration).
-- **Death spectating:** while dead in a multiplayer match, press `[L]` / `[R]` during the respawn countdown to cycle the camera across living teammates (client-local, no wire change); a compact `SPECTATING NAME [TAG]` label shows who you are watching.
-- **Warmup Arena:** dedicated servers now open an unscored Warmup as soon as one player loads. Others can join any time, everyone is auto-ready, respawns take 1 s, and nobody can win or earn stats. Players and the lobby share one chat (Quick Chat works in-game). The match starts when 2+ players are in: a short countdown, then a zero-reload reset to a fresh Live match (scores, pickups, vehicles, flags and projectiles all reset without reloading the map). `halo-server --no-warmup` keeps the classic 2-ready lobby. HUD: amber `WARMUP` pill, `WARMUP - NOT SCORED` banner, `[ n/2 PLAYERS ]` / `MATCH STARTS IN n` bar, 3-line chat feed above the spectate label, `WARMUP` scoreboard header; lobby shows `WARMUP` with no Ready button. **Wire:** `SIMULATION_REVISION` 19 → 20 (wire-incompatible with rev 19): play kinds `PhaseReset`(12) / `ChatSend`(13) / `Chat`(14); lobby `Roster` countdown byte @150 = bit7 in-progress, bit6 warmup, bits0-5 seconds (<=60), length unchanged (151 B).
-
-### Improvements:
-- Server pings players continuously during Warmup, and the Warmup countdown never restarts when a new player joins.
 
 ### Bug fixes:
-- Fixed the Player Profile menu test for the new SERVICE TAG row ordering.
 
+### New features:
+
+### Improvements:
+
+---
+
+## [ALPHA 2.1.0] — 2026-12-24
+*Tag: `alpha-v2.1.0` | `SIMULATION_REVISION = 20` (breaking wire/sim cut)*
+
+*Wire-incompatible with ALPHA 2.0.x — update both your game and servers to play together.*
+
+### New features:
+- Added Warmup Arena for online lobbies: hop into an unscored free-for-all match with 1-second respawns while waiting for players, with live Quick Chat shared between the match and the lobby and a clean reset when the real match starts.
+- Added 4-character Service Tags next to player names in lobbies, the scoreboard, over teammates, and while spectating (customizable in Player Options).
+- Added opt-in password-protected private lobbies with a gold padlock icon in the server browser (Quick Join skips locked servers).
+- Added death spectating: press `[L]` / `[R]` during the respawn countdown to cycle between living teammates.
+
+### Improvements:
+- Tuned Assault Rifle and Plasma Rifle damage and shield/health multipliers to match classic Halo CE feel (AR stronger against health, Plasma Rifle stronger against shields with 2× headshots).
+- Raised the player profile name limit to 13 characters, replaced the `LOCK` badge with a clean gold padlock icon, and hid team prefixes during free-for-all Warmup lobbies.
+- Improved bot pathfinding across Damnation's bridge, balconies, and ramps so bots no longer get stuck or ping-pong on ledges.
+
+### Bug fixes:
+- Fixed Damnation ladders so players climb smoothly all the way onto the upper decks.
+- Fixed online Warmup lobbies so players can opt in via `JOIN WARMUP` instead of being dropped straight into the arena, and restored the in-game `WARMUP` indicator.
+- Fixed bots occasionally getting stuck in loops along railings, drop-offs, and balcony edges.
 ---
 
 ## [ALPHA 2.0.4] — 2026-12-23
