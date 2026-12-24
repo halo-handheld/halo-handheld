@@ -69,6 +69,152 @@ pub fn set_mp_arena_profiles(local: PlayerProfile, count: usize, profiles: [Play
     }
 }
 
+// ---------------------------------------------------------------------------
+// Warmup Arena HUD state (fed once per frame by `main.rs`; no allocation).
+// ---------------------------------------------------------------------------
+
+/// Max chat lines kept in the Warmup toast feed.
+pub const WARMUP_TOAST_LINES: usize = 3;
+/// Top of the Warmup chat toast feed (screen px).
+pub const WARMUP_TOAST_TOP: i16 = 170;
+/// Vertical step between toast lines.
+pub const WARMUP_TOAST_STEP: i16 = 13;
+/// Exclusive bottom of the feed: `170 + 3*13 = 209`, `<= 210`.
+pub const WARMUP_TOAST_BOTTOM: i16 = WARMUP_TOAST_TOP + WARMUP_TOAST_STEP * WARMUP_TOAST_LINES as i16;
+/// Death-spectate pill occupies `y = 224..238`; the feed must always stay above it.
+pub const SPECTATE_PILL_TOP: i16 = 224;
+const _: () = assert!(WARMUP_TOAST_BOTTOM <= 210 && WARMUP_TOAST_BOTTOM < SPECTATE_PILL_TOP);
+
+/// One `SENDER: text` toast line in fixed storage (ASCII, already sanitized by the net layer).
+#[derive(Clone, Copy)]
+pub struct ToastLine {
+    sender: [u8; 12],
+    sender_len: u8,
+    text: [u8; 36],
+    text_len: u8,
+}
+
+impl ToastLine {
+    pub const EMPTY: Self = Self { sender: [0; 12], sender_len: 0, text: [0; 36], text_len: 0 };
+
+    #[allow(dead_code)] // used once `World::chat_toasts()` is wired (see main.rs seams)
+    pub fn new(sender: &str, text: &str) -> Self {
+        let mut l = Self::EMPTY;
+        let sn = sender.len().min(l.sender.len());
+        l.sender[..sn].copy_from_slice(&sender.as_bytes()[..sn]);
+        l.sender_len = sn as u8;
+        let tn = text.len().min(l.text.len());
+        l.text[..tn].copy_from_slice(&text.as_bytes()[..tn]);
+        l.text_len = tn as u8;
+        l
+    }
+
+    pub fn sender(&self) -> &str {
+        core::str::from_utf8(&self.sender[..self.sender_len as usize]).unwrap_or("")
+    }
+
+    pub fn text(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.text_len as usize]).unwrap_or("")
+    }
+}
+
+/// Per-frame Warmup snapshot drawn by `draw_hud` / `draw_mp_scoreboard`.
+#[derive(Clone, Copy)]
+pub struct WarmupHud {
+    /// `true` while the arena is in the unscored Warmup phase.
+    pub active: bool,
+    /// Humans currently in the arena.
+    pub humans: u8,
+    /// Humans required to start the match (`2`).
+    pub needed: u8,
+    /// Server countdown to the live match (`0` = idle).
+    pub countdown_secs: u8,
+    /// Oldest-first chat toasts; only the first `toast_count` are valid.
+    pub toasts: [ToastLine; WARMUP_TOAST_LINES],
+    pub toast_count: u8,
+}
+
+impl WarmupHud {
+    pub const OFF: Self = Self {
+        active: false,
+        humans: 0,
+        needed: 2,
+        countdown_secs: 0,
+        toasts: [ToastLine::EMPTY; WARMUP_TOAST_LINES],
+        toast_count: 0,
+    };
+
+    /// Append a toast, keeping only the newest [`WARMUP_TOAST_LINES`].
+    #[allow(dead_code)] // used once `World::chat_toasts()` is wired (see main.rs seams)
+    pub fn push_toast(&mut self, sender: &str, text: &str) {
+        let n = self.toast_count as usize;
+        if n < WARMUP_TOAST_LINES {
+            self.toasts[n] = ToastLine::new(sender, text);
+            self.toast_count += 1;
+        } else {
+            self.toasts.copy_within(1.., 0);
+            self.toasts[WARMUP_TOAST_LINES - 1] = ToastLine::new(sender, text);
+        }
+    }
+}
+
+static mut WARMUP_HUD: WarmupHud = WarmupHud::OFF;
+
+/// Publish this frame's Warmup state (call once per frame before `draw_hud`).
+pub fn set_warmup_hud(state: WarmupHud) {
+    unsafe {
+        *core::ptr::addr_of_mut!(WARMUP_HUD) = state;
+    }
+}
+
+fn warmup_hud() -> WarmupHud {
+    unsafe { *core::ptr::addr_of!(WARMUP_HUD) }
+}
+
+/// Bottom-center Warmup bar text: live countdown or `[ n/2 PLAYERS ]`.
+fn format_warmup_bar(buf: &mut StackBuf<72>, wu: &WarmupHud) {
+    buf.clear();
+    if wu.countdown_secs > 0 {
+        let _ = write!(buf, "WARMUP  -  MATCH STARTS IN {}", wu.countdown_secs);
+    } else {
+        let _ = write!(buf, "WARMUP  [ {}/{} PLAYERS ]", wu.humans.min(9), wu.needed.min(9));
+    }
+}
+
+/// Amber top-center `WARMUP` pill (replaces the score-limit badge) + chat toast feed.
+unsafe fn draw_warmup_overlay(wu: &WarmupHud, is_mp_dead: bool) {
+    sys::sceGuDisable(GuState::DepthTest);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+    if !is_mp_dead {
+        // Pill: x 200..280 (clear of the gametype badge at x=308), y 4..18.
+        draw_rect(200, 4, 280, 18, 0xC008_2A50);
+        draw_rect(200, 4, 280, 5, HALO_AMBER);
+        draw_rect(200, 17, 280, 18, HALO_AMBER);
+    }
+    let n = (wu.toast_count as usize).min(WARMUP_TOAST_LINES);
+    for i in 0..n {
+        let y = WARMUP_TOAST_TOP + WARMUP_TOAST_STEP * i as i16;
+        draw_rect(78, y - 1, 316, y + WARMUP_TOAST_STEP - 2, 0x7020_1004);
+    }
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::DepthTest);
+    sys::sceGuEnable(GuState::CullFace);
+    if !is_mp_dead {
+        let tw = ((measure_text("WARMUP", false) as f32) * 0.78) as i16;
+        draw_text_hud_compact(240 - tw / 2, 6, HALO_AMBER, "WARMUP");
+    }
+    for i in 0..n {
+        let y = WARMUP_TOAST_TOP + WARMUP_TOAST_STEP * i as i16;
+        let l = &wu.toasts[i];
+        let mut lb = StackBuf::<56>::new();
+        let _ = write!(lb, "{}: {}", l.sender(), l.text());
+        draw_text_hud_compact(82, y, HALO_CYAN_BRIGHT, lb.as_str());
+    }
+}
+
 fn mp_seat_name(bi: usize, is_net_mp: bool, player_index: usize, name_id: u8) -> &'static str {
     use pack_format::campaign::MP_BOT_NAMES;
     unsafe {
@@ -1023,7 +1169,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             }
             BANNER_OBJECTIVE => {
                 if !world.hs_vm.loaded {
-                    let obj = if is_mp {
+                    let obj = if is_mp && warmup_hud().active {
+                        "WARMUP - NOT SCORED"
+                    } else if is_mp {
                         match world.mp_config.mode {
                             pack_format::campaign::MpMode::CaptureTheFlag => "CAPTURE THE ENEMY FLAG",
                             pack_format::campaign::MpMode::KingOfTheHill
@@ -1034,7 +1182,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     } else {
                         world.script_vm.current_objective_text()
                     };
-                    draw_text_hud_compact(14, 192, HALO_CYAN_BRIGHT, obj);
+                    if is_mp && warmup_hud().active {
+                        // Keep clear of the chat toast feed (y=170..210).
+                        draw_text_hud_compact(14, 150, HALO_AMBER, obj);
+                    } else {
+                        draw_text_hud_compact(14, 192, HALO_CYAN_BRIGHT, obj);
+                    }
                 }
             }
             BANNER_CHECKPOINT => {
@@ -1286,7 +1439,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     let _ = write!(&mut sbuf, "SLAYER  K:{}  D:{}  (TO {})", world.bipeds[world.player_index].kills, world.bipeds[world.player_index].deaths, cfg.score_limit);
                 }
             }
-            let stxt = sbuf.as_str();
+            let wu = warmup_hud();
+            let mut wbar = StackBuf::<72>::new();
+            if wu.active {
+                format_warmup_bar(&mut wbar, &wu);
+                ticker_col = HALO_AMBER;
+            }
+            let stxt = if wu.active { wbar.as_str() } else { sbuf.as_str() };
             let sw = ((measure_text(stxt, false) as f32) * 0.78) as i16;
             let sx = (240 - sw / 2).clamp(80, (470 - sw).max(80));
             sys::sceGuDisable(GuState::DepthTest);
@@ -1362,6 +1521,14 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             }
             if !btxt.is_empty() {
                 draw_text_hud_compact(bx, 45, bcol, btxt);
+            }
+        }
+
+        // Warmup Arena: amber top-center WARMUP pill + shared chat toast feed (y=170..210).
+        {
+            let wu = warmup_hud();
+            if wu.active {
+                draw_warmup_overlay(&wu, is_mp_dead);
             }
         }
 
@@ -2103,6 +2270,11 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
                 let _ = write!(hdr, "SLAYER (FREE FOR ALL)   SCORE LIMIT: {}", cfg.score_limit);
             }
         }
+    }
+    if warmup_hud().active && world.mp_winner < 0 {
+        // Warmup is unscored: no score limit in the header.
+        hdr.clear();
+        let _ = write!(hdr, "WARMUP  -  NOT SCORED");
     }
     draw_text_hud_compact(46, 31, HALO_AMBER, hdr.as_str());
     let (x_color, x_kills, x_deaths, x_diff) = if is_net_mp {

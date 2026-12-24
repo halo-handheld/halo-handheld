@@ -37,6 +37,50 @@ pub fn fit_column(mut text: &str, width: i16, measure: impl Fn(&str) -> i16) -> 
 use Draw::*;
 use Ink::{Gold, Label, Muted, Selected};
 
+/// Single integration seam for the Warmup Arena flag carried by the roster.
+///
+/// INTEGRATION (warmup-server `ArenaRoster.warmup: bool` merge): replace the
+/// body with `ar.warmup`. Every Warmup lobby surface below keys off this one
+/// function (or the explicit `warmup` override used by layout tests).
+pub fn roster_warmup(ar: &ArenaRoster) -> bool {
+    let _ = ar;
+    false
+}
+
+/// Warmup joiners are auto-READY by the server; trust the roster mask first.
+fn warmup_local_ready(room: &Lobby, c: &Controller) -> bool {
+    room.arena_roster()
+        .map_or_else(|| room.is_ready(c.seat()), |ar| ar.is_ready(ar.local_seat as usize))
+}
+
+/// Warmup headline for the lobby roster panel (`<= 30` chars so it never clips
+/// the 290px roster panel with either the fallback or retail font).
+pub fn format_warmup_header(buf: &mut [u8; 32], count: u8, needed: u8) -> &str {
+    let mut n = 0usize;
+    let mut push = |bytes: &[u8]| {
+        for &b in bytes {
+            if n < buf.len() { buf[n] = b; n += 1; }
+        }
+    };
+    if count >= needed {
+        push(b"WARMUP - NOT SCORED");
+    } else {
+        push(b"WARMUP  [ ");
+        push(&[b'0' + count.min(9), b'/', b'0' + needed.min(9)]);
+        push(b" PLAYERS ]");
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("WARMUP")
+}
+
+/// Footer reason line shown under the roster while the arena is in Warmup.
+pub fn warmup_reason(countdown_secs: u8) -> &'static str {
+    if countdown_secs > 0 {
+        "MATCH STARTING - WARMUP ENDS"
+    } else {
+        "WARMUP: NOT SCORED, 2+ START MATCH"
+    }
+}
+
 pub(super) fn block_message(reason: Block) -> &'static str {
     block_message_for(reason, false, false)
 }
@@ -432,7 +476,7 @@ fn kick_picker(room: &Lobby, c: &Controller, net: Option<&Display>, draw: &mut i
     }
 }
 
-fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, draw: &mut impl FnMut(Draw<'_>)) {
+fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, warmup: bool, draw: &mut impl FnMut(Draw<'_>)) {
     let r = room.rules();
     let dedicated = net.is_some_and(|d| d.dedicated);
     draw_lobby_top_bar(room, net, draw);
@@ -442,6 +486,9 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
         if ar.countdown_secs > 0 {
             let mut cdbuf = [0u8; 24];
             draw(Text(30, 70, Gold, format_countdown(&mut cdbuf, ar.countdown_secs)));
+        } else if warmup {
+            let mut wbuf = [0u8; 32];
+            draw(Text(30, 70, Gold, format_warmup_header(&mut wbuf, ar.count, 2)));
         } else if ar.in_progress {
             draw(Text(30, 70, Selected, "MATCH IN PROGRESS - PRESS READY"));
         } else if ar.last_winner != u8::MAX {
@@ -476,7 +523,9 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
                 let emb = if is_me { local_emblem } else { 0 };
                 draw(Emblem(34, y + 5, emb, prof.ffa_color));
                 draw(Text(45, y, if is_me { Selected } else { Label }, name));
-                let (st, ink) = if ar.is_ready(row) {
+                let (st, ink) = if warmup && ar.is_ready(row) {
+                    ("WARMUP", Gold)
+                } else if ar.is_ready(row) {
                     ("READY", Selected)
                 } else if is_me {
                     ("YOU", Gold)
@@ -543,6 +592,8 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
     for (i, row) in rows.iter().copied().enumerate() {
         let y = row_top + i as i16 * row_step;
         let label = match row {
+            Row::Ready if warmup && warmup_local_ready(room, c) => "WARMUP",
+            Row::Ready if warmup => "JOIN WARMUP",
             Row::Ready if room.is_ready(c.seat()) => "UNREADY",
             Row::Ready => "READY",
             Row::Team => {
@@ -588,7 +639,8 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
         };
         let disabled = (row == Row::Start && ((net.is_some() && !playable) || room.can_start(c.seat()).is_err()))
             || (row == Row::Bots && c.limits().is_some_and(|m| !m.capabilities.bots))
-            || (row == Row::Ready && !room.has_guest());
+            || (row == Row::Ready && !room.has_guest())
+            || (row == Row::Ready && warmup && warmup_local_ready(room, c));
         let color = if c.focused() == row {
             draw(Focus(301, y - 2, 454, y + 16));
             Selected
@@ -630,7 +682,7 @@ fn format_score<'a>(buf: &'a mut [u8; 32], prefix: &'a str, a: u16, b: u16) -> &
     core::str::from_utf8(&buf[..n]).unwrap_or(prefix)
 }
 
-fn loading_screen(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Draw<'_>)) {
+fn loading_screen(room: &Lobby, net: Option<&Display>, warmup: bool, draw: &mut impl FnMut(Draw<'_>)) {
     let r = room.rules();
     draw(Header("LOADING MATCH"));
     draw(Panel(28, 44, 452, 73));
@@ -642,6 +694,8 @@ fn loading_screen(room: &Lobby, net: Option<&Display>, draw: &mut impl FnMut(Dra
     let arena = room.arena_roster().is_some();
     let (headline, detail) = match room.load_status() {
         Some(_) if room.load_failure().is_some() => ("CANCELLING MATCH", "RETURNING TO LOBBY"),
+        Some(st) if st.confirmed && warmup => ("ENTERING WARMUP", "NOT SCORED - MATCH AT 2+ PLAYERS"),
+        Some(st) if st.local_loaded && warmup => ("MAP LOADED", "ENTERING WARMUP"),
         Some(st) if st.confirmed && jip => ("JOINING LIVE MATCH", "SPAWNING INTO ARENA"),
         Some(st) if st.confirmed && arena => ("ALL PLAYERS READY", "STARTING MATCH"),
         Some(st) if st.confirmed => ("BOTH PLAYERS READY", "STARTING MATCH"),
@@ -806,7 +860,13 @@ fn confirm_leave(c: &Controller, dedicated: bool, draw: &mut impl FnMut(Draw<'_>
     draw(Text(66, 247, Muted, "[X] SELECT    [O] STAY"));
 }
 
-pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
+pub fn draw_frontend(menu: &MenuState, draw: impl FnMut(Draw<'_>)) {
+    draw_frontend_warmup(menu, None, draw)
+}
+
+/// Same as [`draw_frontend`] with an optional explicit Warmup override. `None`
+/// derives the flag from the live `ArenaRoster` via [`roster_warmup`].
+pub fn draw_frontend_warmup(menu: &MenuState, warmup: Option<bool>, mut draw: impl FnMut(Draw<'_>)) {
     if menu.screen == MenuScreen::DedicatedServer { return super::server::draw(menu, &mut draw); }
     if menu.screen == MenuScreen::MultiplayerHome {
         return home(menu, &mut draw);
@@ -815,8 +875,9 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
         if display.page != NetPage::Room { return browser(menu, display, &mut draw); }
     }
     let Some((state, c)) = &menu.room else { return };
+    let warmup = warmup.unwrap_or_else(|| state.arena_roster().is_some_and(|ar| roster_warmup(&ar)));
     if state.loading() {
-        return loading_screen(state, menu.network.as_ref(), &mut draw);
+        return loading_screen(state, menu.network.as_ref(), warmup, &mut draw);
     }
     let dedicated = menu.network.as_ref().is_some_and(|d| d.dedicated);
     let (hint, buttons) = match c.page() {
@@ -835,14 +896,16 @@ pub fn draw_frontend(menu: &MenuState, mut draw: impl FnMut(Draw<'_>)) {
             return;
         }
         Page::Room => {
-            room(state, c, menu.network.as_ref(), menu.emblem, &mut draw);
+            room(state, c, menu.network.as_ref(), menu.emblem, warmup, &mut draw);
             let mut vbuf = [0u8; 44];
             let mut ubuf = [0u8; 40];
             let update_notice = menu.server.browser.format_update_notice(&mut ubuf).map(|(_, s)| s);
             let reason = if let Some(vs) = state.map_vote().filter(|v| v.seconds_left > 0) {
                 format_map_vote_banner(&mut vbuf, vs)
             } else if let Some(ar) = state.arena_roster() {
-                if ar.countdown_secs > 0 {
+                if warmup {
+                    warmup_reason(ar.countdown_secs)
+                } else if ar.countdown_secs > 0 {
                     if state.can_start(Seat::Host).is_ok() { "ALL READY - STARTING SOON" }
                     else { "AUTO-STARTING - PRESS READY" }
                 } else if let Some(upd) = update_notice {
@@ -997,6 +1060,18 @@ fn browser(_menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
 #[cfg(test)]
 mod arena_tests {
     use super::*;
+
+    #[test]
+    fn warmup_header_and_reason_fit_the_roster_panel() {
+        let mut b = [0u8; 32];
+        assert_eq!(format_warmup_header(&mut b, 1, 2), "WARMUP  [ 1/2 PLAYERS ]");
+        assert_eq!(format_warmup_header(&mut b, 0, 2), "WARMUP  [ 0/2 PLAYERS ]");
+        assert_eq!(format_warmup_header(&mut b, 3, 2), "WARMUP - NOT SCORED");
+        // Roster panel is 290px wide from x=30; footer column is 308px wide.
+        assert!(8 * 23 + 30 <= 290);
+        assert!(8 * warmup_reason(0).len() <= 308 && 8 * warmup_reason(9).len() <= 308);
+        assert!(!roster_warmup(&ArenaRoster::EMPTY), "off until ArenaRoster.warmup is integrated");
+    }
 
     #[test]
     fn lobby_ready_line_tracks_actual_roster() {

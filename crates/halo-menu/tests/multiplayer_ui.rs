@@ -590,3 +590,63 @@ fn service_tag_row_edits_through_osk_and_survives_callsign_changes() {
     m.finish_text(Some(""));
     assert_eq!(m.profile.service_tag_len(), 0);
 }
+
+/// Fallback-font conservative extent (8 px/glyph) of every drawn string must stay inside
+/// the 480x272 frame and inside the panel that contains its origin.
+fn assert_text_fits(m: &MenuState, warmup: Option<bool>) -> Vec<String> {
+    use halo_menu::lobby::view::draw_frontend_warmup;
+    let mut panels = Vec::new();
+    let mut texts = Vec::new();
+    draw_frontend_warmup(m, warmup, |item| match item {
+        Draw::Panel(l, t, r, b) => panels.push((l, t, r, b)),
+        Draw::Text(x, y, _, s) => texts.push((x, y, s.to_owned())),
+        Draw::Column(x, y, w, _, s) => {
+            // Columns are truncated by the renderer; a Warmup string must not rely on that.
+            assert!(8 * s.chars().count() as i16 <= w, "column {s:?} truncates at width {w}");
+            texts.push((x, y, s.to_owned()));
+        }
+        _ => {}
+    });
+    for (x, y, s) in &texts {
+        let right = x + 8 * s.chars().count() as i16;
+        assert!(*x >= 0 && right <= 480 && *y >= 0 && y + 8 <= 272, "off-screen {s:?} at {x},{y}");
+        if let Some(&(_, _, pr, _)) = panels.iter().find(|&&(l, t, r, b)| *x >= l && *y >= t && *y < b && *x < r) {
+            assert!(right <= pr, "{s:?} clips panel edge {pr} (right {right})");
+        }
+    }
+    texts.into_iter().map(|(_, _, s)| s).collect()
+}
+
+#[test]
+fn warmup_lobby_layout_480x272_no_clipping_and_labels() {
+    use halo_net::lobby::ArenaRoster;
+    use pack_format::campaign::PlayerProfile;
+
+    let mut m = host(BOTH);
+    let mut ar = ArenaRoster { count: 1, local_seat: 0, ready_mask: 0b1, ..ArenaRoster::EMPTY };
+    ar.slots[0] = PlayerProfile::from_bytes(b"MASTER CHIEF", 0);
+    m.lobby_mut().unwrap().set_arena_roster(Some(ar));
+    tap(&mut m, 0);
+
+    // Solo warmup: `[ n/2 PLAYERS ]` headline, per-seat WARMUP status, JOIN/WARMUP ready row.
+    let t = assert_text_fits(&m, Some(true));
+    for want in ["WARMUP  [ 1/2 PLAYERS ]", "WARMUP", "WARMUP: NOT SCORED, 2+ START MATCH"] {
+        assert!(t.iter().any(|s| s == want), "missing {want:?} in {t:?}");
+    }
+    assert!(!t.iter().any(|s| s == "READY" || s == "UNREADY"), "Ready button must be hidden: {t:?}");
+
+    // Two humans + live countdown keeps the warmup footer and fits.
+    ar.count = 2;
+    ar.ready_mask = 0b11;
+    ar.slots[1] = PlayerProfile::from_bytes(b"WWWWWWWWWWWW", 1);
+    ar.countdown_secs = 25;
+    m.lobby_mut().unwrap().set_arena_roster(Some(ar));
+    tap(&mut m, 0);
+    let t = assert_text_fits(&m, Some(true));
+    assert!(t.iter().any(|s| s == "MATCH STARTING - WARMUP ENDS"), "{t:?}");
+
+    // Same roster outside Warmup still renders the classic READY surface and fits.
+    let t = assert_text_fits(&m, Some(false));
+    assert!(t.iter().any(|s| s == "READY") || t.iter().any(|s| s == "UNREADY"), "{t:?}");
+    assert!(!t.iter().any(|s| s.starts_with("WARMUP")), "{t:?}");
+}

@@ -2046,6 +2046,7 @@ unsafe fn psp_main_inner() {
                 }
             }
             MenuAction::QuickChat(idx) => {
+                warmup_send_quick_chat(&mut duel_session, idx);
                 let w_mut = &mut *world_ptr;
                 w_mut.mp_notice_kind = 10 + (idx.min(5));
                 w_mut.mp_notice_seat = w_mut.player_index as u8;
@@ -5130,6 +5131,7 @@ unsafe fn psp_main_inner() {
                 nav_target,
                 hover_world_pos,
             };
+            hud::set_warmup_hud(warmup_hud_snapshot(&duel_session, world));
             hud::draw_hud(world, &hud_ctx)
         };
         if !menu.is_open() && !trailer_hide_hud {
@@ -5665,4 +5667,49 @@ unsafe fn psp_main_inner() {
             break;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Warmup Arena client seams (ALPHA 2.1.0).
+//
+// `warmup-sim` (NetworkDuel) and `warmup-server` (play::Body chat/PhaseReset)
+// land on parallel branches. Every call into those new cross-crate APIs is
+// isolated in the two tiny helpers below so the integration commit only has to
+// flip the marked lines. Until then Warmup is simply "off" and the HUD is
+// byte-for-byte unchanged.
+// ---------------------------------------------------------------------------
+
+/// Per-frame Warmup HUD snapshot (active flag, human count, chat toast feed).
+fn warmup_hud_snapshot(duel_session: &mp_session::DuelSession, world: &World) -> hud::WarmupHud {
+    let mut out = hud::WarmupHud::OFF;
+    let mp_session::DuelSession::Playing { duel, .. } = duel_session else {
+        return out;
+    };
+    // INTEGRATION (1/3, warmup-sim): `out.active = duel.is_warmup();` (or `world.is_warmup`)
+    let _ = duel;
+    if !out.active {
+        return out;
+    }
+    out.humans = (0..halo_sim::MAX_BIPEDS.min(6))
+        .filter(|&i| world.bipeds[i].active && world.bipeds[i].is_player)
+        .count() as u8;
+    // INTEGRATION (2/3, warmup-sim): newest-last shared chat feed (3 lines max):
+    //   for t in world.chat_toasts() { out.push_toast(t.sender(), t.text()); }  // halo_sim::ChatToast, aged by the sim
+    // INTEGRATION (3/3, warmup-server): optional live countdown from roster/phase:
+    //   out.countdown_secs = <seconds until PhaseReset, 0 = idle>;
+    out
+}
+
+/// Route a pause-menu Quick Chat line into the shared Warmup chat path
+/// (`Body::ChatSend`) when the arena is in Warmup. No-op outside Warmup/net play.
+fn warmup_send_quick_chat(duel_session: &mut mp_session::DuelSession, idx: u8) {
+    let Some(text) = halo_menu::QUICK_CHAT_MESSAGES.get(idx as usize) else {
+        return;
+    };
+    let mp_session::DuelSession::Playing { duel, .. } = duel_session else {
+        return;
+    };
+    // INTEGRATION (warmup-sim/server): `if duel.is_warmup() { duel.send_chat(text); }`
+    // (server echoes the line back as `Body::Chat`, which feeds `chat_toasts()`).
+    let _ = (duel, text);
 }
