@@ -3545,3 +3545,63 @@ fn network_chat_toasts_pass_through_with_zero_wire_state() {
     }
     assert!(host.chat_toasts().is_empty());
 }
+
+#[test]
+fn guest_phase_reset_returns_warmup_replica_to_waiting_and_chat_feeds_toasts() {
+    use halo_net::lobby::{ChatText, LobbyChat};
+    use pack_format::campaign::PlayerProfile;
+    let tris = floor();
+    let mut w = World::new([0.; 3], 0.);
+    let mut guest = driver(&mut w, &tris, Seat::Guest);
+    guest.enable_dedicated_starts();
+    guest.set_warmup(true);
+    assert!(guest.is_warmup());
+    // Chat: the sender/text land in the client-local toast ring, nothing else changes.
+    let chat = ChatText::from_str("gg warmup").unwrap();
+    let msg = LobbyChat::from_profile(1, PlayerProfile::from_bytes(b"P2", 1), chat);
+    guest.receive(10, Packet { start: 77, tick: 5, body: Body::Chat(msg) });
+    assert_eq!(guest.chat_toasts().len(), 1);
+    assert_eq!(guest.chat_toasts()[0].sender(), msg.sender_str());
+    assert_eq!(guest.chat_toasts()[0].text(), msg.text_str());
+    assert!(guest.is_warmup());
+    // PhaseReset (epoch 1): warmup ends, epoch advances, replica waits for the new countdown.
+    let reset = Packet { start: 77, tick: 5, body: Body::PhaseReset { epoch: 1, live_start_tick: 300 } };
+    guest.receive(20, reset);
+    assert!(!guest.is_warmup());
+    assert_eq!(guest.warmup_epoch(), 1);
+    assert_eq!(guest.phase(), PlayPhase::Waiting);
+    assert_eq!(guest.world().tick_count, 0);
+    // Resent / stale resets are harmless.
+    guest.receive(21, reset);
+    guest.receive(22, Packet { body: Body::PhaseReset { epoch: 0, live_start_tick: 1 }, ..reset });
+    assert_eq!(guest.warmup_epoch(), 1);
+    assert_eq!(guest.phase(), PlayPhase::Waiting);
+}
+
+#[test]
+fn queue_chat_is_single_shot_warmup_only_and_rides_the_play_channel() {
+    use halo_net::lobby::ChatText;
+    let tris = floor();
+    let mut wh = World::new([0.; 3], 0.);
+    let mut wg = World::new([0.; 3], 0.);
+    let mut host = driver(&mut wh, &tris, Seat::Host);
+    let mut guest = driver(&mut wg, &tris, Seat::Guest);
+    let first = start_host(&mut host);
+    guest.receive(0, Packet { tick: 84, body: Body::Countdown, ..first });
+    emit(&mut guest, 0);
+    guest.receive(200, first);
+    assert_eq!(guest.phase(), PlayPhase::Playing);
+    let chat = ChatText::from_str("hello").unwrap();
+    assert!(!guest.queue_chat(chat), "not dedicated / not warmup");
+    guest.enable_dedicated_starts();
+    assert!(!guest.queue_chat(chat), "not warmup");
+    guest.set_warmup(true);
+    assert!(!host.queue_chat(chat), "host seat never sends chat");
+    assert!(!guest.queue_chat(ChatText::EMPTY));
+    assert!(guest.queue_chat(chat));
+    assert!(!guest.queue_chat(chat), "one line at a time");
+    let p = emit(&mut guest, 233);
+    assert_eq!(p.body, Body::ChatSend(chat));
+    assert!(matches!(emit(&mut guest, 266).body, Body::Input { .. }), "single shot");
+    assert!(guest.queue_chat(chat), "free again once sent");
+}

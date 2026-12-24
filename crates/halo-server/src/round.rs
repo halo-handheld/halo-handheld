@@ -38,16 +38,13 @@ trait WarmupSim {
 
 impl WarmupSim for Duel<'_> {
     fn warmup_enter(&mut self) {
-        // INTEGRATION(warmup-sim): `self.set_warmup(true);`
+        self.set_warmup(true);
     }
-    fn warmup_reset_for_live(&mut self, _epoch: u8, _starts: [u8; MAX_PLAYERS]) -> bool {
-        // INTEGRATION(warmup-sim): `self.reset_for_live(_epoch, _starts)`
-        true
+    fn warmup_reset_for_live(&mut self, epoch: u8, starts: [u8; MAX_PLAYERS]) -> bool {
+        self.reset_for_live(epoch, starts)
     }
     fn warmup_fresh_starts(&mut self, nonce: u32) -> [u8; MAX_PLAYERS] {
-        // INTEGRATION(warmup-sim): `self.fresh_arena_starts(nonce)` (the current
-        // `dedicated_arena_starts` only returns fresh rows at tick 0 on this base).
-        self.dedicated_arena_starts(nonce)
+        self.fresh_arena_starts(nonce)
     }
 }
 use halo_sim::multiplayer::{Duel, ShotHistory, MAX_REWIND};

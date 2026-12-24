@@ -194,6 +194,8 @@ pub struct NetworkDuel<'a> {
     /// `Packet.start` nonce retired by the last Warmup -> Live reset (`0` = none). Late snapshots
     /// still carrying it must never revive the pre-reset world.
     stale_start: u32,
+    /// Warmup chat line queued by the local player; sent once as `Body::ChatSend` (guest side).
+    pending_chat: Option<halo_net::lobby::ChatText>,
 }
 
 impl<'a> PreparedDuel<'a> {
@@ -231,6 +233,7 @@ impl<'a> PreparedDuel<'a> {
             stats: NetStats { lead_min: u8::MAX, ..NetStats::default() },
             result: None, arena_result: None, result_acked: false, last_result_tx: None,
             stale_start: 0,
+            pending_chat: None,
         }
     }
 }
@@ -295,6 +298,17 @@ impl Driver for NetworkDuel<'_> {
                 self.pending_ack = true;
                 self.contact = Some(now);
                 self.phase = PlayPhase::Countdown { remaining: COUNTDOWN_TICKS - tick };
+            }
+            // Warmup -> Live: the server announces the zero-reload reset under the OLD start nonce
+            // (accepted by the nonce gate above). Resends of an applied epoch are no-ops, and the
+            // new `ArenaCountdown` nonce is then accepted from `Waiting`.
+            (Seat::Guest, _, Body::PhaseReset { epoch, .. }) if self.dedicated => {
+                self.begin_live_reset(epoch);
+            }
+            // Shared Warmup chat broadcast: purely client-local toast, no sim state.
+            (Seat::Guest, _, Body::Chat(msg)) => {
+                self.duel.world.push_chat_toast(msg.sender_str(), msg.text_str());
+                self.contact = Some(now);
             }
             (Seat::Guest, PlayPhase::Countdown { .. }, Body::Pong) if self.dedicated => {
                 self.timing.echo(tick, now);
@@ -598,6 +612,15 @@ impl Driver for NetworkDuel<'_> {
                 || local.jump
                 || local.reload
                 || local.use_action;
+            // One queued Warmup chat line rides the play channel in place of this tick's input
+            // bundle (inputs are 3x redundant, so one skipped datagram costs nothing).
+            if let Some(chat) = self.pending_chat.take() {
+                return Ok(Some(Packet {
+                    start: self.start,
+                    tick: self.next_input.wrapping_sub(1),
+                    body: Body::ChatSend(chat),
+                }));
+            }
             if self.pending_pong.is_some() {
                 if !has_action || self.pong_defer >= 3 {
                     self.pong_defer = 0;
@@ -680,6 +703,20 @@ impl NetworkDuel<'_> {
         true
     }
 
+    /// Queue one Warmup/arena chat line for the dedicated server (`Body::ChatSend`). The server
+    /// echoes it back as `Body::Chat` for everyone, which feeds [`Self::chat_toasts`]. Returns
+    /// `false` (nothing queued) for non-dedicated play, an unfinished previous line, or when the
+    /// round is not in Warmup. Single-shot: a lost datagram drops the line (the server also
+    /// rate-limits each client to one line per 2 s).
+    pub fn queue_chat(&mut self, text: halo_net::lobby::ChatText) -> bool {
+        if self.ticket.seat != Seat::Guest || !self.dedicated || !self.is_warmup()
+            || self.pending_chat.is_some() || !text.valid() || text.len == 0 {
+            return false;
+        }
+        self.pending_chat = Some(text);
+        true
+    }
+
     #[cfg(test)]
     pub(super) fn world_mut_for_test(&mut self) -> &mut World { self.duel.world }
 
@@ -711,6 +748,7 @@ impl NetworkDuel<'_> {
         self.last_result_tx = None;
         self.motions = core::array::from_fn(|_| motion::Motion::default());
         self.pending_pong = None;
+        self.pending_chat = None;
         self.pong_defer = 0;
         self.last_arena_event_seq = 0;
         self.lead_check = 0;

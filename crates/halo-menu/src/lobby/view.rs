@@ -43,8 +43,7 @@ use Ink::{Gold, Label, Muted, Selected};
 /// body with `ar.warmup`. Every Warmup lobby surface below keys off this one
 /// function (or the explicit `warmup` override used by layout tests).
 pub fn roster_warmup(ar: &ArenaRoster) -> bool {
-    let _ = ar;
-    false
+    ar.warmup
 }
 
 /// Warmup joiners are auto-READY by the server; trust the roster mask first.
@@ -1070,7 +1069,8 @@ mod arena_tests {
         // Roster panel is 290px wide from x=30; footer column is 308px wide.
         assert!(8 * 23 + 30 <= 290);
         assert!(8 * warmup_reason(0).len() <= 308 && 8 * warmup_reason(9).len() <= 308);
-        assert!(!roster_warmup(&ArenaRoster::EMPTY), "off until ArenaRoster.warmup is integrated");
+        assert!(!roster_warmup(&ArenaRoster::EMPTY));
+        assert!(roster_warmup(&ArenaRoster { warmup: true, ..ArenaRoster::EMPTY }));
     }
 
     #[test]
