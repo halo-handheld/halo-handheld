@@ -1472,7 +1472,11 @@ unsafe fn psp_main_inner() {
     //    28 KB permanent FX (shields, glow, soft contact shadow, blast/blood decals, sun corona)
     //   224 KB active FP weapon staging (100% of active 256x256 hands + gun + AR digits + muzzle flash via GE DMA!)
     //   976 KB dynamic mission slab (prioritized live SharedAssets + BSP textures; 0 leak across reloads!)
-    let vram = get_vram_allocator().unwrap();
+    let Ok(vram) = get_vram_allocator() else {
+        trace_step("VRAM_ALLOC_IN_USE");
+        sys::sceKernelExitGame();
+        return;
+    };
     let fbp0 = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm5650);
     let fbp1 = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm5650);
     let zbp = vram.alloc_texture_pixels(BUF_WIDTH, SCREEN_HEIGHT, TexturePixelFormat::Psm4444);
@@ -2353,14 +2357,13 @@ unsafe fn psp_main_inner() {
                         halo_net::lobby::Map::Damnation => 3200 * 1024,
                     };
                     let prop_slab_opt = prop_renderer::ensure_duel_prop_slab(prop_need);
-                    if drained && !shared_buf_ptr.is_null() && prop_slab_opt.is_some() {
+                    if let (true, Some(prop_slab)) = (drained && !shared_buf_ptr.is_null(), prop_slab_opt) {
                         streamer.reset_for_mission(m.code, 0, 0);
                         shared_ptr = ptr::null();
                         shared_len = 0;
                         shared_assets.reload_into_slab(ptr::null_mut(), 0, mission_vram_ptr, 0, fp_pack_ok);
                         let bsp_slab = boot_mem.section_slot_a.as_mut_slice();
                         let shared_slab = core::slice::from_raw_parts_mut(shared_buf_ptr, SHARED_PACK_CAP);
-                        let prop_slab = prop_slab_opt.unwrap();
                         duel_session = mp_session::DuelSession::Loading(mp_session::StagedLoader::new(
                             ticket, bsp_slab, shared_slab, prop_slab,
                         ));
@@ -2380,8 +2383,10 @@ unsafe fn psp_main_inner() {
                 } else {
                     let step_res = match &mut duel_session {
                         mp_session::DuelSession::Loading(loader) => {
-                            let room = menu.lobby_mut().unwrap();
-                            loader.step(room, &mut *world_ptr, now_ms)
+                            match menu.lobby_mut() {
+                                Some(room) => loader.step(room, &mut *world_ptr, now_ms),
+                                None => mp_session::LoaderStep::Aborted,
+                            }
                         }
                         _ => mp_session::LoaderStep::Pending,
                     };
@@ -2392,8 +2397,13 @@ unsafe fn psp_main_inner() {
                             prop_renderer::release_owned_prop_slab();
                             mark!("MP LOAD_ABORT");
                         }
-                        mp_session::LoaderStep::Ready { prepared, bsp_len, shared_len: sh_n, prop_len } => {
-                            let ticket = duel_session.active_ticket().unwrap();
+                        mp_session::LoaderStep::Ready { prepared, bsp_len, shared_len: sh_n, prop_len } => 'ready: {
+                            let Some(ticket) = duel_session.active_ticket() else {
+                                duel_session = mp_session::DuelSession::Idle;
+                                prop_renderer::release_owned_prop_slab();
+                                mark!("MP LOAD_NO_TICKET");
+                                break 'ready;
+                            };
                             let m = mission_by_id(ticket.rules.map as u8);
                             let mut dir_buf = [0u8; paths::PATH_BUF_LEN];
                             let dir = paths::app_dir_str(&["packs/", m.code], &mut dir_buf);
@@ -2458,8 +2468,10 @@ unsafe fn psp_main_inner() {
                 }
             }
             // Transition into active 1v1 gameplay once BOTH peers confirm load completion.
-            if matches!(duel_session, mp_session::DuelSession::WaitingConfirm { .. }) {
-                let ticket = duel_session.active_ticket().unwrap();
+            if let Some(ticket) = duel_session
+                .active_ticket()
+                .filter(|_| matches!(duel_session, mp_session::DuelSession::WaitingConfirm { .. }))
+            {
                 let confirmed = menu.screen == MenuScreen::AdHocLobby
                     && menu.lobby().is_some_and(|r| {
                         r.load_failure().is_none()

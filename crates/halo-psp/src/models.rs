@@ -3959,7 +3959,7 @@ impl SharedAssets {
             }
             let Some(fk) = far_idx else { break };
             let bi = vis_bips[fk].0;
-            let m = resolve_bip_model(world.bipeds[bi].model_id).unwrap();
+            let Some(m) = resolve_bip_model(world.bipeds[bi].model_id) else { break };
             vis_bips[fk].2 = 1;
             char_planned_tris = char_planned_tris.saturating_sub(m.total_triangles.saturating_sub(m.lod1_triangles));
             if bi < 32 {
