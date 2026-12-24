@@ -82,6 +82,30 @@ fn mp_seat_name(bi: usize, is_net_mp: bool, player_index: usize, name_id: u8) ->
         }
     }
 }
+
+/// Service tag (`A-Z0-9`, <= 4 chars) of a networked human seat; empty for bots / offline seats.
+fn mp_seat_tag(bi: usize, is_net_mp: bool, player_index: usize) -> &'static str {
+    unsafe {
+        let count = *core::ptr::addr_of!(ARENA_PLAYER_COUNT);
+        if is_net_mp && bi < count {
+            (*core::ptr::addr_of!(ARENA_PROFILES))[bi].service_tag_str()
+        } else if bi == player_index {
+            (*core::ptr::addr_of!(LOCAL_PROFILE)).service_tag_str()
+        } else {
+            ""
+        }
+    }
+}
+
+/// Compact `NAME [TAG]` label; falls back to the bare name when the tag is empty.
+fn tagged_label<'a>(buf: &'a mut StackBuf<28>, name: &'a str, tag: &str) -> &'a str {
+    if tag.is_empty() {
+        return name;
+    }
+    buf.clear();
+    let _ = write!(buf, "{} [{}]", name, tag);
+    buf.as_str()
+}
 use psp::sys::{self, BlendFactor, BlendOp, GuState};
 
 // Classic Halo CE ABGR (`0xAABBGGRR`) visor palette
@@ -950,6 +974,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     } else {
                         MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()]
                     };
+                    let hover_tag = if is_net_mp && hi < 6 && world.reticle_hover_friendly {
+                        mp_seat_tag(hi, true, world.player_index)
+                    } else {
+                        ""
+                    };
+                    let mut hover_buf = StackBuf::<28>::new();
+                    let hover_name = tagged_label(&mut hover_buf, hover_name, hover_tag);
                     let tw = ((measure_text(hover_name, false) as i32 * 78) / 100) as i16;
                     let nx = ((sx as i16) - tw / 2).clamp(8, 472 - tw.max(1));
                     let ny = ((sy as i16) - 10).clamp(24, 242);
@@ -1919,7 +1950,9 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
         }
 
         draw_text_hud_compact(x_place, y, row_col, pbuf.as_str());
-        draw_text_hud_compact(x_name, y, row_col, pname);
+        let mut lbuf = StackBuf::<28>::new();
+        let plabel = tagged_label(&mut lbuf, pname, mp_seat_tag(bi, is_net_mp, world.player_index));
+        draw_text_hud_compact(x_name, y, row_col, plabel);
         draw_text_hud_compact(x_score, y, row_col, sbuf.as_str());
     }
 }
@@ -2092,7 +2125,9 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let pname = mp_seat_name(bi, is_ad_hoc_duel, world.player_index, b.name_id);
         let cidx = (b.armor_color as usize) % MP_COLOR_COUNT;
         let tname = MP_COLOR_NAMES[cidx];
-        draw_text_hud_compact(59, y, tcol, pname);
+        let mut lbuf = StackBuf::<28>::new();
+        let plabel = tagged_label(&mut lbuf, pname, mp_seat_tag(bi, is_ad_hoc_duel, world.player_index));
+        draw_text_hud_compact(59, y, tcol, plabel);
         draw_text_hud_compact(x_color, y, MP_COLOR_ABGR[cidx], tname);
         let mut kb = StackBuf::<8>::new();
         let _ = write!(kb, "{}", b.kills);

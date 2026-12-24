@@ -2,11 +2,12 @@
 use crate::{MenuSfx, MenuState};
 use halo_net::lobby::{ChatText, LOBBY_CHAT_MAX_LEN};
 use halo_net::relay::parse_ipv4;
-use pack_format::campaign::{PlayerProfile, PROFILE_NAME_MAX};
+use pack_format::campaign::{PlayerProfile, PROFILE_NAME_MAX, SERVICE_TAG_MAX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextField {
     PlayerName,
+    ServiceTag,
     ServerIp,
     ServerPort,
     LobbyChat,
@@ -16,6 +17,7 @@ impl TextField {
     pub const fn limit(self) -> usize {
         match self {
             Self::PlayerName => PROFILE_NAME_MAX,
+            Self::ServiceTag => SERVICE_TAG_MAX,
             Self::ServerIp => 15,
             Self::ServerPort => 5,
             Self::LobbyChat => LOBBY_CHAT_MAX_LEN,
@@ -27,6 +29,7 @@ impl TextField {
         let cfg = &menu.server.endpoint;
         match self {
             Self::PlayerName => menu.profile.as_str(),
+            Self::ServiceTag => menu.profile.service_tag_str(),
             Self::ServerPort => decimal(cfg.port, buf),
             Self::ServerIp => ipv4(cfg.ip, buf),
             Self::LobbyChat => "",
@@ -91,7 +94,8 @@ impl MenuState {
                     let next = PlayerProfile::from_bytes(s.as_bytes(), self.profile.ffa_color)
                         .with_helmet(self.profile.helmet)
                         .with_visor(self.profile.visor_color)
-                        .with_armor(self.profile.armor);
+                        .with_armor(self.profile.armor)
+                        .with_service_tag(&self.profile.service_tag);
                     if next.as_str() != self.profile.as_str() {
                         self.set_profile(next);
                         self.profile_dirty = true;
@@ -100,6 +104,19 @@ impl MenuState {
                     return;
                 }
                 "USE A-Z  0-9  ACCENTS  CJK (12B MAX)"
+            }
+            TextField::ServiceTag => {
+                let t = s.trim_matches(' ');
+                if t.len() <= SERVICE_TAG_MAX && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    let next = self.profile.with_service_tag(t.as_bytes());
+                    if next.service_tag != self.profile.service_tag {
+                        self.set_profile(next);
+                        self.profile_dirty = true;
+                        self.set_status(if t.is_empty() { "SERVICE TAG CLEARED" } else { "SERVICE TAG SAVED" });
+                    }
+                    return;
+                }
+                "USE A-Z  0-9  (4 MAX)"
             }
             TextField::ServerIp => {
                 if let Some(ip) = parse_ipv4(s).filter(|ip| {

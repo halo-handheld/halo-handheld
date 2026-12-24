@@ -48,7 +48,7 @@ pub enum ProfilePage { Options, Stats, Armor }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileField {
-    Callsign, Primary, Helmet, Visor, Emblem, LeftPad, RightPad, Chest,
+    Callsign, ServiceTag, Primary, Helmet, Visor, Emblem, LeftPad, RightPad, Chest,
     Secondary, Detail, Stats, Save, Customize,
 }
 
@@ -56,7 +56,7 @@ impl ProfilePage {
     pub fn fields(self) -> &'static [ProfileField] {
         use ProfileField::*;
         match self {
-            Self::Options => &[Callsign, Stats, Customize],
+            Self::Options => &[Callsign, ServiceTag, Stats, Customize],
             Self::Stats => &[],
             Self::Armor if pack_format::campaign::CUSTOM_CHESTS_ENABLED =>
                 &[Primary, Helmet, Visor, Emblem, LeftPad, RightPad, Chest, Secondary, Detail, Save],
@@ -657,7 +657,7 @@ impl MenuState {
                 } else if back || (confirm && field == Some(Save)) {
                     if self.profile_page == ProfilePage::Armor {
                         self.profile_page = ProfilePage::Options;
-                        self.cursor = 2;
+                        self.cursor = ProfilePage::Options.fields().len() - 1; // Customize
                         self.set_status("");
                     } else {
                         self.screen = MenuScreen::MultiplayerHome;
@@ -678,6 +678,18 @@ impl MenuState {
                         Callsign if confirm => {
                             self.request_text(TextField::PlayerName);
                         }
+                        ServiceTag if confirm => {
+                            self.request_text(TextField::ServiceTag);
+                        }
+                        ServiceTag if (pressed & btn::TRIANGLE) != 0 => {
+                            if self.profile.service_tag_len() != 0 {
+                                let next = self.profile.with_service_tag(b"");
+                                self.set_profile(next);
+                                self.profile_dirty = true;
+                                self.set_status("SERVICE TAG CLEARED");
+                            }
+                            self.last_sfx = MenuSfx::Cursor;
+                        }
                         Callsign if (pressed & btn::TRIANGLE) != 0 => {
                             let cur = self.profile.as_str();
                             let pi = PROFILE_NAME_PRESETS
@@ -690,7 +702,8 @@ impl MenuState {
                             )
                             .with_helmet(self.profile.helmet)
                             .with_visor(self.profile.visor_color)
-                            .with_armor(self.profile.armor);
+                            .with_armor(self.profile.armor)
+                            .with_service_tag(&self.profile.service_tag);
                             self.set_profile(next);
                             self.profile_dirty = true;
                             self.set_status("PRESET NAME APPLIED");
@@ -1351,15 +1364,16 @@ mod phase9_menu_tests {
     fn player_profile_stats_row_replaces_square_shortcut() {
         let mut cfg = ControlsConfig::default_config();
         let mut m = MenuState::new(MenuScreen::PlayerProfile, 0xFFFF, false);
-        assert_eq!(m.row_count(), 3);
+        assert_eq!(m.row_count(), 4);
         tap(&mut m, &mut cfg, btn::SQUARE, false);
         assert_eq!(m.profile_page, ProfilePage::Options);
         tap(&mut m, &mut cfg, btn::DOWN, false);
         for exit in [btn::CROSS, btn::CIRCLE] {
+        tap(&mut m, &mut cfg, btn::DOWN, false); // skip SERVICE TAG
             tap(&mut m, &mut cfg, btn::CROSS, false);
             assert_eq!(m.profile_page, ProfilePage::Stats);
             tap(&mut m, &mut cfg, btn::DOWN, false);
-            assert_eq!(m.cursor, 1);
+            assert_eq!(m.cursor, 2);
             tap(&mut m, &mut cfg, exit, false);
             assert_eq!(m.profile_page, ProfilePage::Options);
         }
@@ -1369,7 +1383,7 @@ mod phase9_menu_tests {
         assert_eq!(m.cursor, 0);
         tap(&mut m, &mut cfg, btn::UP, false);
         tap(&mut m, &mut cfg, btn::CROSS, false);
-        assert_eq!((m.profile_page, m.cursor), (ProfilePage::Options, 2));
+        assert_eq!((m.profile_page, m.cursor), (ProfilePage::Options, 3));
         tap(&mut m, &mut cfg, btn::CIRCLE, false);
         assert_eq!(m.screen, MenuScreen::MultiplayerHome);
         assert_eq!(m.cursor, 4);

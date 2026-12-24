@@ -165,11 +165,21 @@ fn push_utf8_prefix(dst: &mut [u8], n: &mut usize, src: &str, max_bytes: usize) 
     }
 }
 
-fn format_host_label<'a>(buf: &'a mut [u8; 24], name: &str) -> &'a str {
+fn format_host_label<'a>(buf: &'a mut [u8; 32], name: &str, tag: &str) -> &'a str {
     let mut n = 0usize;
     push_utf8_prefix(buf, &mut n, name, 12);
-    push_utf8_prefix(buf, &mut n, " (HOST)", 24);
+    push_service_tag(buf, &mut n, tag);
+    push_utf8_prefix(buf, &mut n, " (HOST)", 32);
     core::str::from_utf8(&buf[..n]).unwrap_or("SPARTAN (HOST)")
+}
+
+/// Append ` [TAG]` (compact Reach / Halo 3 service tag) when `tag` is non-empty.
+fn push_service_tag(dst: &mut [u8], n: &mut usize, tag: &str) {
+    if !tag.is_empty() {
+        push_utf8_prefix(dst, n, " [", 32);
+        push_utf8_prefix(dst, n, tag, 32);
+        push_utf8_prefix(dst, n, "]", 32);
+    }
 }
 
 fn format_winner_label<'a>(buf: &'a mut [u8; 20], name: &str) -> &'a str {
@@ -179,10 +189,14 @@ fn format_winner_label<'a>(buf: &'a mut [u8; 20], name: &str) -> &'a str {
     core::str::from_utf8(&buf[..n]).unwrap_or("WON")
 }
 
-fn format_team_name<'a>(buf: &'a mut [u8; 20], name: &'a str, team: u8) -> &'a str {
+/// Roster label: optional `[R] `/`[B] ` team prefix, callsign, then ` [TAG]` when a service tag is set.
+fn format_tagged_name<'a>(buf: &'a mut [u8; 32], team: Option<u8>, name: &'a str, tag: &str) -> &'a str {
     let mut n = 0usize;
-    push_utf8_prefix(buf, &mut n, if team == 0 { "[R] " } else { "[B] " }, 20);
-    push_utf8_prefix(buf, &mut n, name, 20);
+    if let Some(t) = team {
+        push_utf8_prefix(buf, &mut n, if t == 0 { "[R] " } else { "[B] " }, 32);
+    }
+    push_utf8_prefix(buf, &mut n, name, 32);
+    push_service_tag(buf, &mut n, tag);
     core::str::from_utf8(&buf[..n]).unwrap_or(name)
 }
 
@@ -451,12 +465,13 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
             let y = 86 + (row as i16) * 14;
             if row < ar.count as usize {
                 let prof = ar.slots[row];
-                let mut tbuf = [0u8; 20];
-                let name = if r.mode.is_team() {
-                    format_team_name(&mut tbuf, prof.as_str(), ar.team(row))
-                } else {
-                    prof.as_str()
-                };
+                let mut tbuf = [0u8; 32];
+                let name = format_tagged_name(
+                    &mut tbuf,
+                    r.mode.is_team().then(|| ar.team(row)),
+                    prof.as_str(),
+                    prof.service_tag_str(),
+                );
                 let is_me = row == ar.local_seat as usize;
                 let emb = if is_me { local_emblem } else { 0 };
                 draw(Emblem(34, y + 5, emb, prof.ffa_color));
@@ -477,18 +492,21 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, d
     } else {
         draw(Text(30, 70, Ink::Header, "PLAYERS"));
         let host_prof = room.profile(Seat::Host);
-        let mut hbuf = [0u8; 24];
-        let host_label = format_host_label(&mut hbuf, host_prof.as_str());
+        let mut hbuf = [0u8; 32];
+        let host_label = format_host_label(&mut hbuf, host_prof.as_str(), host_prof.service_tag_str());
+        let mut htbuf = [0u8; 32];
+        let host_tagged = format_tagged_name(&mut htbuf, None, host_prof.as_str(), host_prof.service_tag_str());
         let host_emb = if c.seat() == Seat::Host { local_emblem } else { 0 };
         draw(Emblem(34, 94, host_emb, host_prof.ffa_color));
-        draw(Text(45, 89, Label, if dedicated {host_prof.as_str()} else {host_label}));
+        draw(Text(45, 89, Label, if dedicated {host_tagged} else {host_label}));
         draw(Text(224, 89, Selected, if room.is_ready(Seat::Host) { "READY" } else if c.seat() == Seat::Host { "YOU" } else { "WAITING" }));
 
         if room.has_guest() {
             let guest_prof = room.profile(Seat::Guest);
             let guest_emb = if c.seat() == Seat::Guest { local_emblem } else { 0 };
             draw(Emblem(34, 112, guest_emb, guest_prof.ffa_color));
-            draw(Text(45, 107, Label, guest_prof.as_str()));
+            let mut gtbuf = [0u8; 32];
+            draw(Text(45, 107, Label, format_tagged_name(&mut gtbuf, None, guest_prof.as_str(), guest_prof.service_tag_str())));
             let guest_status = if room.is_ready(Seat::Guest) {
                 "READY"
             } else if c.seat() == Seat::Guest {
@@ -691,12 +709,9 @@ fn carnage(menu: &MenuState, room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
         let pname = roster_opt
             .as_ref()
             .map_or("PLAYER", |ar| ar.slots[seat].as_str());
-        let mut tnbuf = [0u8; 20];
-        let shown_name = if team_mode {
-            format_team_name(&mut tnbuf, pname, st.team(seat))
-        } else {
-            pname
-        };
+        let ptag = roster_opt.as_ref().map_or("", |ar| ar.slots[seat].service_tag_str());
+        let mut tnbuf = [0u8; 32];
+        let shown_name = format_tagged_name(&mut tnbuf, team_mode.then(|| st.team(seat)), pname, ptag);
         draw(Column(48, y, 130, if is_me { Selected } else { Label }, shown_name));
         let award = super::accolade_label(st.accolades[seat]);
         if !award.is_empty() {
@@ -1043,6 +1058,48 @@ mod arena_tests {
         room.set_arena_roster(Some(ar));
         assert!(has(&menu, "TEAM   < BLUE >"));
         assert!(!has(&menu, "BALANCE TEAMS TO START"));
+    }
+
+    #[test]
+    fn service_tag_labels_are_compact_and_fall_back_when_empty() {
+        let mut b = [0u8; 32];
+        assert_eq!(format_tagged_name(&mut b, None, "ALEX", ""), "ALEX");
+        assert_eq!(format_tagged_name(&mut b, None, "ALEX", "117"), "ALEX [117]");
+        assert_eq!(format_tagged_name(&mut b, Some(0), "ALEX", "S06"), "[R] ALEX [S06]");
+        assert_eq!(format_tagged_name(&mut b, Some(1), "ALEX", ""), "[B] ALEX");
+        // Worst case (12-byte name + 4-char tag + team prefix) fits the 32-byte buffer untruncated.
+        assert_eq!(format_tagged_name(&mut b, Some(1), "MASTER CHIEF", "ABCD"), "[B] MASTER CHIEF [ABCD]");
+        assert_eq!(format_host_label(&mut b, "ALEX", "DOC"), "ALEX [DOC] (HOST)");
+        assert_eq!(format_host_label(&mut b, "ALEX", ""), "ALEX (HOST)");
+    }
+
+    #[test]
+    fn arena_lobby_rows_show_service_tags() {
+        use pack_format::InputTick;
+        let mut menu = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+        let mut disp = Display::new(Seat::Guest, true);
+        disp.page = NetPage::Room;
+        disp.dedicated = true;
+        menu.network = Some(disp);
+        let mut room = Lobby::new();
+        room.set_guest_present(true);
+        let mut ar = ArenaRoster { count: 2, local_seat: 0, ..ArenaRoster::EMPTY };
+        ar.slots[0] = pack_format::campaign::PlayerProfile::from_bytes(b"ALEX", 0).with_service_tag(b"117");
+        ar.slots[1] = pack_format::campaign::PlayerProfile::from_bytes(b"BOB", 1);
+        room.set_arena_roster(Some(ar));
+        let c = Controller::new(Seat::Guest, InputTick::default());
+        menu.room = Some((room, c));
+        let mut texts = [false; 3];
+        draw_frontend(&menu, |cmd| {
+            if let Draw::Text(x, _, _, s) = cmd {
+                if x == 45 {
+                    texts[0] |= s == "ALEX [117]";
+                    texts[1] |= s == "BOB";
+                    texts[2] |= s.contains("[]") || s.contains("BOB [");
+                }
+            }
+        });
+        assert_eq!(texts, [true, true, false]);
     }
 
     #[test]

@@ -429,10 +429,11 @@ pub unsafe fn draw_menu(
                 use pack_format::campaign::{CHESTS, SHOULDERS};
                 draw_halo_panel(16, 46, 290, 236);
                 let name = menu.profile.as_str();
+                let tag = menu.profile.service_tag_str();
                 let a = menu.profile.armor;
                 let accent = |id: u8| if id == 0 { "MATCH" } else { MP_COLOR_NAMES[(id - 1) as usize % MP_COLOR_COUNT] };
                 let (top, step) = if options {
-                    (72, 40)
+                    (72, 32)
                 } else if menu.row_count() > 9 {
                     (54, 16) // Leave room for status text when chest accessories are enabled.
                 } else {
@@ -443,6 +444,7 @@ pub unsafe fn draw_menu(
                 for (row, &field) in menu.profile_page.fields().iter().enumerate() {
                     let (label, value) = match field {
                         Callsign => ("CALLSIGN", name),
+                        ServiceTag => ("SERVICE TAG", if tag.is_empty() { "NONE" } else { tag }),
                         Stats => ("PLAYER STATS", ""),
                         Customize => ("CUSTOMIZE ARMOR", ""),
                         Primary => ("PRIMARY", MP_COLOR_NAMES[cidx]),
@@ -497,8 +499,14 @@ pub unsafe fn draw_menu(
                 // Emblem badge tucked cleanly in top-right corner of preview stage
                 draw_profile_emblem(446, 80, 10, eidx as u8, armor_abgr);
                 end_2d();
-                let pw = measure_text(name, false);
-                draw_text_small(382 - pw / 2, 188, COL_HALO_SEL_TEXT, name);
+                let mut nbuf = StackBuf::<24>::new();
+                if tag.is_empty() {
+                    let _ = write!(nbuf, "{}", name);
+                } else {
+                    let _ = write!(nbuf, "{} [{}]", name, tag);
+                }
+                let pw = measure_text(nbuf.as_str(), false);
+                draw_text_small((382 - pw / 2).max(304), 188, COL_HALO_SEL_TEXT, nbuf.as_str());
                 let mut abuf = StackBuf::<36>::new();
                 let _ = write!(abuf, "{} / {}", PROFILE_HELMET_NAMES[hidx], VISOR_COLOR_NAMES[vidx]);
                 let aw = measure_text(abuf.as_str(), false);
@@ -510,6 +518,7 @@ pub unsafe fn draw_menu(
 
                 let footer = match menu.profile_page.fields()[menu.cursor] {
                     Callsign => "[X] EDIT CALLSIGN   [TRI] PRESET   [O] BACK",
+                    ServiceTag => "[X] EDIT TAG   [TRI] CLEAR   [O] BACK",
                     Stats | Customize | Save => "[X] SELECT   [O] BACK",
                     _ => "[LEFT/RIGHT] CHANGE   [O] BACK",
                 };

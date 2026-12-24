@@ -31,6 +31,11 @@ unsafe fn open(field: TextField, menu: &MenuState) -> i32 {
             SceUtilityOskInputLanguage::Default,
             SceUtilityOskInputType::All,
         ),
+        TextField::ServiceTag => (
+            "Service tag (4 max)",
+            SceUtilityOskInputLanguage::English,
+            SceUtilityOskInputType::All,
+        ),
         // The digit-only keyboard has no period key.
         TextField::ServerIp => (
             "Server IP (IPv4)",

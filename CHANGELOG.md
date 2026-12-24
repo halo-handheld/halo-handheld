@@ -16,6 +16,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ### Bug fixes:
 
 ### New features:
+- Added Reach / Halo 3-style **4-character Service Tags** (e.g. `117`, `S06`, `DOC`): edit under Player Options → SERVICE TAG (on-screen keyboard), saved in `PROFILE.BIN` (v3, older saves still load), and shown as `[TAG]` next to names in lobby rosters, the scoreboard and over teammates in-game. New `PlayerProfile::to_wire_tagged`/`from_wire_tagged` (21 B) helpers; network integration lands with the ALPHA 2.1.0 `SIMULATION_REVISION` bump.
 
 ### Improvements:
 

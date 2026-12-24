@@ -191,7 +191,7 @@ fn multiplayer_ui_player_profile_all_three_maps_and_lobby_names_layout() {
     assert_eq!(m.profile.armor, armor);
     assert_eq!(m.mp_config.player_armor, armor);
     tap(&mut m, CIRCLE);
-    assert_eq!(m.cursor, 2);
+    assert_eq!(m.cursor, 3);
 
     // The keyboard owns all buttons until it returns a value or cancels.
     m.profile_dirty = false;
@@ -533,4 +533,59 @@ fn multilingual_player_names_and_lobby_chat_layout() {
     assert_eq!(queued.as_str(), "¡VAMOS! 가자!");
     check_layout(&lobby, None);
     if let Some(bytes) = &ui { check_layout(&lobby, Some(bytes)); }
+}
+
+#[test]
+fn service_tag_row_edits_through_osk_and_survives_callsign_changes() {
+    use halo_menu::ProfilePage;
+    let mut m = MenuState::new(MenuScreen::PlayerProfile, BOTH, false);
+    assert_eq!(m.profile_page, ProfilePage::Options);
+    assert_eq!(m.row_count(), 4);
+    assert_eq!(m.profile.service_tag_len(), 0);
+
+    // Row 1 = SERVICE TAG opens the OSK pre-filled with the current (empty) tag.
+    tap(&mut m, DOWN);
+    tap(&mut m, CROSS);
+    assert_eq!(m.text_request(), Some(TextField::ServiceTag));
+    assert_eq!(TextField::ServiceTag.limit(), 4);
+    assert_eq!(TextField::ServiceTag.value(&m, &mut [0; 15]), "");
+
+    // Invalid input is rejected without touching the profile.
+    m.finish_text(Some("AB-C"));
+    assert_eq!(m.profile.service_tag_len(), 0);
+    assert!(!m.profile_dirty);
+    tap(&mut m, CROSS);
+    m.finish_text(Some("ABCDE"));
+    assert_eq!(m.profile.service_tag_len(), 0);
+
+    // Lowercase / padded input is sanitized to uppercase.
+    tap(&mut m, CROSS);
+    m.finish_text(Some(" s06 "));
+    assert_eq!(m.profile.service_tag_str(), "S06");
+    assert!(m.profile_dirty);
+    assert_eq!(m.status_str(), "SERVICE TAG SAVED");
+
+    // Callsign edits and presets keep the tag.
+    tap(&mut m, UP);
+    tap(&mut m, CROSS);
+    assert_eq!(m.text_request(), Some(TextField::PlayerName));
+    m.finish_text(Some("NOBLE SIX"));
+    assert_eq!((m.profile.as_str(), m.profile.service_tag_str()), ("NOBLE SIX", "S06"));
+    tap(&mut m, TRIANGLE);
+    assert_eq!(m.profile.service_tag_str(), "S06");
+
+    // OSK reopens with the saved tag; TRIANGLE clears it; cancel leaves it alone.
+    tap(&mut m, DOWN);
+    tap(&mut m, CROSS);
+    assert_eq!(TextField::ServiceTag.value(&m, &mut [0; 15]), "S06");
+    m.finish_text(None);
+    assert_eq!(m.profile.service_tag_str(), "S06");
+    tap(&mut m, TRIANGLE);
+    assert_eq!(m.profile.service_tag_len(), 0);
+    assert_eq!(m.status_str(), "SERVICE TAG CLEARED");
+    // An empty submission also clears.
+    m.set_profile(m.profile.with_service_tag(b"117"));
+    tap(&mut m, CROSS);
+    m.finish_text(Some(""));
+    assert_eq!(m.profile.service_tag_len(), 0);
 }
