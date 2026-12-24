@@ -100,14 +100,17 @@ jobs:
     name: Build halo-cook (${{ matrix.label }})
     needs: verify-and-test
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             label: linux-x64
             bin: halo-cook
             out: halo-cook-linux-x64
-          - os: macos-latest
+          - os: ubuntu-latest
             label: macos-arm64
+            target: aarch64-apple-darwin
+            cross_macos: true
             bin: halo-cook
             out: halo-cook-macos-arm64
           - os: windows-latest
@@ -122,6 +125,24 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-01
+          targets: ${{ matrix.target }}
+      - name: Set up Zig (for macOS arm64 cross-compile on Linux)
+        if: matrix.cross_macos == true
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.14.1"
+      - name: Install cargo-zigbuild & rcodesign
+        if: matrix.cross_macos == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cross-tools"
+          curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" \
+            | tar -xJ -C "$RUNNER_TEMP/cross-tools"
+          curl -fsSL "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/cross-tools"
+          install -m 0755 "$(find "$RUNNER_TEMP/cross-tools" -name cargo-zigbuild -type f | head -n 1)" "$HOME/.cargo/bin/cargo-zigbuild"
+          install -m 0755 "$(find "$RUNNER_TEMP/cross-tools" -name rcodesign -type f | head -n 1)" "$HOME/.cargo/bin/rcodesign"
       - name: Build isolated halo-cook (zero rust-psp dependency)
         shell: bash
         run: |
@@ -144,8 +165,15 @@ jobs:
           pack-format = { path = "crates/pack-format" }
           halo-tags = { path = "crates/halo-tags" }
           EOF
-          cargo build --release --manifest-path cook-ws/Cargo.toml -p halo-cook
-          cp "cook-ws/target/release/${{ matrix.bin }}" "cook-artifacts/${{ matrix.out }}"
+          if [[ "${{ matrix.cross_macos }}" == "true" ]]; then
+            MACOSX_DEPLOYMENT_TARGET=11.0 cargo zigbuild --release --manifest-path cook-ws/Cargo.toml -p halo-cook --target "${{ matrix.target }}"
+            BUILT="cook-ws/target/${{ matrix.target }}/release/${{ matrix.bin }}"
+            rcodesign sign "$BUILT"
+          else
+            cargo build --release --manifest-path cook-ws/Cargo.toml -p halo-cook
+            BUILT="cook-ws/target/release/${{ matrix.bin }}"
+          fi
+          cp "$BUILT" "cook-artifacts/${{ matrix.out }}"
       - name: Upload halo-cook binary
         uses: actions/upload-artifact@v4
         with:
