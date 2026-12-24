@@ -16,6 +16,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ### Bug fixes:
 
 - Fixed XMB `DISC_VERSION` stamping (`2.1.0` now shows `2.10`, not `2.01`) in `tools/build-eboot.sh`.
+- `halo-server --no-discovery` no longer drops direct LAN / favorite `Ping` probes; it now only skips public `--master` registration (wire-compatible, no `SIMULATION_REVISION` change).
 
 ### New features:
 
@@ -23,6 +24,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 - Default controls are now Stick Moves with D-Pad Down = Jump and D-Pad Up = Crouch (input-only; no `SIMULATION_REVISION` / wire impact).
 - `tools/dev.py build` now checks `halo-psp.prx` RAM footprint (<= 4 MiB) separately from `EBOOT.PBP` storage size (<= 5 MiB).
+- `halo-server` lobby/loading hot paths no longer `unwrap()` client slots, so a stale slot can't panic a 24/7 server; dead-code warnings removed.
 
 ---
 

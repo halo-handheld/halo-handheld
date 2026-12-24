@@ -22,6 +22,7 @@ fn resolve_master(host: &str) -> Result<SocketAddr, String> {
 }
 
 impl Advertiser {
+    #[cfg(test)]
     pub fn new(name: &str, region: &str, master: Option<&str>) -> Result<Self, String> {
         Self::new_with_secret(name, region, master, None)
     }
@@ -128,7 +129,9 @@ impl Arena {
         let mut buf = [0; MAX_PACKET];
         let bytes = wire::encode(&mut buf, 0, Register(self.server_info(ad, playing, jip)));
         let _ = self.socket.send_to(bytes, master);
-        self.advertiser.as_mut().unwrap().last_sent = Some(now);
+        if let Some(ad) = self.advertiser.as_mut() {
+            ad.last_sent = Some(now);
+        }
     }
     pub(super) fn discovery_reply(&mut self, now: u32, from: SocketAddr, bytes: &[u8], playing: bool, jip: bool) {
         let Some(ad) = self.advertiser.as_ref() else {

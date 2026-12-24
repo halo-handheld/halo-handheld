@@ -48,6 +48,7 @@ struct BanList {
 }
 
 impl BanList {
+    #[cfg(test)]
     fn disabled() -> Self {
         Self {
             path: None,
@@ -1074,7 +1075,7 @@ impl Arena {
                         if let Some(g) = game.as_deref_mut() {
                             if let Some(r) = self.round_seats.iter().position(|&s| s == Some(slot))
                             {
-                                let c = self.clients[slot].as_ref().unwrap();
+                                let Some(c) = self.clients[slot].as_ref() else { continue };
                                 if let Some(t) = g.tickets[r] {
                                     if c.lobby
                                         .load_status()
@@ -1091,7 +1092,7 @@ impl Arena {
                             }
                         }
                     } else {
-                        let c = self.clients[slot].as_mut().unwrap();
+                        let Some(c) = self.clients[slot].as_mut() else { continue };
                         let prev_ready = c.lobby.is_ready(Seat::Guest);
                         if let Ok(reply) = c.admission.receive(&mut c.lobby, src_id, now, payload) {
                             if let Some(ref pkt) = reply {
@@ -1155,7 +1156,7 @@ impl Arena {
                             if just_joined {
                                 {
                                     let (name, tag) = {
-                                        let c = self.clients[slot].as_ref().unwrap();
+                                        let Some(c) = self.clients[slot].as_ref() else { continue };
                                         (
                                             c.lobby.profile(Seat::Guest).as_str().to_owned(),
                                             ip_tag(c.addr.ip()),
@@ -1177,7 +1178,7 @@ impl Arena {
                                 if let Some(g) = game.as_deref() {
                                     // Never auto-ready joiners: players explicitly choose JOIN WARMUP.
                                     let (roster, host_prof) = self.build_jip_roster_for(slot, g);
-                                    let c = self.clients[slot].as_mut().unwrap();
+                                    let Some(c) = self.clients[slot].as_mut() else { continue };
                                     c.lobby.set_arena_roster(Some(roster));
                                     c.lobby.set_profile(Seat::Host, host_prof);
                                     let _ = c.lobby.set_ready(Seat::Host, c.lobby.revision(), true);
@@ -1192,13 +1193,13 @@ impl Arena {
                                     }
                                 } else if !self.loading {
                                     let assigned_team = self.balanced_team_for_join(slot);
-                                    self.clients[slot].as_mut().unwrap().team = assigned_team;
+                                    if let Some(c) = self.clients[slot].as_mut() { c.team = assigned_team; }
                                     // Never auto-ready joiners in Warmup: players click JOIN WARMUP themselves.
                                     self.countdown_started = None;
                                     self.countdown_fast = false;
                                     let (roster, other_prof, other_ready) =
                                         self.build_roster_for(slot, 0);
-                                    let c = self.clients[slot].as_mut().unwrap();
+                                    let Some(c) = self.clients[slot].as_mut() else { continue };
                                     c.lobby.set_arena_roster(Some(roster));
                                     c.lobby.set_profile(Seat::Host, other_prof);
                                     let _ = c
@@ -1214,16 +1215,16 @@ impl Arena {
                                         }
                                     }
                                 } else if let Some(pkt) = reply {
-                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                    if let Some(c) = self.clients[slot].as_ref() { c.reply(&self.socket, pkt); }
                                 }
                             } else if let Some(target_seat) = req_kick {
                                 if let Some(pkt) = reply {
-                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                    if let Some(c) = self.clients[slot].as_ref() { c.reply(&self.socket, pkt); }
                                 }
                                 self.handle_kick_vote(slot, target_seat, now, game.as_deref_mut());
                             } else if let Some(chat) = req_chat {
                                 let (allowed, sender_prof) = {
-                                    let c = self.clients[slot].as_mut().unwrap();
+                                    let Some(c) = self.clients[slot].as_mut() else { continue };
                                     let ok = !self.loading
                                         && chat.valid()
                                         && now.wrapping_sub(c.last_chat_ms) >= CHAT_COOLDOWN_MS;
@@ -1242,7 +1243,7 @@ impl Arena {
                                     );
                                     self.broadcast_lobby_chat(entry);
                                 } else if let Some(pkt) = reply {
-                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                    if let Some(c) = self.clients[slot].as_ref() { c.reply(&self.socket, pkt); }
                                 }
                             } else if let Some(target_team) = req_team {
                                 if game.is_none()
@@ -1250,7 +1251,7 @@ impl Arena {
                                     && self.rules.mode.is_team()
                                     && target_team <= 1
                                 {
-                                    let current_team = self.clients[slot].as_ref().unwrap().team;
+                                    let Some(current_team) = self.clients[slot].as_ref().map(|c| c.team) else { continue };
                                     let (red, blue) = self.lobby_team_counts(None);
                                     let target_count = if target_team == 1 { blue } else { red };
                                     // Cap each team at ceil(max_players/2) (min 2 so 1v1 players can swap).
@@ -1258,13 +1259,13 @@ impl Arena {
                                     if target_team != current_team && target_count < team_cap {
                                         self.countdown_started = None;
                                         self.countdown_fast = false;
-                                        let c = self.clients[slot].as_mut().unwrap();
+                                        let Some(c) = self.clients[slot].as_mut() else { continue };
                                         c.team = target_team;
                                         let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), false);
                                     }
                                     let (roster, other_prof, other_ready) =
                                         self.build_roster_for(slot, 0);
-                                    let c = self.clients[slot].as_mut().unwrap();
+                                    let Some(c) = self.clients[slot].as_mut() else { continue };
                                     c.lobby.set_arena_roster(Some(roster));
                                     c.lobby.set_profile(Seat::Host, other_prof);
                                     let _ = c
@@ -1274,7 +1275,7 @@ impl Arena {
                                         c.reply(&self.socket, pkt);
                                     }
                                 } else if let Some(pkt) = reply {
-                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                    if let Some(c) = self.clients[slot].as_ref() { c.reply(&self.socket, pkt); }
                                 }
                             } else if let Some(opt) = req_vote {
                                 if let Some(vote) = self.vote.as_mut() {
@@ -1284,10 +1285,10 @@ impl Arena {
                                     }
                                 }
                                 if let Some(pkt) = reply {
-                                    self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                    if let Some(c) = self.clients[slot].as_ref() { c.reply(&self.socket, pkt); }
                                 }
                             } else if let Some(pkt) = reply {
-                                self.clients[slot].as_ref().unwrap().reply(&self.socket, pkt);
+                                if let Some(c) = self.clients[slot].as_ref() { c.reply(&self.socket, pkt); }
                             }
                         }
                     }
@@ -1540,7 +1541,7 @@ impl Arena {
                 && self.clients[i].as_ref().is_some_and(|c| c.lobby.has_guest())
             {
                 let (roster, other_prof, other_ready) = self.build_roster_for(i, countdown_secs);
-                let c = self.clients[i].as_mut().unwrap();
+                let Some(c) = self.clients[i].as_mut() else { continue };
                 let changed = c.lobby.arena_roster() != Some(roster)
                     || c.lobby.profile(Seat::Host) != other_prof
                     || c.lobby.is_ready(Seat::Host) != other_ready;
@@ -1560,7 +1561,7 @@ impl Arena {
                         .is_some_and(|c| c.lobby.has_guest() && !c.lobby.loading())
                 {
                     let (roster, host_prof) = self.build_jip_roster_for(i, g);
-                    let c = self.clients[i].as_mut().unwrap();
+                    let Some(c) = self.clients[i].as_mut() else { continue };
                     let host_ready = g.accepts_jip();
                     let changed = c.lobby.arena_roster() != Some(roster)
                         || c.lobby.profile(Seat::Host) != host_prof
@@ -1714,7 +1715,7 @@ impl Arena {
             if count >= 1 {
                 let mut ok = true;
                 for slot in active[..count].iter().copied().flatten() {
-                    let c = self.clients[slot].as_mut().unwrap();
+                    let Some(c) = self.clients[slot].as_mut() else { continue };
                     if c.admission.begin_load(&mut c.lobby, now).is_err() {
                         ok = false;
                         break;
@@ -1760,7 +1761,7 @@ impl Arena {
             if count >= 2 && all_ready {
                 let mut ok = true;
                 for slot in active[..count].iter().copied().flatten() {
-                    let c = self.clients[slot].as_mut().unwrap();
+                    let Some(c) = self.clients[slot].as_mut() else { continue };
                     if c.admission.begin_load(&mut c.lobby, now).is_err() {
                         ok = false;
                         break;
@@ -1837,8 +1838,8 @@ impl Arena {
 
         if statuses[..count].iter().all(|s| s.is_some_and(|st| st.peer_loaded)) {
             for r in 0..count {
-                let slot = self.loading_slots[r].unwrap();
-                let c = self.clients[slot].as_mut().unwrap();
+                let Some(slot) = self.loading_slots[r] else { continue };
+                let Some(c) = self.clients[slot].as_mut() else { continue };
                 if let Some(t) = c.lobby.take_load() {
                     let content = LoadedMap {
                         map: self.rules.map,
@@ -1982,7 +1983,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --no-warmup, --friendly-fire, --no-friendly-fire, --require-version ALPHA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --no-warmup, --friendly-fire, --no-friendly-fire, --require-version ALPHA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery (skip public --master registration; LAN/direct Ping replies stay on)",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
@@ -2058,15 +2059,25 @@ fn run() -> Result<(), String> {
         return Err("Score limit must be 15, 25 or 50".into());
     }
     cfg.password = resolve_password(password_flag, std::env::var("HALO_SERVER_PASSWORD").ok())?;
-    if discover {
-        cfg.advertiser = Some(Advertiser::new_with_secret(
-            &name,
-            &region,
-            master.as_deref(),
-            master_secret,
-        )?);
+    // `--no-discovery` only disables public `--master` registration. The advertiser
+    // is always built so direct LAN / favorite `Ping` probes keep getting `Pong` replies.
+    if !discover && master.is_some() {
+        println!("--no-discovery: ignoring --master; LAN/direct Ping replies stay enabled");
     }
+    cfg.advertiser = Some(build_advertiser(discover, &name, &region, master.as_deref(), master_secret)?);
     serve(cfg)
+}
+
+/// Always yields an advertiser so LAN/direct `Ping` probes get `Pong`; `discover == false`
+/// (`--no-discovery`) drops only the public `--master` registration target.
+fn build_advertiser(
+    discover: bool,
+    name: &str,
+    region: &str,
+    master: Option<&str>,
+    secret: Option<Vec<u8>>,
+) -> Result<Advertiser, String> {
+    Advertiser::new_with_secret(name, region, master.filter(|_| discover), secret)
 }
 
 fn serve(cfg: ServerConfig) -> Result<(), String> {
@@ -2609,9 +2620,13 @@ mod tests {
         listener.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
         let mut tx = [0; MAX_PACKET];
         let mut rx = [0; MAX_PACKET];
+        arena.advertiser = Some(Advertiser::new("arena", "us-east", None).unwrap());
         arena.discovery_reply(0, addr, encode(&mut tx, 5, Ping), false, false);
+        let n = listener.recv(&mut rx).unwrap();
+        let Some((5, Pong(info))) = decode(&rx[..n]) else {panic!()};
+        assert_eq!(info.title(), "ARENA");
         arena.heartbeat(0, false, false);
-        assert!(listener.recv(&mut rx).is_err());
+        assert!(listener.recv(&mut rx).is_err(), "no master: never Register");
         arena.advertiser = Some(Advertiser::new("arena", "us-east", Some(&addr.to_string())).unwrap());
         arena.heartbeat(0, false, false);
         let (n, source) = listener.recv_from(&mut rx).unwrap();
@@ -2633,6 +2648,34 @@ mod tests {
         }
         arena.heartbeat(15000, true, false);
         assert!(listener.recv(&mut rx).is_ok());
+    }
+
+    #[test]
+    fn no_discovery_keeps_lan_ping_but_never_registers() {
+        use directory::{decode, encode, Message::*, MAX_PACKET};
+        let mut arena = arena_with_max(4);
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let master = UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+        master.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+        let master_addr = master.local_addr().unwrap().to_string();
+        arena.advertiser =
+            Some(build_advertiser(false, "lan", "us-east", Some(&master_addr), None).unwrap());
+        assert!(arena.advertiser.as_ref().unwrap().master.is_none());
+        let mut tx = [0; MAX_PACKET];
+        let mut rx = [0; MAX_PACKET];
+        arena.discovery_reply(0, probe.local_addr().unwrap(), encode(&mut tx, 9, Ping), false, false);
+        let n = probe.recv(&mut rx).unwrap();
+        assert!(matches!(decode(&rx[..n]), Some((9, Pong(_)))));
+        arena.heartbeat(0, false, false);
+        arena.heartbeat(60_000, false, false);
+        assert!(master.recv(&mut rx).is_err(), "--no-discovery must never Register");
+        // Control: discovery enabled does register.
+        arena.advertiser =
+            Some(build_advertiser(true, "lan", "us-east", Some(&master_addr), None).unwrap());
+        arena.heartbeat(0, false, false);
+        let n = master.recv(&mut rx).unwrap();
+        assert!(matches!(decode(&rx[..n]), Some((0, Register(_)))));
     }
 
     fn arena() -> Arena {
