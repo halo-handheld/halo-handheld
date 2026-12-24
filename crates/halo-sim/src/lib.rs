@@ -714,9 +714,9 @@ impl Biped {
                 self.on_ground = false;
             } else {
                 let climb_dir = if self.pitch < -0.35 { -1.0 } else { 1.0 };
-                self.vel[2] = mf * climb_dir * 1.85;
-                self.vel[0] *= 0.45;
-                self.vel[1] *= 0.45;
+                self.vel[2] = mf * climb_dir * 2.15;
+                self.vel[0] *= 0.65;
+                self.vel[1] *= 0.65;
             }
         } else {
             if self.on_ground {
@@ -14591,6 +14591,189 @@ mod tier2_opence_parity_tests {
                 }
             }
             assert_eq!(w.wall_crossings, 0, "{code} must have 0 wall crossings during 90 ticks!");
+        }
+    }
+
+    #[test]
+    fn damnation_ladders_and_all_routes_clear() {
+        extern crate std;
+        let bsp_bytes = std::fs::read("<HOME>/.config/ppsspp/PSP/GAME/HALO/packs/damnation/bsp0.hpak")
+            .expect("damnation/bsp0.hpak required");
+        let hdr = pack_format::parse_header(&bsp_bytes).unwrap();
+        let (ch, cells, tris) = pack_format::pack_collision(&bsp_bytes, hdr).unwrap();
+        let col = CollisionWorld::from_pack(ch, cells, tris);
+        let (_pf_hdr, nav_nodes, _pf_edges) = pack_format::pack_pathfinding(&bsp_bytes, hdr).unwrap();
+
+        // 1. Both physical Damnation ladders must climb cleanly onto their upper decks.
+        for (label, pos, yaw, min_ladder_ticks, min_max_z, min_end_z) in [
+            ("L1_west_face_east", [2.10, -3.82, 0.05], 0.0, 30u32, 3.35f32, 3.30f32),
+            ("L2_east_face_west", [2.65, 5.93, 0.05], core::f32::consts::PI, 10, 1.18, 1.15),
+        ] {
+            let mut w = World::new(pos, yaw);
+            w.script_vm.mission_id = pack_format::campaign::DAMNATION_MISSION_ID;
+            let cv = ControlValues { move_forward: 1.0, ..Default::default() };
+            let mut max_z = pos[2];
+            let mut ladder_ticks = 0u32;
+            for _ in 0..90 {
+                w.tick_controls_world(cv, col);
+                if w.bipeds[0].on_ladder {
+                    ladder_ticks += 1;
+                }
+                if w.bipeds[0].pos[2] > max_z {
+                    max_z = w.bipeds[0].pos[2];
+                }
+            }
+            assert!(
+                ladder_ticks >= min_ladder_ticks && max_z >= min_max_z && w.bipeds[0].pos[2] >= min_end_z && w.bipeds[0].on_ground,
+                "{label} failed to climb cleanly: ladder_ticks={ladder_ticks} max_z={max_z:.2} end={:?} g={}",
+                w.bipeds[0].pos, w.bipeds[0].on_ground
+            );
+        }
+
+        // 2. Live 6v6 Damnation match (NavEdgeOverlay + scheduler_enabled=true) has zero prolonged stalls.
+        let mut w = World::new(ch.spawn_pos, ch.spawn_facing);
+        w.script_vm.mission_id = pack_format::campaign::DAMNATION_MISSION_ID;
+        w.mp_config.team1_bots = 6;
+        w.mp_config.team2_bots = 6;
+        let _ = w.spawn_damnation_bots();
+        let mut nav_overlay = ai::NavEdgeOverlay::EMPTY;
+        let tps_arr = w.teleporters;
+        let tps = &tps_arr[..(w.teleporter_count as usize).min(MAX_TELEPORTERS)];
+        nav_overlay.rebuild(nav_nodes, col, tps);
+        let col_ov = col.with_nav_overlay(&nav_overlay);
+        for (bi, pos) in [(1usize, [1.12, 7.45, 3.45]), (2, [4.5, 4.0, 3.45]), (3, [8.47, 2.83, 3.45]), (4, [-1.5, 4.0, 3.45])] {
+            w.bipeds[bi].pos = pos;
+            w.ai[bi].nav_node = -1;
+            w.ai[bi].has_waypoint = false;
+            w.ai[bi].patrol_wp = (bi as u8 + 4) % 8;
+        }
+        let mut anchor = [[0.0f32; 3]; MAX_BIPEDS];
+        let mut stuck_runs = [0u32; MAX_BIPEDS];
+        for bi in 0..MAX_BIPEDS {
+            anchor[bi] = w.bipeds[bi].pos;
+        }
+        let view = ai::AiViewParams::from_player(&w);
+        for tick in 0..900 {
+            w.tick_controls_world(ControlValues::default(), col_ov);
+            w.step_ai(col_ov, nav_nodes, &[], view, true);
+            w.step_multiplayer_slayer_with_col(Some(col_ov));
+            if tick % 45 == 44 {
+                for bi in 1..MAX_BIPEDS {
+                    if !w.bipeds[bi].active || w.bipeds[bi].health <= 0.0 {
+                        continue;
+                    }
+                    let d = ((w.bipeds[bi].pos[0] - anchor[bi][0]).powi(2)
+                        + (w.bipeds[bi].pos[1] - anchor[bi][1]).powi(2)
+                        + (w.bipeds[bi].pos[2] - anchor[bi][2]).powi(2))
+                    .sqrt();
+                    let moving = w.bipeds[bi].vel[0] * w.bipeds[bi].vel[0]
+                        + w.bipeds[bi].vel[1] * w.bipeds[bi].vel[1]
+                        > 0.09;
+                    if d < 0.70 && (moving || w.ai[bi].behavior != ai::AiBehavior::TakeCover) {
+                        stuck_runs[bi] += 1;
+                        assert!(
+                            stuck_runs[bi] < 3,
+                            "bot={bi} stuck {} windows at {:?} (beh={:?}, node={}, wp={:?})",
+                            stuck_runs[bi], w.bipeds[bi].pos, w.ai[bi].behavior, w.ai[bi].nav_node, w.ai[bi].next_waypoint
+                        );
+                    } else {
+                        stuck_runs[bi] = 0;
+                    }
+                    anchor[bi] = w.bipeds[bi].pos;
+                }
+            }
+        }
+
+        // 3. All 56 directed control-point pairs on Damnation route cleanly with zero 2s stalls.
+        let pts = [
+            ([10.85, -13.40, 6.75], "CovTop"),
+            ([8.47, -7.40, 3.45],   "EastRamp"),
+            ([8.47, 2.83, 3.45],    "EastWalk"),
+            ([1.12, 7.45, 3.45],    "BridgeN"),
+            ([-3.72, 12.59, 3.45],  "BlueUp"),
+            ([-2.84, 12.51, 1.25],  "BlueLow"),
+            ([-12.44, 9.61, -0.35], "HydroNW"),
+            ([-6.57, -5.64, -0.15], "Basin"),
+        ];
+        for (si, &(start, slabel)) in pts.iter().enumerate() {
+            for (gi, &(goal, glabel)) in pts.iter().enumerate() {
+                if si == gi {
+                    continue;
+                }
+                let mut w2 = World::new([0.0, 0.0, -50.0], 0.0);
+                w2.script_vm.mission_id = pack_format::campaign::DAMNATION_MISSION_ID;
+                w2.bipeds[0].active = false;
+                w2.bipeds[1] = Biped::human(start, 0.0);
+                w2.bipeds[1].team = 1;
+                w2.ai[1].enabled = true;
+                w2.ai[1].nav_node = -1;
+                let mut stuck_t = 0u32;
+                let mut prev = start;
+                let mut tp_cd = 0u32;
+                for t in 0..450 {
+                    tp_cd = tp_cd.saturating_sub(1);
+                    let mut n = w2.ai[1].nav_node;
+                    let wp = ai::compute_nav_waypoint_full(w2.bipeds[1].pos, goal, nav_nodes, &w2.machines, tps, &mut n, col_ov);
+                    w2.ai[1].nav_node = n;
+                    let dx = wp[0] - w2.bipeds[1].pos[0];
+                    let dy = wp[1] - w2.bipeds[1].pos[1];
+                    let d = (dx * dx + dy * dy).sqrt().max(1e-4);
+                    let gd = ((goal[0] - w2.bipeds[1].pos[0]).powi(2)
+                        + (goal[1] - w2.bipeds[1].pos[1]).powi(2)
+                        + (goal[2] - w2.bipeds[1].pos[2]).powi(2))
+                    .sqrt();
+                    if gd < 1.5 {
+                        break;
+                    }
+                    let mut b = w2.bipeds[1];
+                    b.vel[0] = dx / d * 2.0;
+                    b.vel[1] = dy / d * 2.0;
+                    b.vel[2] -= 0.08;
+                    let next = [b.pos[0] + b.vel[0] / 30.0, b.pos[1] + b.vel[1] / 30.0, b.pos[2] + b.vel[2] / 30.0];
+                    let (res, _) = crate::collision::sweep_and_resolve_biped_world(b.pos, next, b.vel, 0.24, 0.70, 4, col_ov);
+                    b.pos = res.pos;
+                    b.vel = res.vel;
+                    b.on_ground = res.on_ground;
+                    b.on_ladder = res.on_ladder;
+                    if b.on_ladder {
+                        b.vel[2] = 2.0;
+                    }
+                    if tp_cd == 0 {
+                        for tp in tps {
+                            if !tp.active {
+                                continue;
+                            }
+                            let td2 = (b.pos[0] - tp.from_pos[0]).powi(2)
+                                + (b.pos[1] - tp.from_pos[1]).powi(2)
+                                + (b.pos[2] - tp.from_pos[2]).powi(2);
+                            if td2 < 0.85 * 0.85 {
+                                b.pos = tp.to_pos;
+                                w2.ai[1].nav_node = -1;
+                                tp_cd = 45;
+                                break;
+                            }
+                        }
+                    }
+                    w2.bipeds[1] = b;
+                    if t % 30 == 29 {
+                        let md = ((b.pos[0] - prev[0]).powi(2)
+                            + (b.pos[1] - prev[1]).powi(2)
+                            + (b.pos[2] - prev[2]).powi(2))
+                        .sqrt();
+                        if md < 0.45 {
+                            stuck_t += 1;
+                            assert!(
+                                stuck_t < 2,
+                                "route {slabel}->{glabel} stuck {stuck_t}s at {:?} (n={n}, wp={wp:?})",
+                                b.pos
+                            );
+                        } else {
+                            stuck_t = 0;
+                        }
+                        prev = b.pos;
+                    }
+                }
+            }
         }
     }
 

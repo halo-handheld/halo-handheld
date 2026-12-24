@@ -113,6 +113,9 @@ pub struct AiState {
     /// Tactical strafe-jump cooldown so bots jump naturally during duels without bunny-hop spam.
     pub jump_cd: u8,
     pub prev_pos: [f32; 3],
+    /// Rolling net-displacement anchor (catches rail-sliding and nav-node ping-pong stuck loops).
+    pub progress_pos: [f32; 3],
+    pub progress_ticks: u8,
     /// OpenCE `ai_script.c:3650` (`ai_magically_see_players`): live awareness of player across the valley.
     pub magic_sight_player_ticks: u16,
     /// OpenCE `ai_script.c:3690` (`ai_magically_see_encounter`): target encounter index (`-1` = none).
@@ -182,6 +185,8 @@ impl AiState {
         react_ticks: 0,
         jump_cd: 45,
         prev_pos: [0.0; 3],
+        progress_pos: [0.0; 3],
+        progress_ticks: 0,
         magic_sight_player_ticks: 0,
         magic_sight_enc: -1,
         magic_sight_enc_ticks: 0,
@@ -538,8 +543,9 @@ impl NavEdgeOverlay {
                             best_seam = Some((ri_u16, dxy2));
                         }
                     }
-                } else if dz <= -1.10 && dz >= -2.45 && dxy2 <= 2.40 * 2.40 {
+                } else if dz <= -1.10 && dz >= -2.45 && dxy2 >= 0.85 * 0.85 && dxy2 <= 2.40 * 2.40 {
                     if best_drop.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                        let drop_dist = (cur_c[2] - rc[2]).max(0.5) + 0.65;
                         let clear = !has_col
                             || (crate::collision::check_wall_segment(
                                 cur_c,
@@ -548,12 +554,12 @@ impl NavEdgeOverlay {
                             )
                             .is_none()
                                 && crate::collision::raycast_world(
-                                    [rc[0], rc[1], rc[2] + 0.55],
+                                    [rc[0], rc[1], cur_c[2] + 0.45],
                                     [0.0, 0.0, -1.0],
-                                    1.25,
+                                    drop_dist,
                                     bsp_col,
                                 )
-                                .is_some_and(|h| h.normal[2] >= 0.45));
+                                .is_some_and(|h| h.normal[2] >= 0.45 && h.point[2] <= rc[2] + 0.35));
                         if clear {
                             best_drop = Some((ri_u16, dxy2));
                         }
@@ -633,9 +639,14 @@ pub fn compute_nav_waypoint_full(
                 let nb = nav_nodes[cur].neighbors[k] as usize;
                 if nb < nav_nodes.len() && nav_nodes[nb].neighbor_count > 0 {
                     let nc = nav_nodes[nb].centroid;
-                    if (nc[2] - from_pos[2]).abs() < 1.25 {
+                    if (nc[2] - from_pos[2]).abs() < 1.25
+                        && (nc[2] <= from_pos[2] + 0.12
+                            || from_pos[2] >= nav_nodes[best_i].centroid[2] - 0.12)
+                    {
                         let nd2 = dist_sq_3(nc, from_pos);
-                        if nd2 < best_d2 {
+                        // Hysteresis stops ping-pong when standing on the perpendicular
+                        // bisector of two adjacent nav nodes (e.g. Damnation balcony/ramps).
+                        if nd2 + 0.36 < best_d2 {
                             best_d2 = nd2;
                             best_i = nb;
                             improved = true;
@@ -907,8 +918,9 @@ pub fn compute_nav_waypoint_full(
                                 best_seam = Some((ri_u16, dxy2));
                             }
                         }
-                    } else if dz <= -1.10 && dz >= -2.45 && dxy2 <= 2.40 * 2.40 {
+                    } else if dz <= -1.10 && dz >= -2.45 && dxy2 >= 0.85 * 0.85 && dxy2 <= 2.40 * 2.40 {
                         if best_drop.map_or(true, |(_, bd2)| dxy2 < bd2) {
+                            let drop_dist = (cur_c[2] - rn.centroid[2]).max(0.5) + 0.65;
                             let clear = !has_col
                                 || (crate::collision::check_wall_segment(
                                     cur_c,
@@ -917,12 +929,12 @@ pub fn compute_nav_waypoint_full(
                                 )
                                 .is_none()
                                     && crate::collision::raycast_world(
-                                        [rn.centroid[0], rn.centroid[1], rn.centroid[2] + 0.55],
+                                        [rn.centroid[0], rn.centroid[1], cur_c[2] + 0.45],
                                         [0.0, 0.0, -1.0],
-                                        1.25,
+                                        drop_dist,
                                         bsp_col,
                                     )
-                                    .is_some_and(|h| h.normal[2] >= 0.45));
+                                    .is_some_and(|h| h.normal[2] >= 0.45 && h.point[2] <= rn.centroid[2] + 0.35));
                             if clear {
                                 best_drop = Some((ri_u16, dxy2));
                             }
@@ -972,7 +984,11 @@ pub fn compute_nav_waypoint_full(
                 // Allows long sloped ramp polygons (Damnation dz=+1.05..+1.25 slope 0.41..0.66,
                 // Hang 'Em High Blue ramps dz=+0.94..+1.46 slope 0.35..0.47, Chill Out NE ramp dz=+0.79)
                 // and safe 1-story balcony drop-offs (down to -2.45 wu) while blocking steep vertical walls!
-                if step_dz > 1.65 || (step_dz > 0.45 && step_dz > step_dxy * 0.72) || step_dz < -2.45 {
+                if step_dz > 1.65
+                    || (step_dz > 0.45 && step_dz > step_dxy * 0.72)
+                    || step_dz < -2.45
+                    || (step_dz < -1.0 && step_dxy < 0.70)
+                {
                     continue;
                 }
                 let mut sc = sqrtf_approx(dist_sq_3(cur_c, nb_c)).max(0.2);
@@ -1104,8 +1120,14 @@ pub fn compute_nav_waypoint_full(
                 continue;
             }
             // Never string-pull UP a ramp (avoids walking into the solid side curb of a ramp!).
+            // Allow `k == 2` across a verified open-air drop-off (`dz >= -2.45`) ONLY when `path[1]`
+            // is strictly backtracking behind `from_pos -> path[2]` (kills `A <-> B -> drop` loops!).
             let dz = cand_c[2] - from_pos[2];
-            if dz > 0.22 || dz < -0.95 {
+            if dz > 0.22 || dz < -2.45 {
+                continue;
+            }
+            let is_drop_pull = dz < -0.95;
+            if is_drop_pull && k > 2 {
                 continue;
             }
             // Every intermediate node must be on the same floor as `from_pos` (flat corridor/balcony).
@@ -1119,14 +1141,11 @@ pub fn compute_nav_waypoint_full(
             if !mid_flat {
                 continue;
             }
-            // If descending (`dz < -0.22`), only skip a backtracking 1-hop sliver (`k == 2` & `path[1]` behind us).
+            // If descending (`dz < -0.22`), only skip backtracking flat hops (`path[k-1]` behind us).
             if dz < -0.22 {
-                if k > 2 {
-                    continue;
-                }
-                let p1 = nav_nodes[rev_path[1] as usize].centroid;
-                let v1x = p1[0] - from_pos[0];
-                let v1y = p1[1] - from_pos[1];
+                let p_prev = nav_nodes[rev_path[k - 1] as usize].centroid;
+                let v1x = p_prev[0] - from_pos[0];
+                let v1y = p_prev[1] - from_pos[1];
                 let v2x = cand_c[0] - from_pos[0];
                 let v2y = cand_c[1] - from_pos[1];
                 if v1x * v2x + v1y * v2y >= 0.0 {
@@ -1149,28 +1168,52 @@ pub fn compute_nav_waypoint_full(
                 continue;
             }
             if has_col {
-                if crate::collision::check_wall_segment(from_pos, cand_c, bsp_col).is_some() {
-                    continue;
-                }
-                // Verify solid walkable floor exists beneath intermediate sample points so bots
-                // NEVER shortcut across open balcony/atrium voids or clip ramp side walls!
-                let samples = if k == 2 { 1usize } else { 2usize };
-                let mut floor_ok = true;
-                for si in 1..=samples {
-                    let frac = (si as f32) / ((samples + 1) as f32);
-                    let sx = from_pos[0] + (cand_c[0] - from_pos[0]) * frac;
-                    let sy = from_pos[1] + (cand_c[1] - from_pos[1]) * frac;
-                    let sz = from_pos[2] + (cand_c[2] - from_pos[2]) * frac;
-                    match crate::collision::raycast_world([sx, sy, sz + 0.45], [0.0, 0.0, -1.0], 1.25, bsp_col) {
-                        Some(hit) if hit.normal[2] >= 0.45 && (sz - hit.point[2]).abs() <= 0.45 => {}
-                        _ => {
-                            floor_ok = false;
-                            break;
+                if is_drop_pull {
+                    if crate::collision::check_wall_segment(
+                        from_pos,
+                        [cand_c[0], cand_c[1], from_pos[2]],
+                        bsp_col,
+                    )
+                    .is_some()
+                    {
+                        continue;
+                    }
+                    let drop_dist = (from_pos[2] - cand_c[2]).max(0.5) + 0.65;
+                    if !crate::collision::raycast_world(
+                        [cand_c[0], cand_c[1], from_pos[2] + 0.45],
+                        [0.0, 0.0, -1.0],
+                        drop_dist,
+                        bsp_col,
+                    )
+                    .is_some_and(|h| h.normal[2] >= 0.45 && h.point[2] <= cand_c[2] + 0.35)
+                    {
+                        continue;
+                    }
+                } else {
+                    if crate::collision::check_wall_segment(from_pos, cand_c, bsp_col).is_some() {
+                        continue;
+                    }
+                    // Verify solid walkable floor exists beneath intermediate sample points so bots
+                    // NEVER shortcut across open balcony/atrium voids or clip ramp side walls!
+                    let samples = if k == 2 { 1usize } else { 2usize };
+                    let mut floor_ok = true;
+                    let floor_tol = if dz < -0.22 { 0.72 } else { 0.45 };
+                    for si in 1..=samples {
+                        let frac = (si as f32) / ((samples + 1) as f32);
+                        let sx = from_pos[0] + (cand_c[0] - from_pos[0]) * frac;
+                        let sy = from_pos[1] + (cand_c[1] - from_pos[1]) * frac;
+                        let sz = from_pos[2] + (cand_c[2] - from_pos[2]) * frac;
+                        match crate::collision::raycast_world([sx, sy, sz + 0.45], [0.0, 0.0, -1.0], 1.45, bsp_col) {
+                            Some(hit) if hit.normal[2] >= 0.45 && (sz - hit.point[2]).abs() <= floor_tol => {}
+                            _ => {
+                                floor_ok = false;
+                                break;
+                            }
                         }
                     }
-                }
-                if !floor_ok {
-                    continue;
+                    if !floor_ok {
+                        continue;
+                    }
                 }
             } else {
                 // Without collision triangles, only skip a backtracking hop (`path[1]` behind `from_pos -> path[2]`).
@@ -1198,7 +1241,43 @@ pub fn compute_nav_waypoint_full(
     } else if dist_sq_3(from_pos, nav_nodes[next_idx].centroid) < 0.81 {
         *cached_node = next_idx as i16;
     }
-    nav_nodes[next_idx].centroid
+    let mut out_wp = nav_nodes[next_idx].centroid;
+    // Drop-off lip push-past: when dropping >= 0.95 wu off a balcony/ledge, steer slightly past
+    // the landing centroid along the drop direction so the bot's 0.24 wu capsule clears the lip
+    // instead of halting with 2 cm of its toe caught on the upper deck edge.
+    if out_wp[2] < from_pos[2] - 0.95 {
+        let prev_c = nav_nodes[rev_path[chosen_k - 1] as usize].centroid;
+        let ddx = out_wp[0] - prev_c[0];
+        let ddy = out_wp[1] - prev_c[1];
+        let ddl = sqrtf_approx(ddx * ddx + ddy * ddy);
+        if ddl > 0.2 {
+            let push = [
+                out_wp[0] + (ddx / ddl) * 0.55,
+                out_wp[1] + (ddy / ddl) * 0.55,
+                out_wp[2],
+            ];
+            let bsp_col = col.without_props();
+            let drop_dist = (from_pos[2] - out_wp[2]).max(0.5) + 0.65;
+            let clear = bsp_col.tris.is_empty()
+                || (crate::collision::check_wall_segment(
+                    [out_wp[0], out_wp[1], from_pos[2]],
+                    [push[0], push[1], from_pos[2]],
+                    bsp_col,
+                )
+                .is_none()
+                    && crate::collision::raycast_world(
+                        [push[0], push[1], from_pos[2] + 0.45],
+                        [0.0, 0.0, -1.0],
+                        drop_dist,
+                        bsp_col,
+                    )
+                    .is_some_and(|h| h.normal[2] >= 0.45 && h.point[2] <= out_wp[2] + 0.35));
+            if clear {
+                out_wp = push;
+            }
+        }
+    }
+    out_wp
 }
 
 #[inline]
@@ -1377,7 +1456,7 @@ pub(crate) fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
     } else if mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
         const PTS: [[f32; 3]; 8] = [
             [10.85, -13.40, 6.70], // Top Covenant Base
-            [5.12, -11.76, 4.50],  // Upper Mid Ramp
+            [8.47, -7.40, 3.40],   // East Upper Ramp Approach (clear of balcony railing!)
             [8.47, 2.83, 3.40],    // East Shotgun Walkway
             [1.12, 7.45, 3.40],    // Central Bridge North
             [-3.72, 12.59, 3.40],  // Blue Base Upper
@@ -3674,6 +3753,71 @@ impl World {
                 } else {
                     self.ai[idx].stuck_ticks = 0;
                 }
+                // Net-progress stuck detector: catches bots sliding along railings at >0.045 wu/tick
+                // or ping-ponging between two adjacent nav nodes (e.g. Damnation bridge & ramps!).
+                // Skip inside Battle Creek's narrow base portal queues where teammates intentionally yield single-file.
+                let in_bc_portal_queue = self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
+                    && (my_pos[0] > 19.0 || my_pos[0] < 9.0);
+                let prog_d2 = dist_sq_3(my_pos, self.ai[idx].progress_pos);
+                if in_bc_portal_queue || prog_d2 >= 0.95 * 0.95 {
+                    self.ai[idx].progress_pos = my_pos;
+                    self.ai[idx].progress_ticks = 0;
+                } else {
+                    self.ai[idx].progress_ticks = self.ai[idx].progress_ticks.saturating_add(dt_u8);
+                    if self.ai[idx].progress_ticks >= 42 {
+                        self.ai[idx].progress_pos = my_pos;
+                        self.ai[idx].progress_ticks = 0;
+                        self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
+                        if is_mp_bot {
+                            self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(2);
+                        }
+                        self.ai[idx].nav_node = -1;
+                        self.ai[idx].stuck_ticks = self.ai[idx].stuck_ticks.max(18);
+                        // Pick a raycast-verified open escape waypoint so the bot clears bridge railings
+                        // or nav-node ping-pong loops instead of immediately snapping back onto the same edge.
+                        let bsp_only = col.without_props();
+                        let start_idx = ((self.ai[idx].patrol_wp as usize) + idx) % 8;
+                        let mut escaped = None;
+                        if !col.tris.is_empty() {
+                            const DIRS: [[f32; 2]; 8] = [
+                                [1.0, 0.0], [0.707, 0.707], [0.0, 1.0], [-0.707, 0.707],
+                                [-1.0, 0.0], [-0.707, -0.707], [0.0, -1.0], [0.707, -0.707],
+                            ];
+                            'search: for &dist in &[2.4f32, 1.4f32] {
+                                for k in 0..8 {
+                                    let d = DIRS[(start_idx + k) % 8];
+                                    let cand = [my_pos[0] + d[0] * dist, my_pos[1] + d[1] * dist, my_pos[2]];
+                                    if crate::collision::check_wall_segment(my_pos, cand, bsp_only).is_none()
+                                        && crate::collision::raycast_world(
+                                            [cand[0], cand[1], cand[2] + 1.2],
+                                            [0.0, 0.0, -1.0],
+                                            3.5,
+                                            bsp_only,
+                                        )
+                                        .is_some()
+                                    {
+                                        escaped = Some(cand);
+                                        break 'search;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ep) = escaped {
+                            self.ai[idx].next_waypoint = ep;
+                            self.ai[idx].has_waypoint = true;
+                            self.ai[idx].repath_cd = 28;
+                            self.ai[idx].stuck_ticks = 0;
+                            dx = ep[0] - my_pos[0];
+                            dy = ep[1] - my_pos[1];
+                        } else {
+                            self.ai[idx].has_waypoint = false;
+                        }
+                        if actor_kind != ACTOR_HUNTER && self.bipeds[idx].on_ground {
+                            self.bipeds[idx].vel[2] = 2.65;
+                            self.bipeds[idx].on_ground = false;
+                        }
+                    }
+                }
                 let in_bc_door_zone = self.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
                     && my_pos[2] >= -0.75
                     && my_pos[1] >= 12.6
@@ -3800,9 +3944,12 @@ impl World {
                             nx = -nx;
                             ny = -ny;
                             spd *= 0.45;
+                            self.ai[idx].nav_node = -1;
+                            self.ai[idx].has_waypoint = false;
+                        } else if self.ai[idx].stuck_ticks >= 10 {
+                            self.ai[idx].nav_node = -1;
+                            self.ai[idx].has_waypoint = false;
                         }
-                        self.ai[idx].nav_node = -1;
-                        self.ai[idx].has_waypoint = false;
                     }
                 }
                 self.bipeds[idx].vel[0] = nx * spd;

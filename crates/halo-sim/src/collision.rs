@@ -168,18 +168,20 @@ pub fn resolve_biped_collision(
     let mut on_ground = false;
     let mut on_ladder = false;
     let r2 = radius * radius;
+    let grab_r = radius + 0.14;
+    let grab_r2 = grab_r * grab_r;
     let z_offsets = [radius, (height - radius).max(radius)];
 
     // Two solver passes handle corners cleanly without oscillation
     for _pass in 0..2 {
         for &z_off in &z_offsets {
             let mut center = [pos[0], pos[1], pos[2] + z_off];
-            let cx_min = center[0] - radius;
-            let cx_max = center[0] + radius;
-            let cy_min = center[1] - radius;
-            let cy_max = center[1] + radius;
-            let cz_min = center[2] - radius;
-            let cz_max = center[2] + radius;
+            let cx_min = center[0] - grab_r;
+            let cx_max = center[0] + grab_r;
+            let cy_min = center[1] - grab_r;
+            let cy_max = center[1] + grab_r;
+            let cz_min = center[2] - grab_r;
+            let cz_max = center[2] + grab_r;
             for tri in tris {
                 // Fast AABB reject before plane & closest-point math
                 if (tri.v0[0] > cx_max && tri.v1[0] > cx_max && tri.v2[0] > cx_max)
@@ -191,13 +193,18 @@ pub fn resolve_biped_collision(
                 {
                     continue;
                 }
+                let is_climbable = (tri.flags & COL_FLAG_CLIMBABLE) != 0;
                 let plane_dist = dot(tri.normal, center) + tri.d;
-                if plane_dist.abs() > radius {
+                let max_dist = if is_climbable { grab_r } else { radius };
+                if plane_dist.abs() > max_dist {
                     continue;
                 }
                 let q = closest_point_on_triangle(center, tri.v0, tri.v1, tri.v2);
                 let diff = sub(center, q);
                 let dist_sq = dot(diff, diff);
+                if is_climbable && dist_sq < grab_r2 {
+                    on_ladder = true;
+                }
                 if dist_sq < r2 && dist_sq > 1e-10 {
                     let dist = sqrtf_approx(dist_sq);
                     // In CW-wound retail Halo CE BSPs (`FrontFaceDirection::Clockwise`), `tri.normal`
@@ -639,22 +646,24 @@ pub fn resolve_biped_collision_world(
     let mut on_ground = false;
     let mut on_ladder = false;
     let r2 = radius * radius;
+    let grab_r = radius + 0.14;
+    let grab_r2 = grab_r * grab_r;
     let z_offsets = [radius, (height - radius).max(radius)];
 
     for _pass in 0..passes.max(1) {
-        let gx0 = (((pos[0] - radius - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
-        let gx1 = (((pos[0] + radius - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
-        let gy0 = (((pos[1] - radius - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
-        let gy1 = (((pos[1] + radius - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+        let gx0 = (((pos[0] - grab_r - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+        let gx1 = (((pos[0] + grab_r - hdr.grid_min[0]) * hdr.grid_inv_cell[0]) as i32).clamp(0, dim - 1);
+        let gy0 = (((pos[1] - grab_r - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
+        let gy1 = (((pos[1] + grab_r - hdr.grid_min[1]) * hdr.grid_inv_cell[1]) as i32).clamp(0, dim - 1);
 
         for &z_off in &z_offsets {
             let mut center = [pos[0], pos[1], pos[2] + z_off];
-            let cx_min = center[0] - radius;
-            let cx_max = center[0] + radius;
-            let cy_min = center[1] - radius;
-            let cy_max = center[1] + radius;
-            let cz_min = center[2] - radius;
-            let cz_max = center[2] + radius;
+            let cx_min = center[0] - grab_r;
+            let cx_max = center[0] + grab_r;
+            let cy_min = center[1] - grab_r;
+            let cy_max = center[1] + grab_r;
+            let cz_min = center[2] - grab_r;
+            let cz_max = center[2] + grab_r;
 
             for gy in gy0..=gy1 {
                 for gx in gx0..=gx1 {
@@ -673,13 +682,18 @@ pub fn resolve_biped_collision_world(
                         {
                             continue;
                         }
+                        let is_climbable = (tri.flags & pack_format::COL_FLAG_CLIMBABLE) != 0;
                         let plane_dist = dot(tri.normal, center) + tri.d;
-                        if plane_dist.abs() > radius {
+                        let max_dist = if is_climbable { grab_r } else { radius };
+                        if plane_dist.abs() > max_dist {
                             continue;
                         }
                         let q = closest_point_on_triangle(center, tri.v0, tri.v1, tri.v2);
                         let diff = sub(center, q);
                         let dist_sq = dot(diff, diff);
+                        if is_climbable && dist_sq < grab_r2 {
+                            on_ladder = true;
+                        }
                         if dist_sq < r2 && dist_sq > 1e-10 {
                             let dist = sqrtf_approx(dist_sq);
                             // In CW-wound retail Halo CE BSPs (`FrontFaceDirection::Clockwise`), `tri.normal`
