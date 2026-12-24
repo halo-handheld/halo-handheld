@@ -17,6 +17,11 @@ on:
         type: boolean
         required: true
         default: true
+      test_discord:
+        description: "Post sanitized notes for tag to DISCORD_RELEASE_WEBHOOK only (skips builds)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -27,8 +32,47 @@ env:
   IS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
 
 jobs:
+  test-discord:
+    name: Post Discord release announcement
+    if: github.event_name == 'workflow_dispatch' && inputs.test_discord == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract sanitized notes & post to Discord
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          TAG: ${{ env.RELEASE_TAG }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 tools/release.py --extract-notes "${TAG}" > release-notes.md
+          python3 - <<'PY'
+          import json, os, urllib.request
+          webhook_url = os.environ.get("WEBHOOK_URL", "").strip()
+          if not webhook_url:
+              raise SystemExit("ERROR: DISCORD_RELEASE_WEBHOOK secret is empty or missing.")
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          notes = open("release-notes.md", encoding="utf-8").read().strip()
+          title = tag.replace("alpha-v", "ALPHA ").replace("beta-v", "BETA ")
+          if title.startswith("v"):
+              title = title[1:]
+          content = f"**Halo Handheld {title} is out!**\nhttps://github.com/{repo}/releases/tag/{tag}\n\n{notes}"
+          if len(content) > 1950:
+              content = content[:1940] + "\n..."
+          req = urllib.request.Request(
+              webhook_url,
+              data=json.dumps({"content": content}).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "halo-handheld-release"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=10) as resp:
+              print(f"Discord webhook HTTP {resp.status}")
+          PY
+
   verify-and-test:
     name: Verify tag & run host tests
+    if: inputs.test_discord != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
