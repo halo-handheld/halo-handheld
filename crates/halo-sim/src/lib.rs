@@ -496,6 +496,8 @@ pub struct Biped {
     pub plasma_overheated: bool,
     pub plasma_charge: f32,
     pub was_firing_plasma: bool,
+    /// Sub-unit battery fraction for Plasma Pistol uncharged shots (0..5 -> 1 battery per 5 shots = 500 shots).
+    pub plasma_pistol_frac: u8,
     pub recent_damage_ticks: u16,
     /// Named scripted vehicle (e.g. `lz_cship`) this AI biped is currently riding inside (`-1` if on foot).
     pub riding_obj_name_idx: i16,
@@ -608,6 +610,7 @@ impl Biped {
         plasma_overheated: false,
         plasma_charge: 0.0,
         was_firing_plasma: false,
+        plasma_pistol_frac: 0,
         recent_damage_ticks: 0,
         riding_obj_name_idx: -1,
         plasma_grenades: 0,
@@ -3410,12 +3413,12 @@ impl World {
                     if !busy_throwing && wkind == WeaponKind::PlasmaPistol && !b.plasma_overheated {
                         if cv.fire && b.weapons[b.active_weapon as usize].mag_ammo > 0 {
                             // 1:1 Halo CE Plasma Pistol overcharge: builds smoothly to 1.0 in ~0.83s,
-                            // holds ready at 1.0 while slowly draining battery (1 unit / 10 ticks),
+                            // holds ready at 1.0 while slowly draining battery (1 unit / 30 ticks = 1%/s),
                             // and fires a homing EMP bolt upon releasing the trigger!
                             b.plasma_charge = (b.plasma_charge + 0.04).min(1.0);
                             if b.plasma_charge < 1.0 {
                                 b.plasma_heat = (b.plasma_heat + 0.006).min(0.85);
-                            } else if (self.tick_count % 10) == 0 {
+                            } else if (self.tick_count % 30) == 0 {
                                 let sl = &mut b.weapons[b.active_weapon as usize];
                                 sl.mag_ammo = sl.mag_ammo.saturating_sub(1);
                                 if sl.mag_ammo == 0 {
@@ -3469,7 +3472,21 @@ impl World {
             if can_fire {
                 let spec = self.bipeds[pi].current_weapon_spec();
                 let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
-                let ammo_cost: u16 = if emp_release_fire { 10 } else { 1 };
+                let ammo_cost: u16 = if emp_release_fire {
+                    10
+                } else if wkind == WeaponKind::PlasmaPistol {
+                    // Authentic Halo CE Plasma Pistol: 0.2% battery per uncharged shot (500 shots per 100 battery).
+                    let b = &mut self.bipeds[pi];
+                    b.plasma_pistol_frac = b.plasma_pistol_frac.wrapping_add(1);
+                    if b.plasma_pistol_frac >= 5 {
+                        b.plasma_pistol_frac = 0;
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    1
+                };
                 {
                     let slot = &mut self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize];
                     slot.mag_ammo = slot.mag_ammo.saturating_sub(ammo_cost);
@@ -3755,16 +3772,22 @@ impl World {
                     // Authentic Halo CE luminous flying plasma bolt streak (cyan for Plasma Rifle,
                     // emerald green for Plasma Pistol, blazing overcharged EMP sphere on charge release).
                     let bolt_end = hit_biped.map(|(_, t)| t).unwrap_or(world_hit_t).min(eff_fire_range);
-                    let bolt_spd = if emp_release_fire { 24.0f32 } else { 36.0f32 };
-                    let start_t = 0.42f32.min((bolt_end - 0.15).max(0.05));
+                    let bolt_spd = if emp_release_fire { 16.0f32 } else { 36.0f32 };
+                    let start_t = if emp_release_fire {
+                        0.28f32.min((bolt_end - 0.10).max(0.05))
+                    } else {
+                        0.42f32.min((bolt_end - 0.15).max(0.05))
+                    };
                     let travel = (bolt_end - start_t).max(0.2);
-                    let ttl = (((travel / (bolt_spd * DT)) as u32) + 1).clamp(2, 26) as u8;
+                    let ttl = (((travel / (bolt_spd * DT)) as u32) + 1).clamp(if emp_release_fire { 3 } else { 2 }, 30) as u8;
                     let (sy, cy) = sim_sin_cos(self.bipeds[pi].yaw);
                     // Offset slightly right/down from camera eye so bolt visibly exits the weapon barrel!
+                    let right_off = if emp_release_fire { 0.09f32 } else { 0.08f32 };
+                    let down_off = if emp_release_fire { 0.07f32 } else { 0.06f32 };
                     let bpos = [
-                        eye[0] + shot_dir[0] * start_t + sy * 0.08,
-                        eye[1] + shot_dir[1] * start_t - cy * 0.08,
-                        eye[2] + shot_dir[2] * start_t - 0.06,
+                        eye[0] + shot_dir[0] * start_t + sy * right_off,
+                        eye[1] + shot_dir[1] * start_t - cy * right_off,
+                        eye[2] + shot_dir[2] * start_t - down_off,
                     ];
                     let bvel = [shot_dir[0] * bolt_spd, shot_dir[1] * bolt_spd, shot_dir[2] * bolt_spd];
                     let bkind = if emp_release_fire { 2 } else if wkind == WeaponKind::PlasmaPistol { 1 } else { 0 };

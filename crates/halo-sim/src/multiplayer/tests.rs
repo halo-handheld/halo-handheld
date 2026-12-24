@@ -3234,3 +3234,126 @@ fn friendly_fire_toggle_local_and_online_parity() {
     let duel = Duel::start_rows_inner(&mut dw, rules_ff, 3, 0, 0b100, true, starts.into_iter(), col).unwrap();
     assert!(duel.world.mp_config.friendly_fire, "Online Duel must propagate Rules.friendly_fire=true into World::mp_config!");
 }
+
+#[test]
+fn adhoc_duel_snapshot_preserves_custom_armor_for_both_peers() {
+    use pack_format::campaign::Armor;
+    let tris = floor();
+    let mut host_w = World::new([0.0; 3], 0.0);
+    let mut guest_w = World::new([0.0; 3], 0.0);
+    let mut host = driver(&mut host_w, &tris, Seat::Host);
+    let mut guest = driver(&mut guest_w, &tris, Seat::Guest);
+
+    let host_armor = Armor { left: 3, right: 5, chest: 2, secondary: 4, detail: 7 };
+    let guest_armor = Armor { left: 8, right: 1, chest: 4, secondary: 2, detail: 6 };
+    let mut parts = [Armor::STOCK; MAX_PLAYERS];
+    parts[0] = host_armor;
+    parts[1] = guest_armor;
+
+    for nd in [&mut host, &mut guest] {
+        nd.set_armor_colors([2, 6]);
+        nd.set_helmets([4, 7]);
+        nd.set_visors([3, 5]);
+        nd.set_armor_parts(parts);
+    }
+
+    // Bring Host into Playing phase and grab the first live Snapshot packet.
+    let initial = start_host(&mut host);
+    assert!(matches!(initial.body, Body::Snapshot { .. }));
+    guest.receive(3000, Packet { tick: 84, body: Body::Countdown, ..initial });
+    emit(&mut guest, 3000);
+    let snap = initial;
+
+    // Wipe Guest biped cosmetics back to defaults and ensure the very next Ad-Hoc 1v1 snapshot
+    // re-applies both peers' armor, helmet, visor, and color (matching Online apply_arena_snapshot).
+    for i in 0..2 {
+        let b = &mut guest.world_mut().bipeds[i];
+        b.armor_color = 0;
+        b.helmet = 0;
+        b.visor_color = 0;
+        b.armor_parts = Armor::STOCK;
+    }
+    guest.receive(3110, snap);
+    assert_eq!(guest.world().bipeds[0].armor_color, 2);
+    assert_eq!(guest.world().bipeds[1].armor_color, 6);
+    assert_eq!(guest.world().bipeds[0].helmet, 4);
+    assert_eq!(guest.world().bipeds[1].helmet, 7);
+    assert_eq!(guest.world().bipeds[0].visor_color, 3);
+    assert_eq!(guest.world().bipeds[1].visor_color, 5);
+    assert_eq!(guest.world().bipeds[0].armor_parts, host_armor);
+    assert_eq!(guest.world().bipeds[1].armor_parts, guest_armor);
+}
+
+#[test]
+fn ghost_fires_horizontally_regardless_of_driver_camera_pitch() {
+    let mut w = World::new([0.0, 0.0, 0.5], 0.0);
+    let vi = w.spawn_vehicle(crate::vehicle::VehicleKind::Ghost, [0.0, 0.0, 0.6], 0.0).unwrap();
+    let pi = w.player_index;
+    w.vehicles[vi].seats[0] = pi as i16;
+    w.bipeds[pi].yaw = 0.0;
+
+    // Looking sharply UP (`+0.8`) and DOWN (`-0.8`) must produce zero vertical velocity on fired bolts.
+    for pitch in [0.8f32, -0.8f32] {
+        w.projectiles = [crate::Projectile::EMPTY; crate::MAX_PROJECTILES];
+        w.vehicles[vi].fire_cooldown = 0;
+        w.bipeds[pi].pitch = pitch;
+        w.step_vehicles(ControlValues { fire: true, ..Default::default() }, CollisionWorld::EMPTY);
+        let mut count = 0usize;
+        for b in w.projectiles.iter().filter(|p| p.active && p.kind == crate::ProjectileKind::PlasmaBolt) {
+            count += 1;
+            assert!(b.vel[2].abs() < 1e-5, "Ghost bolt must fire level (vel.z={}) at pitch={pitch}", b.vel[2]);
+            assert!(b.vel[0] > 10.0, "Ghost bolt must fire horizontally forward along hull yaw");
+        }
+        assert_eq!(count, 2, "expected twin Ghost plasma bolts for pitch={pitch}");
+    }
+
+    // Turning horizontally (`yaw = PI/2`) steers the Ghost fire horizontally along +Y while keeping vel.z == 0.
+    w.projectiles = [crate::Projectile::EMPTY; crate::MAX_PROJECTILES];
+    w.vehicles[vi].yaw = core::f32::consts::FRAC_PI_2;
+    w.vehicles[vi].fire_cooldown = 0;
+    w.bipeds[pi].yaw = core::f32::consts::FRAC_PI_2;
+    w.bipeds[pi].pitch = 0.9;
+    w.step_vehicles(ControlValues { fire: true, ..Default::default() }, CollisionWorld::EMPTY);
+    let mut count = 0usize;
+    for b in w.projectiles.iter().filter(|p| p.active && p.kind == crate::ProjectileKind::PlasmaBolt) {
+        count += 1;
+        assert!(b.vel[2].abs() < 1e-5, "Ghost bolt must stay level when yawed");
+        assert!(b.vel[1] > 10.0 && b.vel[0].abs() < 1e-3, "Ghost bolt must track horizontal yaw only: {:?}", b.vel);
+    }
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn plasma_pistol_battery_rate_and_overcharge_bolt_visibility() {
+    let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+    w.bipeds[0].weapons[0] = crate::WeaponSlot { kind: crate::WeaponKind::PlasmaPistol, mag_ammo: 100, reserve_ammo: 0 };
+    w.bipeds[0].active_weapon = 0;
+
+    // Uncharged shots use 1 battery unit per 5 shots (0.2% per shot -> 500 shots per battery, Halo CE parity!).
+    for shot in 1..=10 {
+        w.bipeds[0].fire_cooldown = 0;
+        w.bipeds[0].plasma_charge = 0.0;
+        w.bipeds[0].was_firing_plasma = false;
+        w.tick_controls(ControlValues { fire: true, ..Default::default() }, &[]);
+        w.tick_controls(ControlValues::default(), &[]);
+        let expected = 100 - (shot / 5) as u16;
+        assert_eq!(w.player().weapons[0].mag_ammo, expected, "shot {shot} battery mismatch");
+    }
+
+    // Full overcharge release spawns visible emerald EMP orb (`kind == 2`) right at muzzle (`speed = 16.0`).
+    let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+    w2.bipeds[0].weapons[0] = crate::WeaponSlot { kind: crate::WeaponKind::PlasmaPistol, mag_ammo: 100, reserve_ammo: 0 };
+    w2.bipeds[0].active_weapon = 0;
+    for _ in 0..28 {
+        w2.tick_controls(ControlValues { fire: true, ..Default::default() }, &[]);
+    }
+    assert!(w2.player().plasma_charge >= 0.99);
+    w2.visual_bolts = [crate::VisualBolt::EMPTY; crate::MAX_VISUAL_BOLTS];
+    w2.tick_controls(ControlValues::default(), &[]);
+    let emp = w2.visual_bolts.iter().find(|vb| vb.active && vb.kind == 2)
+        .expect("Overcharged Plasma Pistol release must spawn VisualBolt kind 2");
+    assert!(emp.ttl_ticks >= 2, "EMP bolt must persist visibly across frames");
+    let spd = crate::sqrtf_approx(emp.vel[0] * emp.vel[0] + emp.vel[1] * emp.vel[1] + emp.vel[2] * emp.vel[2]);
+    assert!((spd - 16.0).abs() < 0.2, "EMP bolt speed should be 16.0 wu/s, got {spd}");
+    assert!(emp.pos[0] < 1.2, "EMP bolt must start visibly near the pistol barrel, got pos={:?}", emp.pos);
+}

@@ -631,11 +631,20 @@ impl Driver for NetworkDuel<'_> {
 
 impl NetworkDuel<'_> {
     pub fn enable_dedicated_starts(&mut self) { self.dedicated = true; }
+    pub fn set_armor_colors(&mut self, colors: [u8; 2]) {
+        self.duel.set_armor_colors(colors);
+    }
     pub fn set_arena_armor_colors(&mut self, colors: [u8; MAX_PLAYERS]) {
         self.duel.set_arena_armor_colors(colors);
     }
+    pub fn set_helmets(&mut self, helmets: [u8; 2]) {
+        self.duel.set_helmets(helmets);
+    }
     pub fn set_arena_helmets(&mut self, helmets: [u8; MAX_PLAYERS]) {
         self.duel.set_arena_helmets(helmets);
+    }
+    pub fn set_visors(&mut self, visors: [u8; 2]) {
+        self.duel.set_visors(visors);
     }
 
     pub fn set_armor_parts(&mut self, parts: [pack_format::campaign::Armor; MAX_PLAYERS]) {
@@ -662,6 +671,8 @@ impl NetworkDuel<'_> {
 
     pub fn phase(&self) -> PlayPhase { self.phase }
     pub fn world(&self) -> &World { self.duel.world() }
+    #[cfg(test)]
+    pub(super) fn world_mut(&mut self) -> &mut World { &mut self.duel.world }
     #[cfg(feature = "duel-trace")]
     pub fn trace_view(&self) -> (u32, Option<(u32, [f32; 3])>, u16, u16) {
         let seat = self.local_seat();
@@ -1420,11 +1431,18 @@ impl NetworkDuel<'_> {
             b.anim_phase = p.anim_phase;
             b.death_flying = p.health <= 0.0 && p.anim_clip == pack_format::ANIM_CLIP_AIRBORNE_DEAD;
             b.name_id = i as u8;
+            let mode = w.mp_config.mode;
+            b.team = seat_team(mode, i, self.duel.team_mask);
+            b.armor_color = seat_armor_color(mode, i, self.duel.team_mask, &self.duel.armor_colors);
+            b.helmet = self.duel.helmets[i];
+            b.armor_parts = self.duel.parts[i];
+            b.visor_color = self.duel.visors[i];
             self.duel.humans[i] = Human { coyote: p.coyote, jump_buffer: p.jump_buffer,
                 respawn: p.respawn, deaths: p.deaths, next_start: p.next_start as usize,
                 shots: p.shots, assisted: p.assisted, pickup: p.pickup };
             if fired {
-                w.play_fire_sound(i, shot_kind, false);
+                let is_emp = shot_kind == crate::WeaponKind::PlasmaPistol && p.fire_cooldown >= 12;
+                w.play_fire_sound(i, shot_kind, is_emp);
                 // Show luminous flying Halo CE plasma bolt on the guest replica too!
                 if matches!(shot_kind, crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol) {
                     let (sy, cy) = crate::sim_sin_cos(p.yaw);
@@ -1435,14 +1453,19 @@ impl NetworkDuel<'_> {
                         p.position[1],
                         p.position[2] + if p.crouching { crate::PLAYER_EYE_CROUCH } else { crate::PLAYER_EYE_STAND },
                     ];
+                    let (start_t, spd, right_off, down_off, bkind, ttl) = if is_emp {
+                        (0.28f32, 16.0f32, 0.09f32, 0.07f32, 2u8, 18u8)
+                    } else {
+                        let k = if shot_kind == crate::WeaponKind::PlasmaPistol { 1u8 } else { 0u8 };
+                        (0.42f32, 36.0f32, 0.08f32, 0.06f32, k, 12u8)
+                    };
                     let bpos = [
-                        eye[0] + sdir[0] * 0.42 + sy * 0.08,
-                        eye[1] + sdir[1] * 0.42 - cy * 0.08,
-                        eye[2] + sdir[2] * 0.42 - 0.06,
+                        eye[0] + sdir[0] * start_t + sy * right_off,
+                        eye[1] + sdir[1] * start_t - cy * right_off,
+                        eye[2] + sdir[2] * start_t - down_off,
                     ];
-                    let bvel = [sdir[0] * 36.0, sdir[1] * 36.0, sdir[2] * 36.0];
-                    let bkind = if shot_kind == crate::WeaponKind::PlasmaPistol { 1 } else { 0 };
-                    w.spawn_visual_bolt(bkind, bpos, bvel, 12);
+                    let bvel = [sdir[0] * spd, sdir[1] * spd, sdir[2] * spd];
+                    w.spawn_visual_bolt(bkind, bpos, bvel, ttl);
                 }
             }
             if threw_grenade {
@@ -1792,7 +1815,8 @@ impl NetworkDuel<'_> {
                 pickup: p.pickup,
             };
             if emit_fire_fx {
-                w.play_fire_sound(i, shot_kind, false);
+                let is_emp = shot_kind == crate::WeaponKind::PlasmaPistol && p.fire_cooldown >= 12;
+                w.play_fire_sound(i, shot_kind, is_emp);
                 if matches!(shot_kind, crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol) {
                     let (sy, cy) = crate::sim_sin_cos(p.yaw);
                     let (sp, cp) = crate::sim_sin_cos(p.pitch);
@@ -1802,14 +1826,19 @@ impl NetworkDuel<'_> {
                         p.position[1],
                         p.position[2] + if p.crouching { crate::PLAYER_EYE_CROUCH } else { crate::PLAYER_EYE_STAND },
                     ];
+                    let (start_t, spd, right_off, down_off, bkind, ttl) = if is_emp {
+                        (0.28f32, 16.0f32, 0.09f32, 0.07f32, 2u8, 18u8)
+                    } else {
+                        let k = if shot_kind == crate::WeaponKind::PlasmaPistol { 1u8 } else { 0u8 };
+                        (0.42f32, 36.0f32, 0.08f32, 0.06f32, k, 12u8)
+                    };
                     let bpos = [
-                        eye[0] + sdir[0] * 0.42 + sy * 0.08,
-                        eye[1] + sdir[1] * 0.42 - cy * 0.08,
-                        eye[2] + sdir[2] * 0.42 - 0.06,
+                        eye[0] + sdir[0] * start_t + sy * right_off,
+                        eye[1] + sdir[1] * start_t - cy * right_off,
+                        eye[2] + sdir[2] * start_t - down_off,
                     ];
-                    let bvel = [sdir[0] * 36.0, sdir[1] * 36.0, sdir[2] * 36.0];
-                    let bkind = if shot_kind == crate::WeaponKind::PlasmaPistol { 1 } else { 0 };
-                    w.spawn_visual_bolt(bkind, bpos, bvel, 12);
+                    let bvel = [sdir[0] * spd, sdir[1] * spd, sdir[2] * spd];
+                    w.spawn_visual_bolt(bkind, bpos, bvel, ttl);
                 }
             }
             if emit_grenade_fx {

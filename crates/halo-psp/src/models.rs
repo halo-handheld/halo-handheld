@@ -5162,6 +5162,7 @@ impl SharedAssets {
             if !vb.active { continue; }
             if vb.kind == 2 {
                 plasma_orb_cnt += 1;
+                plasma_bolt_cnt += 1;
             } else {
                 plasma_bolt_cnt += 1;
             }
@@ -5388,8 +5389,8 @@ impl SharedAssets {
                             );
                         }
                         ProjectileKind::OverchargedPlasma => {
-                            let r = 0.095 + 0.024 * pulse_wave;
-                            push_plasma_orb(verts, &mut wi, ppos, r, 0xC838_F048, 0xF068_FF80, 0xFFFF_FFF0);
+                            let r = 0.145 + 0.032 * pulse_wave;
+                            push_plasma_orb(verts, &mut wi, ppos, r, 0xD038_F44C, 0xF470_FF84, 0xFFFF_FFF4);
                         }
                         ProjectileKind::FuelRod => {
                             let r = 0.145 + 0.035 * pulse_wave;
@@ -5405,8 +5406,11 @@ impl SharedAssets {
                         0 => push_plasma_bolt(verts, &mut wi, vb.pos, vb.vel, 0xD0FF_A020, 0xF4FF_DC60, 0xFFFF_FCF4, 0.62, 0.052),
                         // Plasma Pistol: vivid Halo CE neon emerald-green bolt with white-hot core
                         1 => push_plasma_bolt(verts, &mut wi, vb.pos, vb.vel, 0xD030_F048, 0xF468_FF80, 0xFFF0_FFF4, 0.52, 0.048),
-                        // Overcharged Plasma Pistol EMP sphere
-                        _ => push_plasma_orb(verts, &mut wi, vb.pos, 0.11 + 0.025 * pulse_wave, 0xD838_F44C, 0xF878_FF88, 0xFFFF_FFF4),
+                        // Overcharged Plasma Pistol EMP sphere + luminous emerald comet tail
+                        _ => {
+                            push_plasma_bolt(verts, &mut wi, vb.pos, vb.vel, 0xC82C_EE44, 0xF068_FF80, 0xFFF4_FFF8, 0.72, 0.088);
+                            push_plasma_orb(verts, &mut wi, vb.pos, 0.165 + 0.035 * pulse_wave, 0xDC38_F44C, 0xF878_FF88, 0xFFFF_FFF4);
+                        }
                     }
                 }
                 if wi > 0 {

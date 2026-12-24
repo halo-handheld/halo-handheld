@@ -2804,10 +2804,10 @@ impl World {
             target_roll = (-r_in * 0.20 - diff.clamp(-0.5, 0.5) * 0.36).clamp(-0.30, 0.30);
 
             // Twin rapid-fire Ghost Plasma Cannons (paused during plasma boost)!
+            // Ghost cannons track horizontally with the hull yaw only — vertical camera look never tilts shots.
             if cv.fire && !boosting && allow_proj_fire && v.fire_cooldown == 0 {
                 v.fire_cooldown = 5;
-                let (sp, cp) = sim_sin_cos(self.bipeds[di].pitch.clamp(-0.45, 0.45));
-                let dir = [cy * cp, sy * cp, sp];
+                let dir = [cy, sy, 0.0];
                 for side in [-0.36f32, 0.36f32] {
                     let m = v.local_to_world([0.78, -side, 0.18]);
                     let gpivot = v.local_to_world([0.0, -side, 0.18]);

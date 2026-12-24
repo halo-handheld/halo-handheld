@@ -2468,7 +2468,17 @@ unsafe fn psp_main_inner() {
                             hud::set_mp_arena_profiles(menu.profile, ar.count as usize, ar.slots);
                         } else {
                             last_arena_roster = None;
-                            hud::set_mp_profiles(menu.profile, menu.lobby().map(|r| r.profiles()));
+                            let duel_profiles = menu.lobby().map(|r| r.profiles());
+                            if let Some(dp) = duel_profiles {
+                                duel.set_armor_colors([dp[0].ffa_color, dp[1].ffa_color]);
+                                duel.set_helmets([dp[0].helmet, dp[1].helmet]);
+                                let mut parts = [pack_format::campaign::Armor::STOCK; halo_net::play::MAX_PLAYERS];
+                                parts[0] = dp[0].armor;
+                                parts[1] = dp[1].armor;
+                                duel.set_armor_parts(parts);
+                                duel.set_visors([dp[0].visor_color, dp[1].visor_color]);
+                            }
+                            hud::set_mp_profiles(menu.profile, duel_profiles);
                         }
                         duel_session = mp_session::DuelSession::Playing {
                             duel,

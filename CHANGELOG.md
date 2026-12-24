@@ -13,11 +13,14 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ## [Unreleased]
 
-### Bug fixes:
-
 ### New features:
 
 ### Improvements:
+
+### Bug fixes:
+- Matched Ad-Hoc multiplayer custom armor, helmet, visor, and color syncing to Online and Local modes across match start and live state updates.
+- Locked Ghost plasma cannon fire to the horizontal plane of the vehicle's yaw so looking up or down with the camera no longer angles Ghost shots vertically.
+- Tuned Plasma Pistol battery drain to match Halo CE (5× more uncharged shots per full battery, slower drain while holding a full charge) and made the fully charged green plasma orb clearly visible leaving the barrel in Local, Ad-Hoc, and Online matches.
 
 ---
 
