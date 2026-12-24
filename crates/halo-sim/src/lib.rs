@@ -261,7 +261,7 @@ pub const WEAPON_PLASMA_RIFLE: WeaponSpec = WeaponSpec {
     mag_size: 100,
     fire_cooldown_ticks: 4,
     reload_ticks: 58,
-    damage: 11.0,
+    damage: 9.5,
     range_wu: 50.0,
     autoaim_range_wu: 25.0,
     tag_aim_assist_rad: 0.044, // ~2.5 deg (0.5 * 5.0 deg retail)
