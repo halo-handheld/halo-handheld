@@ -1368,8 +1368,8 @@ mod phase9_menu_tests {
         tap(&mut m, &mut cfg, btn::SQUARE, false);
         assert_eq!(m.profile_page, ProfilePage::Options);
         tap(&mut m, &mut cfg, btn::DOWN, false);
-        for exit in [btn::CROSS, btn::CIRCLE] {
         tap(&mut m, &mut cfg, btn::DOWN, false); // skip SERVICE TAG
+        for exit in [btn::CROSS, btn::CIRCLE] {
             tap(&mut m, &mut cfg, btn::CROSS, false);
             assert_eq!(m.profile_page, ProfilePage::Stats);
             tap(&mut m, &mut cfg, btn::DOWN, false);

@@ -288,7 +288,7 @@ fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
     let mut buf = [0u8; MAX_PACKET];
     let wire = pkt.encode(&mut buf).unwrap();
     let len = wire.len();
-    assert_eq!(len, 24 + 127);
+    assert_eq!(len, 24 + 151);
     assert_eq!(Packet::decode(wire), Ok(pkt));
     for n in 0..len {
         assert_eq!(Packet::decode(&wire[..n]), Err(Error::Length));
@@ -447,7 +447,7 @@ fn password_token_is_salted_by_attempt_and_plaintext_never_hits_the_wire() {
     assert_eq!(ta, password_token(SECRET, 5));
     let mut buf = [0; MAX_PACKET];
     let bytes = a.encode(&mut buf).unwrap();
-    assert_eq!(bytes.len(), HEADER + 54);
+    assert_eq!(bytes.len(), HEADER + 58);
     assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET));
     assert!(!bytes.windows(4).any(|w| w == b"MOSS"));
     // A token captured for one attempt cannot be replayed under another attempt id.
@@ -473,4 +473,81 @@ fn guest_surfaces_wrong_password_as_rejection() {
     let mut rbuf = [0; MAX_PACKET];
     guest.receive(&mut guest_room, A, 1, reply.encode(&mut rbuf).unwrap()).unwrap();
     assert_eq!(guest.phase(), Phase::Rejected(Refusal::Password));
+}
+
+#[test]
+fn service_tags_ride_hello_hello_locked_state_and_roster_at_exact_offsets() {
+    let tagged = PlayerProfile::from_bytes(b"MOSS", 3).with_service_tag(b"s06");
+    assert_eq!(tagged.service_tag_str(), "S06");
+    let mut buf = [0u8; MAX_PACKET];
+
+    // Hello: 29 manifest bytes + 21-byte tagged profile = 50; tag at payload 46..50.
+    let build = Manifest { profile: tagged, ..BUILD };
+    let pkt = Packet { message: Message::Hello(build), ..hello() };
+    let wire = pkt.encode(&mut buf).unwrap();
+    assert_eq!(wire.len(), HEADER + 50);
+    assert_eq!(&wire[HEADER + 29..HEADER + 50], &tagged.to_wire_tagged());
+    assert_eq!(&wire[HEADER + 46..HEADER + 50], b"S06\0");
+    assert_eq!(Packet::decode(wire), Ok(pkt));
+
+    // HelloLocked: Hello + u64 token at payload 50..58.
+    let locked = Packet { message: Message::HelloLocked { manifest: build, token: 0x0102_0304_0506_0708 }, ..hello() };
+    let wire = locked.encode(&mut buf).unwrap();
+    assert_eq!(wire.len(), HEADER + 58);
+    assert_eq!(&wire[HEADER + 50..HEADER + 58], &0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(Packet::decode(wire), Ok(locked));
+
+    // State: rules(5) + ready(1) + host profile 6..27 + guest profile 27..48.
+    let guest = PlayerProfile::from_bytes(b"CHIEF", 1).with_service_tag(b"117");
+    let state = Packet {
+        session: 1, revision: 1,
+        message: Message::State {
+            rules: Rules::DUEL, host_ready: true, guest_ready: false,
+            host_profile: tagged, guest_profile: guest,
+        },
+        ..hello()
+    };
+    let wire = state.encode(&mut buf).unwrap();
+    assert_eq!(wire.len(), HEADER + 48);
+    assert_eq!(&wire[HEADER + 6..HEADER + 27], &tagged.to_wire_tagged());
+    assert_eq!(&wire[HEADER + 27..HEADER + 48], &guest.to_wire_tagged());
+    assert_eq!(Packet::decode(wire), Ok(state));
+
+    // Roster: seats at 12 + 21*i, last_kills at 138..150, countdown byte at 150, payload 151.
+    let mut roster = ArenaRoster::EMPTY;
+    roster.count = 6;
+    roster.max_players = 6;
+    roster.local_seat = 1;
+    roster.last_kills = [1, 2, 3, 4, 5, 6];
+    roster.countdown_secs = 9;
+    for i in 0..6 {
+        let tag = [b'A' + i as u8, b'0' + i as u8];
+        roster.slots[i] = PlayerProfile::from_bytes(&[b'P', b'1' + i as u8], i as u8).with_service_tag(&tag);
+    }
+    let pkt = Packet {
+        session: 1, revision: 1,
+        message: Message::Roster { rules: Rules::DUEL, host_ready: false, guest_ready: false, roster },
+        ..hello()
+    };
+    let wire = pkt.encode(&mut buf).unwrap();
+    assert_eq!(wire.len(), HEADER + 151);
+    assert!(wire.len() <= MAX_PACKET);
+    for i in 0..6 {
+        let off = HEADER + 12 + i * 21;
+        assert_eq!(&wire[off..off + 21], &roster.slots[i].to_wire_tagged());
+    }
+    assert_eq!(u16::from_le_bytes([wire[HEADER + 138], wire[HEADER + 139]]), 1);
+    assert_eq!(wire[HEADER + 150], 9);
+    let Ok(Packet { message: Message::Roster { roster: back, .. }, .. }) = Packet::decode(wire) else { panic!() };
+    assert_eq!(back.slots[4].service_tag_str(), "E4");
+
+    // Corrupt service-tag bytes (lowercase / control / non-ASCII) are rejected, never sanitized.
+    let mut bad = pkt.encode(&mut buf).unwrap().to_vec();
+    bad[HEADER + 12 + 17] = b'a';
+    assert_eq!(Packet::decode(&bad), Err(Error::Fields));
+    // Legacy-length payloads from rev 18 peers (46/54/40/127 B) are length errors, not misparses.
+    let legacy = Packet { message: Message::Hello(BUILD), ..hello() }.encode(&mut buf).unwrap().to_vec();
+    let mut old = legacy[..HEADER + 46].to_vec();
+    old[6..8].copy_from_slice(&46u16.to_le_bytes());
+    assert_eq!(Packet::decode(&old), Err(Error::Length));
 }

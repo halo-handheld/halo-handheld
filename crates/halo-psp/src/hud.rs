@@ -1122,7 +1122,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     && world.mp_config.team2_bots == 0
                     && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2;
                 let sname = mp_seat_name(spec_idx, is_net_mp, world.player_index, world.bipeds[spec_idx].name_id);
-                let _ = write!(&mut sbuf, "SPECTATING {}   [L] / [R]", sname);
+                let stag = mp_seat_tag(spec_idx, is_net_mp, world.player_index);
+                let mut nbuf = StackBuf::<28>::new();
+                let _ = write!(&mut sbuf, "SPECTATING {}   [L] / [R]", tagged_label(&mut nbuf, sname, stag));
             } else if world.has_spectate_candidates() {
                 scol = 0xD8FF_D25C;
                 let _ = write!(&mut sbuf, "[L] / [R] SPECTATE");
