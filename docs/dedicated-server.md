@@ -54,9 +54,9 @@ No public directory is preconfigured. The server accepts a hostname or IPv4 addr
 
 ### Turn discovery off
 
-- **One build switch for all targets**. Set `HALO_DISCOVERY=0` when building both programs and the game. The resulting PSP build hides the shortcut and skips directory, broadcast and favorite probes. The game server skips registration and discovery replies. The directory exits before binding a socket.
+- **One build switch for all targets**. Set `HALO_DISCOVERY=0` when building both programs and the game. The resulting PSP build hides the shortcut and skips directory, broadcast and favorite probes. The game server skips public `--master` registration but still answers direct LAN and favorite `Ping` probes, so IP-based discovery keeps working. The directory exits before binding a socket.
 - **Existing PSP or PPSSPP build**. Put `off` in `PSP/GAME/HALO/discovery.txt` and restart. Remove the file to restore defaults. The optional value `unicast` suppresses only broadcasts.
-- **Existing host binaries**. Launch with `--no-discovery` or set `HALO_DISCOVERY=0` in the host process environment. Restart any running processes to change the setting. This keeps direct-IP games available. A PSP setting cannot change a remote server.
+- **Existing host binaries**. Launch with `--no-discovery` or set `HALO_DISCOVERY=0` in the host process environment. Restart any running processes to change the setting. This skips public directory registration only: LAN and favorite `Ping` probes are still answered and direct-IP games stay available. A PSP setting cannot change a remote server.
 
 ```sh
 export HALO_DISCOVERY=0

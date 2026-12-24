@@ -12,19 +12,20 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
-
-### Bug fixes:
-
-- Fixed XMB `DISC_VERSION` stamping (`2.1.0` now shows `2.10`, not `2.01`) in `tools/build-eboot.sh`.
-- `halo-server --no-discovery` no longer drops direct LAN / favorite `Ping` probes; it now only skips public `--master` registration (wire-compatible, no `SIMULATION_REVISION` change).
+*No `SIMULATION_REVISION` / wire change (still 20); input defaults, host-side AI, server and PSP robustness only.*
 
 ### New features:
 
 ### Improvements:
+- Default controls are now **Stick Moves** with D-Pad Down = Jump and D-Pad Up = Crouch (older saved Jump bindings migrate to D-Pad Down).
+- Bots now find their way to every high ledge, ramp and teleporter on Blood Gulch, Battle Creek, Hang 'Em High and Chill Out instead of walking into walls or off ledges; a new automated route audit covers all five maps (and every ladder on Battle Creek and Wizard).
+- `tools/dev.py build` now checks the `halo-psp.prx` RAM footprint (<= 4 MiB) separately from the `EBOOT.PBP` storage size (<= 5 MiB).
+- `halo-server` lobby/loading paths no longer `unwrap()` client slots, so a stale slot can't panic a 24/7 server; dead-code warnings removed.
 
-- Default controls are now Stick Moves with D-Pad Down = Jump and D-Pad Up = Crouch (input-only; no `SIMULATION_REVISION` / wire impact).
-- `tools/dev.py build` now checks `halo-psp.prx` RAM footprint (<= 4 MiB) separately from `EBOOT.PBP` storage size (<= 5 MiB).
-- `halo-server` lobby/loading hot paths no longer `unwrap()` client slots, so a stale slot can't panic a 24/7 server; dead-code warnings removed.
+### Bug fixes:
+- `halo-server --no-discovery` no longer drops direct LAN / favorite `Ping` probes; it now only skips public `--master` registration.
+- Fixed XMB `DISC_VERSION` stamping (`2.1.0` now shows `2.10`, not `2.01`) in `tools/build-eboot.sh`.
+- PSP: replaced 6 runtime `unwrap()`s with graceful guards (an unexpected state now fails the load cleanly instead of aborting the game) and declared the `trailer-cam` feature.
 
 ---
 
