@@ -274,7 +274,9 @@ impl Packet {
                     let off = ROSTER_KILLS + i * 2;
                     data[off..off + 2].copy_from_slice(&k.to_le_bytes());
                 }
-                data[ROSTER_COUNTDOWN] = (roster.countdown_secs & 0x7F) | ((roster.in_progress as u8) << 7);
+                data[ROSTER_COUNTDOWN] = (roster.countdown_secs & 0x3F)
+                    | ((roster.warmup as u8) << 6)
+                    | ((roster.in_progress as u8) << 7);
                 (10, ROSTER_LEN as u16)
             }
             Message::RejectVersion { required, revision } => {
@@ -443,8 +445,9 @@ impl Packet {
                     slots,
                     last_winner: data[11],
                     last_kills,
-                    countdown_secs: data[ROSTER_COUNTDOWN] & 0x7F,
+                    countdown_secs: data[ROSTER_COUNTDOWN] & 0x3F,
                     in_progress: (data[ROSTER_COUNTDOWN] & 0x80) != 0,
+                    warmup: (data[ROSTER_COUNTDOWN] & 0x40) != 0,
                 };
                 if !roster.valid() { return Err(Error::Fields); }
                 Message::Roster {

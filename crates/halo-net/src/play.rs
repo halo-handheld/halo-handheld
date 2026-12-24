@@ -1,7 +1,10 @@
 //! Duel channel. Each round has one host-selected start tick.
 //! Input and snapshot ticks double as sequence numbers. Addresses and clocks
 //! never cross this boundary. Integers and finite binary32 values are LE.
-use crate::lobby::{protocol::newer, LoadFailure, LoadTicket, Seat, MAX_ARENA_PLAYERS};
+use crate::lobby::{
+    protocol::newer, ChatText, LoadFailure, LoadTicket, LobbyChat, Seat, LOBBY_CHAT_MAX_LEN,
+    MAX_ARENA_PLAYERS,
+};
 use pack_format::campaign::MpMode;
 
 const MAGIC: &[u8; 4] = b"HPGM";
@@ -645,7 +648,24 @@ pub enum Body {
     Ping,
     /// Client reply to `Body::Ping` carrying the echoed server timestamp in `tick`.
     PingEcho,
+    /// Warmup -> Live transition (server to client, kind 12, 5 B payload). `epoch` is a
+    /// monotonically increasing reset generation; `live_start_tick` is the server tick the
+    /// fresh Live round starts on. Re-sent every `BEACON_INTERVAL` for ~1 s until the seat
+    /// echoes (`PingEcho`/`Input`) or the normal ArenaCountdown flow replaces it.
+    PhaseReset { epoch: u8, live_start_tick: u32 },
+    /// Client -> server in-game chat line (kind 13, 37 B payload: len + 36 text bytes).
+    ChatSend(ChatText),
+    /// Server -> client broadcast chat line (kind 14, 55 B payload, same layout as `LobbyChat`
+    /// without the lobby header: seq u32, sender_len, sender[12], color, text_len, text[36]).
+    Chat(LobbyChat),
 }
+
+/// Wire size of `Body::ChatSend` (`ChatText`: length byte + 36 text bytes).
+pub const CHAT_SEND_BYTES: usize = 1 + LOBBY_CHAT_MAX_LEN;
+/// Wire size of `Body::Chat` (`LobbyChat`).
+pub const CHAT_BYTES: usize = 4 + 1 + 12 + 1 + 1 + LOBBY_CHAT_MAX_LEN;
+/// Wire size of `Body::PhaseReset`.
+pub const PHASE_RESET_BYTES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Packet {
@@ -862,6 +882,27 @@ impl Packet {
             }
             Body::Ping => (10, 0),
             Body::PingEcho => (11, 0),
+            Body::PhaseReset { epoch, live_start_tick } => {
+                data[0] = epoch;
+                data[1..5].copy_from_slice(&live_start_tick.to_le_bytes());
+                (12, PHASE_RESET_BYTES)
+            }
+            Body::ChatSend(chat) => {
+                if !chat.valid() { return None; }
+                data[0] = chat.len;
+                data[1..CHAT_SEND_BYTES].copy_from_slice(&chat.text);
+                (13, CHAT_SEND_BYTES)
+            }
+            Body::Chat(msg) => {
+                if !msg.valid() { return None; }
+                data[0..4].copy_from_slice(&msg.seq.to_le_bytes());
+                data[4] = msg.sender_len;
+                data[5..17].copy_from_slice(&msg.sender);
+                data[17] = msg.sender_color;
+                data[18] = msg.text.len;
+                data[19..CHAT_BYTES].copy_from_slice(&msg.text.text);
+                (14, CHAT_BYTES)
+            }
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -888,6 +929,32 @@ impl Packet {
             (Seat::Guest, 6, 0) if tick < COUNTDOWN_TICKS && tick % BEACON_INTERVAL == 0 => Body::Pong,
             (Seat::Guest, 10, 0) => Body::Ping,
             (Seat::Host, 11, 0) => Body::PingEcho,
+            (Seat::Guest, 12, PHASE_RESET_BYTES) => Body::PhaseReset {
+                epoch: data[0],
+                live_start_tick: word(data, 1),
+            },
+            (Seat::Host, 13, CHAT_SEND_BYTES) => {
+                let mut text = [0u8; LOBBY_CHAT_MAX_LEN];
+                text.copy_from_slice(&data[1..CHAT_SEND_BYTES]);
+                let chat = ChatText { text, len: data[0] };
+                if !chat.valid() { return None; }
+                Body::ChatSend(chat)
+            }
+            (Seat::Guest, 14, CHAT_BYTES) => {
+                let mut sender = [0u8; 12];
+                sender.copy_from_slice(&data[5..17]);
+                let mut text = [0u8; LOBBY_CHAT_MAX_LEN];
+                text.copy_from_slice(&data[19..CHAT_BYTES]);
+                let msg = LobbyChat {
+                    seq: word(data, 0),
+                    sender,
+                    sender_len: data[4],
+                    sender_color: data[17],
+                    text: ChatText { text, len: data[18] },
+                };
+                if !msg.valid() { return None; }
+                Body::Chat(msg)
+            }
             (Seat::Host, 2, 0) if tick < COUNTDOWN_TICKS => Body::Ack,
             (Seat::Host, 3, 6 | 12 | 18) => {
                 let mut samples = [Movement::default(); 3];
@@ -1038,5 +1105,114 @@ impl Packet {
             _ => return None,
         };
         Some(Self { start, tick, body })
+    }
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use super::*;
+    use crate::lobby::{Rules, SIMULATION_REVISION};
+    use pack_format::campaign::PlayerProfile;
+
+    fn ticket(seat: Seat) -> LoadTicket {
+        LoadTicket { seat, session: 10, attempt: 11, revision: 12, round: 13, digest: 14, rules: Rules::DUEL }
+    }
+
+    fn chat_msg(seq: u32, text: &str) -> LobbyChat {
+        LobbyChat::from_profile(seq, PlayerProfile::from_bytes(b"ALEX", 3), ChatText::from_str(text).unwrap())
+    }
+
+    #[test]
+    fn warmup_wire_is_revision_20() {
+        assert_eq!(SIMULATION_REVISION, 20);
+    }
+
+    #[test]
+    fn phase_reset_kind_12_round_trips_with_exact_layout() {
+        let packet = Packet { start: 77, tick: 123, body: Body::PhaseReset { epoch: 3, live_start_tick: 0xA1B2_C3D4 } };
+        let mut buf = [0; MAX_BYTES];
+        let data = packet.encode(ticket(Seat::Host), &mut buf).unwrap();
+        assert_eq!(data.len(), HEADER + 5);
+        assert_eq!(data[5], 12);
+        assert_eq!(&data[6..8], &5u16.to_le_bytes());
+        assert_eq!(data[HEADER], 3);
+        assert_eq!(&data[HEADER + 1..], &0xA1B2_C3D4u32.to_le_bytes());
+        assert_eq!(Packet::decode(ticket(Seat::Guest), data), Some(packet));
+        // Direction bound: only the client may accept it.
+        assert_eq!(Packet::decode(ticket(Seat::Host), data), None);
+        // Wrong lengths are rejected.
+        for len in 0..data.len() {
+            assert_eq!(Packet::decode(ticket(Seat::Guest), &data[..len]), None);
+        }
+        let mut long = data.to_vec();
+        long.push(0);
+        long[6] = 6;
+        assert_eq!(Packet::decode(ticket(Seat::Guest), &long), None);
+    }
+
+    #[test]
+    fn chat_send_kind_13_round_trips_and_rejects_malformed() {
+        let chat = ChatText::from_str("good luck!").unwrap();
+        let packet = Packet { start: 1, tick: 9, body: Body::ChatSend(chat) };
+        let mut buf = [0; MAX_BYTES];
+        let data = packet.encode(ticket(Seat::Guest), &mut buf).unwrap().to_vec();
+        assert_eq!(data.len(), HEADER + 37);
+        assert_eq!(data[5], 13);
+        assert_eq!(Packet::decode(ticket(Seat::Host), &data), Some(packet));
+        assert_eq!(Packet::decode(ticket(Seat::Guest), &data), None);
+        for len in 0..data.len() {
+            assert_eq!(Packet::decode(ticket(Seat::Host), &data[..len]), None);
+        }
+        for (i, v) in [(HEADER, 0u8), (HEADER, 37), (HEADER, 200)] {
+            let mut bad = data.clone();
+            bad[i] = v;
+            assert_eq!(Packet::decode(ticket(Seat::Host), &bad), None, "len byte {v}");
+        }
+        // Non-zero padding after `len`, invalid UTF-8 and control bytes are rejected.
+        let mut bad = data.clone();
+        bad[HEADER + 1 + 30] = b'X';
+        assert_eq!(Packet::decode(ticket(Seat::Host), &bad), None);
+        let mut bad = data.clone();
+        bad[HEADER + 1] = 0xFF;
+        assert_eq!(Packet::decode(ticket(Seat::Host), &bad), None);
+        let mut bad = data.clone();
+        bad[HEADER + 1] = 0x07;
+        assert_eq!(Packet::decode(ticket(Seat::Host), &bad), None);
+        // An invalid ChatText never encodes.
+        let invalid = Packet { body: Body::ChatSend(ChatText::EMPTY), ..packet };
+        assert!(invalid.encode(ticket(Seat::Guest), &mut buf).is_none());
+    }
+
+    #[test]
+    fn chat_kind_14_round_trips_and_rejects_malformed() {
+        let msg = chat_msg(41, "nice shot!");
+        let packet = Packet { start: 1, tick: 9, body: Body::Chat(msg) };
+        let mut buf = [0; MAX_BYTES];
+        let data = packet.encode(ticket(Seat::Host), &mut buf).unwrap().to_vec();
+        assert_eq!(data.len(), HEADER + 55);
+        assert_eq!(data[5], 14);
+        assert_eq!(&data[HEADER..HEADER + 4], &41u32.to_le_bytes());
+        assert_eq!(Packet::decode(ticket(Seat::Guest), &data), Some(packet));
+        assert_eq!(Packet::decode(ticket(Seat::Host), &data), None);
+        for len in 0..data.len() {
+            assert_eq!(Packet::decode(ticket(Seat::Guest), &data[..len]), None);
+        }
+        // seq 0, sender_len 0/13, and text_len 0 are invalid.
+        for (i, v) in [(HEADER, 0u8), (HEADER + 4, 0), (HEADER + 4, 13), (HEADER + 18, 0), (HEADER + 18, 37)] {
+            let mut bad = data.clone();
+            if i == HEADER { bad[HEADER..HEADER + 4].copy_from_slice(&[0; 4]); } else { bad[i] = v; }
+            assert_eq!(Packet::decode(ticket(Seat::Guest), &bad), None, "byte {i}={v}");
+        }
+        let seqless = Packet { body: Body::Chat(LobbyChat { seq: 0, ..msg }), ..packet };
+        assert!(seqless.encode(ticket(Seat::Host), &mut buf).is_none());
+    }
+
+    #[test]
+    fn multilingual_chat_survives_in_game_frames() {
+        let chat = ChatText::from_str("스파르탄 GG").unwrap();
+        let mut buf = [0; MAX_BYTES];
+        let send = Packet { start: 0, tick: 0, body: Body::ChatSend(chat) };
+        let data = send.encode(ticket(Seat::Guest), &mut buf).unwrap();
+        assert_eq!(Packet::decode(ticket(Seat::Host), data), Some(send));
     }
 }

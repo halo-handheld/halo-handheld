@@ -551,3 +551,45 @@ fn service_tags_ride_hello_hello_locked_state_and_roster_at_exact_offsets() {
     old[6..8].copy_from_slice(&46u16.to_le_bytes());
     assert_eq!(Packet::decode(&old), Err(Error::Length));
 }
+
+#[test]
+fn roster_warmup_bit6_keeps_151_bytes_and_rejects_countdown_over_60() {
+    let mut roster = ArenaRoster::EMPTY;
+    roster.count = 3;
+    roster.max_players = 6;
+    roster.countdown_secs = 25;
+    roster.warmup = true;
+    roster.in_progress = true;
+    let mk = |roster| Packet {
+        session: 1, revision: 1,
+        message: Message::Roster { rules: Rules::DUEL, host_ready: false, guest_ready: false, roster },
+        ..hello()
+    };
+    let mut buf = [0u8; MAX_PACKET];
+    let wire = mk(roster).encode(&mut buf).unwrap().to_vec();
+    assert_eq!(wire.len(), HEADER + 151, "roster length must not change");
+    assert_eq!(wire[HEADER + 150], 0x80 | 0x40 | 25);
+    let Ok(Packet { message: Message::Roster { roster: back, .. }, .. }) = Packet::decode(&wire) else { panic!() };
+    assert!(back.warmup && back.in_progress);
+    assert_eq!(back.countdown_secs, 25);
+
+    // Warmup alone (no in_progress) and the three-flag combinations round-trip.
+    for (warmup, in_progress, secs) in [(true, false, 0u8), (false, true, 60), (true, true, 60), (false, false, 1)] {
+        let r = ArenaRoster { warmup, in_progress, countdown_secs: secs, ..roster };
+        let wire = mk(r).encode(&mut buf).unwrap().to_vec();
+        let Ok(Packet { message: Message::Roster { roster: back, .. }, .. }) = Packet::decode(&wire) else { panic!() };
+        assert_eq!((back.warmup, back.in_progress, back.countdown_secs), (warmup, in_progress, secs));
+    }
+
+    // Decoder rejects 61..=63 in the 6-bit countdown field, regardless of flag bits.
+    for secs in 61..=63u8 {
+        for flags in [0u8, 0x40, 0x80, 0xC0] {
+            let mut bad = wire.clone();
+            bad[HEADER + 150] = flags | secs;
+            assert_eq!(Packet::decode(&bad), Err(Error::Fields), "secs={secs} flags={flags:#x}");
+        }
+    }
+    // Encoder refuses an out-of-range countdown rather than leaking it into bit 6.
+    assert!(mk(ArenaRoster { countdown_secs: 61, ..roster }).encode(&mut buf).is_err());
+    assert!(mk(ArenaRoster { countdown_secs: 64, ..roster }).encode(&mut buf).is_err());
+}

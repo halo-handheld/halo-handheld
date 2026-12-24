@@ -186,7 +186,10 @@ impl Client {
 
 #[derive(Clone, Copy)]
 struct Launch {
+    /// Humans loaded into the round (`1` for a solo Warmup).
     count: usize,
+    /// Unscored Warmup round (`count` may be 1) instead of a Live match.
+    warmup: bool,
     team_mask: u8,
     slots: [Option<usize>; MAX_PLAYERS],
     tickets: [Option<LoadTicket>; MAX_PLAYERS],
@@ -266,6 +269,16 @@ struct Arena {
     loading: bool,
     loading_slots: [Option<usize>; MAX_PLAYERS],
     loading_count: usize,
+    /// Warmup Arena: the first ready human starts an unscored, always-joinable Warmup round.
+    warmup_enabled: bool,
+    /// The current load will start a Warmup round (not a classic all-ready Live launch).
+    loading_warmup: bool,
+    /// A Warmup round is running (joins never cancel its countdown).
+    warmup_active: bool,
+    /// Warmup -> Live countdown shown to clients through the roster (`0` = none).
+    warmup_countdown_secs: u8,
+    /// Broadcast chat lines still to be fanned out to round clients as `Body::Chat`.
+    round_chat_out: Vec<LobbyChat>,
     round_seats: [Option<usize>; MAX_PLAYERS],
     seat_profiles: [PlayerProfile; MAX_PLAYERS],
     roster_resends: [u8; MAX_PLAYERS],
@@ -468,6 +481,10 @@ impl Arena {
         self.countdown_started = None;
         self.countdown_fast = false;
         self.loading = false;
+        self.loading_warmup = false;
+        self.warmup_active = false;
+        self.warmup_countdown_secs = 0;
+        self.round_chat_out.clear();
         self.loading_slots = [None; MAX_PLAYERS];
         self.loading_count = 0;
         self.round_seats = [None; MAX_PLAYERS];
@@ -496,6 +513,7 @@ impl Arena {
             last_kills: self.last_kills,
             countdown_secs,
             in_progress: false,
+            warmup: false,
         };
         let mut first_other = None;
         let mut others_ready = true;
@@ -572,8 +590,9 @@ impl Arena {
             slots,
             last_winner: u8::MAX,
             last_kills: [0; MAX_PLAYERS],
-            countdown_secs: 0,
+            countdown_secs: if g.is_warmup() { self.warmup_countdown_secs } else { 0 },
             in_progress: true,
+            warmup: g.is_warmup(),
         };
         let host_prof = (0..count)
             .find(|&i| i != local_idx)
@@ -593,8 +612,9 @@ impl Arena {
             slots: self.seat_profiles,
             last_winner: u8::MAX,
             last_kills: [0; MAX_PLAYERS],
-            countdown_secs: 0,
+            countdown_secs: if g.is_warmup() { self.warmup_countdown_secs } else { 0 },
             in_progress: true,
+            warmup: g.is_warmup(),
         }
     }
 
@@ -682,7 +702,8 @@ impl Arena {
                 );
             };
             self.seed = self.seed.wrapping_add(1).max(1);
-            if self.countdown_started.take().is_some() {
+            // Warmup is always joinable: a newcomer never cancels an in-flight warmup countdown.
+            if !self.warmup_active && self.countdown_started.take().is_some() {
                 self.countdown_fast = false;
                 println!("Lobby countdown cancelled — new player joined.");
             }
@@ -729,7 +750,18 @@ impl Arena {
             self.chat_history.rotate_left(1);
             self.chat_history[LOBBY_CHAT_HISTORY - 1] = Some(msg);
         }
-        for entry in &mut self.clients[..self.max_players] {
+        // One history ring, two transports: lobby-state clients get `Message::Chat`, clients
+        // inside a round get `Body::Chat` (queued here, drained by `pump_round_chat`).
+        if self.round_seats.iter().any(Option::is_some) {
+            if self.round_chat_out.len() >= 16 {
+                self.round_chat_out.remove(0);
+            }
+            self.round_chat_out.push(msg);
+        }
+        for (slot, entry) in self.clients[..self.max_players].iter_mut().enumerate() {
+            if self.round_seats.contains(&Some(slot)) {
+                continue;
+            }
             let Some(c) = entry.as_mut().filter(|c| c.joined.is_some() && c.lobby.has_guest()) else {
                 continue;
             };
@@ -737,6 +769,114 @@ impl Arena {
             if let Ok(pkt) = c.admission.chat_packet(&c.lobby, msg) {
                 c.reply(&self.socket, pkt);
             }
+        }
+    }
+
+    /// Bridge in-round chat both ways: `Body::ChatSend` from round clients joins the shared
+    /// history/lobby fan-out, and every queued broadcast line goes out to round clients as `Body::Chat`.
+    fn pump_round_chat(&mut self, g: &mut Round<'_>, now: u32) {
+        let incoming = g.take_chat();
+        for r in 0..MAX_PLAYERS {
+            let (Some(chat), Some(slot)) = (incoming[r], self.round_seats[r]) else { continue };
+            let Some(c) = self.clients[slot].as_mut() else { continue };
+            if !chat.valid() || now.wrapping_sub(c.last_chat_ms) < CHAT_COOLDOWN_MS {
+                continue;
+            }
+            c.last_chat_ms = now;
+            let sender = c.lobby.profile(Seat::Guest);
+            self.chat_seq = self.chat_seq.wrapping_add(1).max(1);
+            let entry = LobbyChat::from_profile(self.chat_seq, sender, chat);
+            println!("[CHAT] {}: {}", entry.sender_str(), entry.text_str());
+            self.broadcast_lobby_chat(entry);
+        }
+        for msg in core::mem::take(&mut self.round_chat_out) {
+            let packets = g.chat_packets(msg);
+            for r in 0..g.player_count() {
+                let Some(pkt) = packets[r] else { continue };
+                let Some(slot) = self.round_seats[r] else { continue };
+                let Some(c) = self.clients[slot].as_ref() else { continue };
+                let Some(t) = g.tickets[r] else { continue };
+                let mut buf = [0; play::MAX_BYTES];
+                if let Some(bytes) = pkt.encode(t, &mut buf) {
+                    c.data(&self.socket, bytes);
+                }
+            }
+        }
+    }
+
+    /// Warmup countdown / Warmup -> Live transition. Mirrors the lobby timing: every human ready
+    /// -> `countdown_ms` (5 s default), otherwise the 25 s auto-start. Needs >= 2 humans and
+    /// balanced teams; joins never cancel it. At zero the round flips to Live once every human seat
+    /// has answered at least one ping (otherwise it holds on `1`).
+    fn warmup_tick(&mut self, now: u32, g: &mut Round<'_>) {
+        if !g.is_warmup() {
+            return;
+        }
+        let hmask = g.human_mask();
+        let (mut humans, mut ready) = (0usize, 0usize);
+        for r in 0..g.player_count() {
+            if (hmask & (1 << r)) == 0 {
+                continue;
+            }
+            humans += 1;
+            let seat_ready = self.round_seats[r]
+                .and_then(|slot| self.clients[slot].as_ref())
+                .is_some_and(|c| c.lobby.is_ready(Seat::Guest));
+            ready += usize::from(seat_ready);
+        }
+        let balanced = !self.rules.mode.is_team() || g.humans_balanced();
+        let (mut secs, mut go) = (0u8, false);
+        if humans >= 2 && balanced {
+            let all_ready = ready == humans;
+            let (window, fast) = if all_ready { (self.countdown_ms, true) } else { (self.auto_start_ms, false) };
+            if window == 0 {
+                go = all_ready;
+                if !go {
+                    self.countdown_started = None;
+                    self.countdown_fast = false;
+                }
+            } else {
+                let started = match (self.countdown_started, self.countdown_fast) {
+                    (Some(t), f) if f == fast => t,
+                    // Auto-start -> everyone ready: shrink the remaining time to the fast window.
+                    (Some(t), false) => {
+                        let rem_ms = self.auto_start_ms.saturating_sub(now.wrapping_sub(t));
+                        if rem_ms <= self.countdown_ms { now.wrapping_sub(self.countdown_ms - rem_ms) } else { now }
+                    }
+                    _ => now,
+                };
+                if self.countdown_started.is_none() {
+                    println!("Warmup countdown started for {humans} players ({}s)...", window.div_ceil(1000));
+                }
+                self.countdown_started = Some(started);
+                self.countdown_fast = fast;
+                let elapsed = now.wrapping_sub(started);
+                if elapsed >= window {
+                    go = true;
+                } else {
+                    secs = (window - elapsed).div_ceil(1000).clamp(1, 60) as u8;
+                }
+            }
+        } else if self.countdown_started.take().is_some() {
+            self.countdown_fast = false;
+            println!("Warmup countdown cancelled.");
+        }
+        if go {
+            secs = 1;
+            let nonce = now.wrapping_add(self.seed);
+            if g.begin_live(nonce) {
+                println!("Warmup over — {humans} players go Live (epoch {}).", g.epoch());
+                self.countdown_started = None;
+                self.countdown_fast = false;
+                self.warmup_active = false;
+                self.warmup_countdown_secs = 0;
+                self.broadcast_live_roster(g, now);
+                return;
+            }
+        }
+        if secs != self.warmup_countdown_secs {
+            self.warmup_countdown_secs = secs;
+            self.broadcast_live_roster(g, now);
         }
     }
 
@@ -1035,6 +1175,11 @@ impl Arena {
                                     );
                                 }
                                 if let Some(g) = game.as_deref() {
+                                    if g.is_warmup() {
+                                        // Warmup joiners are auto-READY (the lobby READY row is hidden).
+                                        let c = self.clients[slot].as_mut().unwrap();
+                                        let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), true);
+                                    }
                                     let (roster, host_prof) = self.build_jip_roster_for(slot, g);
                                     let c = self.clients[slot].as_mut().unwrap();
                                     c.lobby.set_arena_roster(Some(roster));
@@ -1043,9 +1188,20 @@ impl Arena {
                                     if let Ok(pkt) = c.admission.snapshot(&c.lobby) {
                                         c.reply(&self.socket, pkt);
                                     }
+                                    for msg in self.chat_history.iter().copied().flatten() {
+                                        c.lobby.push_chat(msg);
+                                        if let Ok(pkt) = c.admission.chat_packet(&c.lobby, msg) {
+                                            c.reply(&self.socket, pkt);
+                                        }
+                                    }
                                 } else if !self.loading {
                                     let assigned_team = self.balanced_team_for_join(slot);
                                     self.clients[slot].as_mut().unwrap().team = assigned_team;
+                                    if self.warmup_enabled && self.vote.is_none() {
+                                        // Warmup Arena: joiners are auto-READY.
+                                        let c = self.clients[slot].as_mut().unwrap();
+                                        let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), true);
+                                    }
                                     self.countdown_started = None;
                                     self.countdown_fast = false;
                                     let (roster, other_prof, other_ready) =
@@ -1266,6 +1422,7 @@ impl Arena {
         let mut countdown_secs = 0u8;
         let mut launch_now = false;
         let mut auto_launch = false;
+        let mut warmup_launch = false;
         if !in_game && !self.loading {
             let mut joined_count = 0usize;
             let mut ready_count = 0usize;
@@ -1289,7 +1446,14 @@ impl Arena {
                     all_ready = false;
                 }
             }
-            if joined_count >= 2 && !any_connecting && self.lobby_teams_balanced() {
+            if self.warmup_enabled {
+                // Warmup Arena: no lobby countdown. The first ready human loads straight into an
+                // unscored, always-joinable Warmup round (the map vote still gets its 15 s first).
+                if ready_count >= 1 && self.vote.is_none() {
+                    launch_now = true;
+                    warmup_launch = true;
+                }
+            } else if joined_count >= 2 && !any_connecting && self.lobby_teams_balanced() {
                 if all_ready && ready_count == joined_count && self.vote.is_none() {
                     if self.countdown_ms == 0 {
                         launch_now = true;
@@ -1434,6 +1598,7 @@ impl Arena {
         }
 
         if let Some(g) = game.as_deref_mut() {
+            self.warmup_active = g.is_warmup();
             // Advance any Join-in-Progress clients independently without pausing the live round.
             let mut jip_joined = false;
             for slot in 0..self.max_players {
@@ -1447,7 +1612,13 @@ impl Arena {
                     continue;
                 }
                 if !c.lobby.loading() {
-                    if c.lobby.is_ready(Seat::Guest) && g.accepts_jip() {
+                    // Warmup joiners are auto-ready; an unscored round never waits on a READY press.
+                    if g.is_warmup() && !c.lobby.is_ready(Seat::Guest) {
+                        let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), true);
+                    }
+                    // During the Live 3-2-1 countdown latecomers are queued: they preload and
+                    // enter the moment the countdown ends.
+                    if c.lobby.is_ready(Seat::Guest) && (g.accepts_jip() || g.joins_queued()) {
                         let _ = c.lobby.set_ready(Seat::Host, c.lobby.revision(), true);
                         if c.admission.begin_load(&mut c.lobby, now).is_ok() {
                             if let Ok(Some((_, pkt))) = c.admission.poll(&mut c.lobby, now) {
@@ -1462,9 +1633,13 @@ impl Arena {
                         }
                     }
                 } else if let Some(st) = c.lobby.load_status() {
-                    if !g.accepts_jip() {
+                    if !g.accepts_jip() && !g.joins_queued() {
                         c.cancel_midmatch_join(&self.socket);
                     } else if st.confirmed {
+                        if !g.accepts_jip() {
+                            // Queued behind the Live countdown; stay confirmed and wait.
+                            continue;
+                        }
                         let prof = c.lobby.profile(Seat::Guest);
                         if let Some(r) = g.join_in_progress(st.ticket, prof, now) {
                             self.round_seats[r] = Some(slot);
@@ -1520,7 +1695,9 @@ impl Arena {
             if !g.can_continue() {
                 return None;
             }
+            self.warmup_tick(now, g);
             return Some(Launch {
+                warmup: g.is_warmup(),
                 count: g.player_count(),
                 team_mask: g.team_mask(),
                 slots: self.round_seats,
@@ -1528,7 +1705,48 @@ impl Arena {
             });
         }
 
-        if !self.loading && launch_now {
+        if !self.loading && launch_now && warmup_launch {
+            // Warmup launch: every ready, joined, idle client loads together (1..=max_players).
+            let mut active = [None; MAX_PLAYERS];
+            let mut count = 0usize;
+            for (slot, entry) in self.clients[..self.max_players].iter_mut().enumerate() {
+                let Some(c) = entry else { continue };
+                if c.joined.is_none() || !c.lobby.has_guest() || c.lobby.loading() || !c.lobby.is_ready(Seat::Guest) {
+                    continue;
+                }
+                let rev = c.lobby.revision();
+                let _ = c.lobby.set_ready(Seat::Host, rev, true);
+                if c.lobby.can_start(Seat::Host).is_err() {
+                    continue;
+                }
+                active[count] = Some(slot);
+                count += 1;
+            }
+            if count >= 1 {
+                let mut ok = true;
+                for slot in active[..count].iter().copied().flatten() {
+                    let c = self.clients[slot].as_mut().unwrap();
+                    if c.admission.begin_load(&mut c.lobby, now).is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    self.reset();
+                    return None;
+                }
+                self.loading = true;
+                self.loading_warmup = true;
+                self.loading_slots = active;
+                self.loading_count = count;
+                println!("Loading {:?} for {} players (Warmup)", self.rules.map, count);
+                println!(
+                    "[STATS] warmup_start map={:?} mode={:?} players={}",
+                    self.rules.map, self.rules.mode, count
+                );
+            }
+        }
+        if !self.loading && launch_now && !warmup_launch {
             let mut active = [None; MAX_PLAYERS];
             let mut count = 0usize;
             let mut all_ready = true;
@@ -1578,7 +1796,7 @@ impl Arena {
         }
 
         let count = self.loading_count;
-        if count < 2 {
+        if count < if self.loading_warmup { 1 } else { 2 } {
             self.reset();
             return None;
         }
@@ -1618,7 +1836,9 @@ impl Arena {
             self.loading = false;
             self.loading_slots = [None; MAX_PLAYERS];
             self.loading_count = 0;
+            let warmup = core::mem::take(&mut self.loading_warmup);
             return Some(Launch {
+                warmup,
                 count,
                 team_mask,
                 slots: self.round_seats,
@@ -1664,6 +1884,8 @@ struct ServerConfig {
     required_version: GameVersion,
     banlist: Option<PathBuf>,
     password: Option<Vec<u8>>,
+    /// Warmup Arena (default on): unscored always-joinable round until a Live match starts.
+    warmup: bool,
 }
 
 /// Private lobby password: `--password` wins over `HALO_SERVER_PASSWORD`; empty means public.
@@ -1745,6 +1967,7 @@ fn run() -> Result<(), String> {
         required_version: MIN_COMPAT_VERSION,
         banlist: None,
         password: None,
+        warmup: true,
     };
     let mut password_flag: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -1757,6 +1980,10 @@ fn run() -> Result<(), String> {
             cfg.bot_backfill = true;
             continue;
         }
+        if k == "--no-warmup" {
+            cfg.warmup = false;
+            continue;
+        }
         if k == "--friendly-fire" {
             cfg.rules.friendly_fire = true;
             continue;
@@ -1766,7 +1993,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --friendly-fire, --no-friendly-fire, --require-version ALPHA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --no-warmup, --friendly-fire, --no-friendly-fire, --require-version ALPHA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
@@ -1866,6 +2093,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         required_version,
         banlist,
         password,
+        warmup,
     } = cfg;
     let playlist: Vec<Map> = if rotation.is_empty() {
         vec![rules.map]
@@ -1948,6 +2176,11 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         loading: false,
         loading_slots: [None; MAX_PLAYERS],
         loading_count: 0,
+        warmup_enabled: warmup,
+        loading_warmup: false,
+        warmup_active: false,
+        warmup_countdown_secs: 0,
+        round_chat_out: Vec::new(),
         round_seats: [None; MAX_PLAYERS],
         seat_profiles: [PlayerProfile::DEFAULT; MAX_PLAYERS],
         roster_resends: [0; MAX_PLAYERS],
@@ -2044,7 +2277,8 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             let mut duel = Duel::from_map_arena(
                 &mut world,
                 arena.rules,
-                launch.count,
+                // The arena sim needs >= 2 seats; a solo Warmup vacates the spare one.
+                launch.count.max(2),
                 0,
                 launch.team_mask,
                 &cur.bsp,
@@ -2079,16 +2313,29 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             } else {
                 nonce
             };
-            game = Some(Round::new(
-                duel,
-                nav,
-                max_players,
-                launch.count,
-                launch.team_mask,
-                bot_backfill,
-                launch.tickets,
-                nonce,
-            ));
+            game = Some(if launch.warmup {
+                Round::new_warmup(
+                    duel,
+                    nav,
+                    max_players,
+                    launch.count,
+                    launch.team_mask,
+                    bot_backfill,
+                    launch.tickets,
+                    nonce,
+                )
+            } else {
+                Round::new(
+                    duel,
+                    nav,
+                    max_players,
+                    launch.count,
+                    launch.team_mask,
+                    bot_backfill,
+                    launch.tickets,
+                    nonce,
+                )
+            });
             #[cfg(test)]
             if crossing {
                 game.as_mut().unwrap().crossing = true;
@@ -2096,7 +2343,11 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                 game.as_mut().unwrap().pads = Some(match_check::Pads::new(&cur.bsp, &cur.props));
                 first = false;
             }
-            println!("Countdown ({:?})", cur.map);
+            if launch.warmup {
+                println!("Warmup ({:?})", cur.map);
+            } else {
+                println!("Countdown ({:?})", cur.map);
+            }
         }
         let g = game.as_mut().unwrap();
         let step_out = g.step(now);
@@ -2254,7 +2505,25 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             }
             Step::Wait => {}
         }
-        // Issue lightweight 1 Hz RTT ping probes during live gameplay.
+        // PhaseReset (Warmup -> Live): immediately, then every BEACON_INTERVAL until acknowledged.
+        if let Some(g) = game.as_mut() {
+            let resets = g.phase_reset_packets();
+            for r in 0..g.player_count() {
+                let Some(pkt) = resets[r] else { continue };
+                let Some(slot) = arena.round_seats[r] else { continue };
+                let Some(c) = arena.clients[slot].as_ref() else { continue };
+                let Some(t) = g.tickets[r] else { continue };
+                let mut buf = [0; play::MAX_BYTES];
+                if let Some(bytes) = pkt.encode(t, &mut buf) {
+                    c.data(&arena.socket, bytes);
+                }
+            }
+            arena.pump_round_chat(g, now);
+        } else {
+            arena.round_chat_out.clear();
+        }
+        // Issue lightweight 1 Hz RTT ping probes (continuously during Warmup, after the
+        // countdown in Live play).
         if let Some(g) = game.as_mut() {
             let ping_pkts = g.poll_pings(now);
             for r in 0..g.player_count() {
@@ -2316,6 +2585,11 @@ mod tests {
             loading: false,
             loading_slots: [None; MAX_PLAYERS],
             loading_count: 0,
+            warmup_enabled: false,
+            loading_warmup: false,
+            warmup_active: false,
+            warmup_countdown_secs: 0,
+            round_chat_out: Vec::new(),
             round_seats: [None; MAX_PLAYERS],
             seat_profiles: [PlayerProfile::DEFAULT; MAX_PLAYERS],
             roster_resends: [0; MAX_PLAYERS],
@@ -3240,5 +3514,311 @@ mod tests {
         // After 60s cooldown expires, rejoin is permitted again.
         s.join(999, SocketAddr::new(troll_ip, 41099), 65_000, false);
         assert!(s.clients[2].is_some(), "kicked IP can rejoin after cooldown expires");
+    }
+
+    /// Warmup Arena: auto-ready launch, always-open joins, countdown, chat bridge and abort.
+    mod warmup_arena {
+        use super::*;
+        use halo_net::play::{Body, Packet, MAX_BYTES};
+        use protocol::Message::{Accept, Hello, Progress, Ready};
+
+        fn packs() -> Option<(Vec<u8>, Vec<u8>)> {
+            let dir = std::env::var("HALO_TEST_PACKS").ok()?;
+            Some((
+                std::fs::read(format!("{dir}/beavercreek/bsp0.hpak")).unwrap(),
+                std::fs::read(format!("{dir}/beavercreek/props.hpak")).unwrap(),
+            ))
+        }
+
+        fn sock() -> UdpSocket {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+            s
+        }
+
+        /// Join + Hello + Accept (+ Ready) one client into the next free slot; returns its session.
+        fn admit(s: &mut Arena, id: u32, addr: SocketAddr, ready: bool) -> u32 {
+            s.join(id, addr, 0, false);
+            let slot = s.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.id == id)).unwrap();
+            let c = s.clients[slot].as_mut().unwrap();
+            let mut m = s.manifest;
+            m.profile = PlayerProfile::from_bytes(format!("P{}", slot + 1).as_bytes(), slot as u8);
+            let offer = submit(c, 1, 0, 0, Hello(m));
+            submit(c, 2, 1, offer.session, Accept);
+            c.joined = Some(c.lobby.profile(Seat::Guest));
+            if ready {
+                submit(c, 3, 2, offer.session, Ready(true));
+            }
+            offer.session
+        }
+
+        fn warm_arena(max: usize) -> Arena {
+            let mut s = arena_with_max(max);
+            s.warmup_enabled = true;
+            s.countdown_ms = 5_000;
+            s.auto_start_ms = 25_000;
+            s
+        }
+
+        fn rules_ticket(i: usize) -> LoadTicket {
+            LoadTicket {
+                session: i as u32 + 1, attempt: 1, revision: 1, round: 1, digest: 1,
+                rules: Rules::DUEL, seat: Seat::Host,
+            }
+        }
+
+        /// Warmup round whose seats `0..humans` are the arena's clients `0..humans`.
+        fn round_for<'a>(
+            s: &mut Arena,
+            world: &'a mut World,
+            bsp: &'a [u8],
+            props: &'a [u8],
+            humans: usize,
+        ) -> Round<'a> {
+            let duel = Duel::from_map_arena(world, Rules::DUEL, 2, 0, 0, bsp, props).unwrap();
+            let mut tickets = [None; MAX_PLAYERS];
+            for i in 0..humans {
+                tickets[i] = Some(rules_ticket(i));
+                s.round_seats[i] = Some(i);
+            }
+            s.warmup_active = true;
+            Round::new_warmup(duel, &[], s.max_players, 2, 0, false, tickets, 123)
+        }
+
+        fn echo(g: &mut Round<'_>, seat: usize, now: u32) {
+            let mut buf = [0; MAX_BYTES];
+            let pkt = Packet { start: g.start(), tick: now - 30, body: Body::PingEcho };
+            let bytes = pkt.encode(g.tickets[seat].unwrap(), &mut buf).unwrap();
+            g.receive(seat, bytes, now);
+        }
+
+        fn drain(sock: &UdpSocket, ticket: LoadTicket) -> Vec<Packet> {
+            let client = LoadTicket { seat: Seat::Guest, ..ticket };
+            let mut out = Vec::new();
+            let mut buf = [0; MAX_FRAME + 1];
+            while let Ok(n) = sock.recv(&mut buf) {
+                if let Some(ServerMsg::Data { payload, .. }) = decode_server(&buf[..n]) {
+                    if let Some(p) = Packet::decode(client, payload) {
+                        out.push(p);
+                    }
+                }
+            }
+            out
+        }
+
+        #[test]
+        fn one_ready_human_launches_a_solo_warmup_and_unready_ones_wait_in_the_lobby() {
+            let mut s = warm_arena(4);
+            let a = admit(&mut s, 11, "127.0.0.1:33101".parse().unwrap(), true);
+            admit(&mut s, 12, "127.0.0.1:33102".parse().unwrap(), false);
+            assert!(s.poll(3, None).is_none());
+            assert!(s.loading && s.loading_warmup, "a single ready human starts the warmup load");
+            assert_eq!(s.loading_count, 1);
+            assert_eq!(s.loading_slots[0], Some(0));
+            assert!(s.clients[0].as_ref().unwrap().lobby.loading());
+            assert!(!s.clients[1].as_ref().unwrap().lobby.loading(), "unready joiner stays out of the load");
+            let get = |s: &Arena| s.clients[0].as_ref().unwrap().lobby.load_status().unwrap();
+            let progress = |s: &mut Arena, seq: u32, now: u32, stage: LoadStage| {
+                let t = get(s).ticket;
+                submit(
+                    s.clients[0].as_mut().unwrap(), seq, now, a,
+                    Progress { round: t.round, digest: t.digest, stage },
+                );
+            };
+            progress(&mut s, 4, 100, LoadStage::Loaded);
+            assert!(s.poll(6500, None).is_none());
+            assert!(s.poll(6502, None).is_none());
+            assert!(get(&s).local_loaded);
+            progress(&mut s, 5, 6503, LoadStage::Confirmed);
+            let launch = s.poll(6504, None).expect("solo warmup launches");
+            assert!(launch.warmup && launch.count == 1);
+            assert!(launch.tickets[0].is_some() && launch.tickets[1].is_none());
+            assert_eq!(s.round_seats[0], Some(0));
+            assert!(!s.loading_warmup, "flag consumed by the launch");
+        }
+
+        #[test]
+        fn legacy_lobbies_still_need_two_ready_players() {
+            let mut s = arena_with_max(4);
+            assert!(!s.warmup_enabled);
+            admit(&mut s, 11, "127.0.0.1:33111".parse().unwrap(), true);
+            assert!(s.poll(3, None).is_none());
+            assert!(!s.loading, "classic arena never launches a lone ready player");
+        }
+
+        #[test]
+        fn joining_a_warmup_never_cancels_an_inflight_countdown() {
+            let mut s = warm_arena(4);
+            s.countdown_started = Some(100);
+            s.countdown_fast = true;
+            s.warmup_active = true;
+            s.join(21, "127.0.0.1:33121".parse().unwrap(), 3_200, false);
+            assert_eq!(s.countdown_started, Some(100), "3rd player joins mid-countdown");
+            assert!(s.countdown_fast);
+            // Outside warmup the classic lobby rule is unchanged: a join cancels.
+            s.warmup_active = false;
+            s.join(22, "127.0.0.1:33122".parse().unwrap(), 3_300, false);
+            assert!(s.countdown_started.is_none());
+        }
+
+        #[test]
+        fn warmup_countdown_runs_over_the_live_round_then_flips_live_without_stats() {
+            let Some((bsp, props)) = packs() else { return };
+            let mut s = warm_arena(4);
+            for i in 0..2u32 {
+                admit(&mut s, 31 + i, format!("127.0.0.1:{}", 33131 + i).parse().unwrap(), true);
+            }
+            let mut world = World::new([0.; 3], 0.);
+            let mut g = round_for(&mut s, &mut world, &bsp, &props, 2);
+            s.warmup_tick(1_000, &mut g);
+            assert_eq!(s.warmup_countdown_secs, 5, "both auto-ready humans -> fast 5 s window");
+            let r0 = s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap();
+            assert!(r0.warmup && r0.in_progress);
+            assert_eq!(r0.countdown_secs, 5);
+            s.warmup_tick(3_100, &mut g);
+            assert_eq!(s.warmup_countdown_secs, 3);
+            // A third player connects mid-countdown: the clock keeps running.
+            s.join(33, "127.0.0.1:33133".parse().unwrap(), 3_200, false);
+            assert!(s.countdown_started.is_some());
+            s.warmup_tick(5_000, &mut g);
+            assert_eq!(s.warmup_countdown_secs, 1);
+            // Zero reached but no ping echoes yet: hold on 1, stay Warmup.
+            s.warmup_tick(6_001, &mut g);
+            assert!(g.is_warmup());
+            assert_eq!(s.warmup_countdown_secs, 1);
+            echo(&mut g, 0, 6_100);
+            echo(&mut g, 1, 6_100);
+            s.warmup_tick(6_200, &mut g);
+            assert_eq!((g.phase(), g.epoch()), (round::RoundPhase::Live, 1));
+            assert!(!s.warmup_active);
+            assert_eq!(s.warmup_countdown_secs, 0);
+            assert!(s.countdown_started.is_none());
+            let r0 = s.clients[0].as_ref().unwrap().lobby.arena_roster().unwrap();
+            assert!(!r0.warmup && r0.in_progress && r0.countdown_secs == 0);
+            // Warmup produced no match stats.
+            assert_eq!(s.last_winner, u8::MAX);
+            assert!(s.last_carnage.is_none() && s.carnage_seq == 0);
+            assert_eq!(s.last_kills, [0; MAX_PLAYERS]);
+            // The post-reset 3-2-1 refuses new doors but queues loaders.
+            assert!(!g.is_warmup() && g.joins_queued() && !g.accepts_jip());
+        }
+
+        #[test]
+        fn a_lone_human_never_starts_a_countdown_and_unready_widens_it_to_auto_start() {
+            let Some((bsp, props)) = packs() else { return };
+            let mut s = warm_arena(4);
+            admit(&mut s, 41, "127.0.0.1:33141".parse().unwrap(), true);
+            let mut world = World::new([0.; 3], 0.);
+            let mut g = round_for(&mut s, &mut world, &bsp, &props, 1);
+            for now in [1_000u32, 40_000, 90_000] {
+                s.warmup_tick(now, &mut g);
+                assert_eq!(s.warmup_countdown_secs, 0);
+                assert!(s.countdown_started.is_none() && g.is_warmup());
+            }
+            // Two humans, one not ready: the 25 s auto-start applies instead of the 5 s fast window.
+            admit(&mut s, 42, "127.0.0.1:33142".parse().unwrap(), false);
+            s.round_seats[1] = Some(1);
+            let t = rules_ticket(1);
+            assert_eq!(g.join_in_progress(t, PlayerProfile::DEFAULT, 100_000), Some(1));
+            s.warmup_tick(100_000, &mut g);
+            assert_eq!(s.warmup_countdown_secs, 25);
+            assert!(!s.countdown_fast);
+        }
+
+        #[test]
+        fn chat_bridges_lobby_clients_and_round_clients_both_ways() {
+            let Some((bsp, props)) = packs() else { return };
+            let mut s = warm_arena(4);
+            let socks: Vec<UdpSocket> = (0..3).map(|_| sock()).collect();
+            for (i, so) in socks.iter().enumerate() {
+                admit(&mut s, 51 + i as u32, so.local_addr().unwrap(), i < 2);
+            }
+            let mut world = World::new([0.; 3], 0.);
+            let mut g = round_for(&mut s, &mut world, &bsp, &props, 2);
+            let t = |i: usize| g.tickets[i].unwrap();
+            let (t0, t1) = (t(0), t(1));
+
+            // Lobby -> Warmup: the waiting client's line reaches both round clients as Body::Chat.
+            let hi = ChatText::from_str("anyone up?").unwrap();
+            s.chat_seq += 1;
+            let sender = s.clients[2].as_ref().unwrap().lobby.profile(Seat::Guest);
+            let from_lobby = LobbyChat::from_profile(s.chat_seq, sender, hi);
+            s.broadcast_lobby_chat(from_lobby);
+            s.pump_round_chat(&mut g, 10_000);
+            for (i, tk) in [(0, t0), (1, t1)] {
+                let got = drain(&socks[i], tk);
+                assert!(
+                    got.iter().any(|p| p.body == Body::Chat(from_lobby)),
+                    "round seat {i} must receive the lobby chat as Body::Chat"
+                );
+            }
+            assert!(s.chat_history.iter().flatten().any(|m| m.seq == from_lobby.seq));
+            assert!(
+                s.clients[0].as_ref().unwrap().lobby.chat_log().iter().flatten().next().is_none(),
+                "round clients are fed over the play channel, not Message::Chat"
+            );
+
+            // Warmup -> Lobby: Body::ChatSend from a round seat lands in the shared history, the
+            // lobby client's chat log, and every round client's feed (sender included).
+            let gg = ChatText::from_str("gg warmup").unwrap();
+            let mut buf = [0; MAX_BYTES];
+            let bytes = Packet { start: g.start(), tick: 0, body: Body::ChatSend(gg) }
+                .encode(t1, &mut buf)
+                .unwrap();
+            g.receive(1, bytes, 10_100);
+            s.pump_round_chat(&mut g, 10_100);
+            let line = s.chat_history.iter().flatten().find(|m| m.text_str() == "GG WARMUP").copied();
+            let line = line.expect("ChatSend enters the single chat history ring");
+            assert_eq!(line.sender_str(), "P2");
+            assert!(s.clients[2]
+                .as_ref()
+                .unwrap()
+                .lobby
+                .chat_log()
+                .iter()
+                .flatten()
+                .any(|m| m.seq == line.seq));
+            for (i, tk) in [(0, t0), (1, t1)] {
+                assert!(drain(&socks[i], tk).iter().any(|p| p.body == Body::Chat(line)));
+            }
+            // Per-client cooldown applies to in-game chat too.
+            let again = Packet { start: g.start(), tick: 1, body: Body::ChatSend(hi) }
+                .encode(t1, &mut buf)
+                .unwrap();
+            g.receive(1, again, 10_200);
+            s.pump_round_chat(&mut g, 10_200);
+            assert_eq!(s.chat_history.iter().flatten().filter(|m| m.text_str() == "ANYONE UP?").count(), 1);
+            g.receive(1, again, 12_500);
+            s.pump_round_chat(&mut g, 12_500);
+            assert!(s.chat_history.iter().flatten().any(|m| m.seq > line.seq));
+        }
+
+        #[test]
+        fn last_human_leaving_a_warmup_aborts_cleanly_without_touching_match_stats() {
+            let Some((bsp, props)) = packs() else { return };
+            let mut s = warm_arena(4);
+            for i in 0..2u32 {
+                admit(&mut s, 61 + i, format!("127.0.0.1:{}", 33161 + i).parse().unwrap(), true);
+            }
+            let mut world = World::new([0.; 3], 0.);
+            let mut g = round_for(&mut s, &mut world, &bsp, &props, 2);
+            s.last_winner = 3;
+            s.last_kills = [4, 3, 0, 0, 0, 0];
+            // First leaver: warmup (and the other human) carry on.
+            s.disconnect(1, Some(&mut g));
+            assert!(g.can_continue() && g.is_warmup());
+            assert_eq!(s.round_seats[1], None);
+            assert_eq!(s.round_seats[0], Some(0));
+            assert_eq!(g.bot_mask(), 0);
+            // Last leaver: abort back to an idle lobby, no carnage, no winner.
+            s.disconnect(0, Some(&mut g));
+            assert!(!g.can_continue());
+            assert!(s.round_seats.iter().all(Option::is_none));
+            assert!(!s.loading && !s.warmup_active);
+            assert!(s.countdown_started.is_none());
+            assert_eq!(s.last_winner, u8::MAX);
+            assert_eq!(s.last_kills, [0; MAX_PLAYERS]);
+            assert!(s.last_carnage.is_none() && s.carnage_seq == 0);
+        }
     }
 }

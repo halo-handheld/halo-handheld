@@ -774,6 +774,8 @@ fn live_pair() {
         required_version: MIN_COMPAT_VERSION,
         banlist: None,
         password: None,
+        // The PPSSPP pair harness drives the classic two-player ready/countdown/live flow.
+        warmup: false,
     })
     .unwrap();
 }

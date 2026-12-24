@@ -19,7 +19,9 @@ use pack_format::campaign::{
 /// Revision 18 carries modular armor in hello, state and six-seat rosters.
 /// Revision 19 carries 4-char service tags (21-byte tagged profiles in hello, state and rosters),
 /// the optional private-lobby password token (`HelloLocked`) and `Refusal::Password`.
-pub const SIMULATION_REVISION: u32 = 19;
+/// Revision 20 adds the Warmup Arena: roster countdown-byte bit 6 (`warmup`), and play-channel
+/// `PhaseReset` (kind 12), `ChatSend` (kind 13) and `Chat` (kind 14).
+pub const SIMULATION_REVISION: u32 = 20;
 
 /// Maximum simultaneous human players supported by a dedicated arena server.
 pub const MAX_ARENA_PLAYERS: usize = 6;
@@ -183,6 +185,9 @@ pub struct ArenaRoster {
     pub countdown_secs: u8,
     /// `true` when the arena match is already live and accepting Join-in-Progress.
     pub in_progress: bool,
+    /// `true` while the dedicated server runs the unscored Warmup phase (JIP always open,
+    /// joiners auto-ready, no score limit). Wire: bit 6 of the countdown byte.
+    pub warmup: bool,
 }
 
 impl ArenaRoster {
@@ -197,6 +202,7 @@ impl ArenaRoster {
         last_kills: [0; MAX_ARENA_PLAYERS],
         countdown_secs: 0,
         in_progress: false,
+        warmup: false,
     };
 
     pub fn valid(&self) -> bool {

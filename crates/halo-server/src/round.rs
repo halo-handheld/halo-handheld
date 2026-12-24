@@ -2,12 +2,54 @@
 //! Option C mid-match leave handling (Halo 2/3 classic or `--bot-backfill`),
 //! and Join-in-Progress (JIP).
 use halo_net::{
-    lobby::LoadTicket,
+    lobby::{ChatText, LoadTicket, LobbyChat},
     play::{
         ArenaEvent, ArenaRoundResult, Body, Movement, Packet, ARENA_EVENT_JOINED,
         ARENA_EVENT_LEFT, ARENA_EVENT_LEFT_BOT, BEACON_INTERVAL, COUNTDOWN_TICKS, MAX_PLAYERS,
     },
 };
+
+/// Lifecycle of a dedicated arena round.
+/// `Warmup` is an unscored, always-joinable round that starts as soon as one human has loaded.
+/// `Live` is the normal scored match (3-2-1 countdown, score limit, carnage report).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundPhase {
+    Warmup,
+    Live,
+}
+
+/// `PhaseReset` is re-sent on `BEACON_INTERVAL` for ~1 s (5 sends) until a seat proves it applied
+/// the reset by sending any valid packet under the new `start` nonce.
+const PHASE_RESET_SENDS: u8 = 5;
+/// Ticks the sim is held after `begin_live` so `PhaseReset` always leaves before the first beacon.
+const PHASE_RESET_HOLD_TICKS: u8 = 2;
+
+/// Narrow seam onto the `halo-sim` Warmup API (`World::is_warmup`, `Duel::reset_for_live`).
+/// `warmup-sim` lands those on a parallel branch; at final integration replace the two marked
+/// bodies below with the real calls (exact lines are documented in each body).
+trait WarmupSim {
+    /// Mark the world as warmup (no score-limit win / stats / medals, 1 s respawn).
+    fn warmup_enter(&mut self);
+    /// Zero-reload reset of the world for the Live round. `false` means the reset was refused.
+    fn warmup_reset_for_live(&mut self, epoch: u8, starts: [u8; MAX_PLAYERS]) -> bool;
+    /// Fresh spawn rows for the Live round.
+    fn warmup_fresh_starts(&mut self, nonce: u32) -> [u8; MAX_PLAYERS];
+}
+
+impl WarmupSim for Duel<'_> {
+    fn warmup_enter(&mut self) {
+        // INTEGRATION(warmup-sim): `self.set_warmup(true);`
+    }
+    fn warmup_reset_for_live(&mut self, _epoch: u8, _starts: [u8; MAX_PLAYERS]) -> bool {
+        // INTEGRATION(warmup-sim): `self.reset_for_live(_epoch, _starts)`
+        true
+    }
+    fn warmup_fresh_starts(&mut self, nonce: u32) -> [u8; MAX_PLAYERS] {
+        // INTEGRATION(warmup-sim): `self.fresh_arena_starts(nonce)` (the current
+        // `dedicated_arena_starts` only returns fresh rows at tick 0 on this base).
+        self.dedicated_arena_starts(nonce)
+    }
+}
 use halo_sim::multiplayer::{Duel, ShotHistory, MAX_REWIND};
 use pack_format::{campaign::MpMode, PackNavNode};
 
@@ -84,6 +126,19 @@ pub struct Round<'a> {
     pub result: Option<ArenaRoundResult>,
     done: [bool; MAX_PLAYERS],
     result_wait: u32,
+    phase: RoundPhase,
+    /// Monotonic Warmup -> Live reset generation (`0` until the first reset).
+    epoch: u8,
+    /// `start` nonce in force before the last reset; `PhaseReset` rides it so clients still accept it.
+    prev_start: u32,
+    /// Warmup world tick at the moment of the reset (ticks restart at 0 under the new `start`).
+    live_start_tick: u32,
+    hold_ticks: u8,
+    reset_active: bool,
+    reset_pending: [bool; MAX_PLAYERS],
+    reset_sends: u8,
+    reset_ticks: u32,
+    chat_in: [Option<ChatText>; MAX_PLAYERS],
     #[cfg(test)]
     pub crossing: bool,
     #[cfg(test)]
@@ -144,11 +199,78 @@ impl<'a> Round<'a> {
             result: None,
             done: [false; MAX_PLAYERS],
             result_wait: 0,
+            phase: RoundPhase::Live,
+            epoch: 0,
+            prev_start: 0,
+            live_start_tick: 0,
+            hold_ticks: 0,
+            reset_active: false,
+            reset_pending: [false; MAX_PLAYERS],
+            reset_sends: 0,
+            reset_ticks: 0,
+            chat_in: [None; MAX_PLAYERS],
             #[cfg(test)]
             crossing: false,
             #[cfg(test)]
             pads: None,
         }
+    }
+
+    /// Unscored Warmup round. Starts without a countdown so the first human (and every later
+    /// joiner) enters through snapshots like Join-in-Progress. `tickets[s] == None` seats are
+    /// vacated; a solo warmup is a 2-seat world with one vacated seat because the arena wire
+    /// format and spawn tables need `player_count >= 2`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_warmup(
+        duel: Duel<'a>,
+        nav: &'a [PackNavNode],
+        max_players: usize,
+        player_count: usize,
+        team_mask: u8,
+        bot_backfill: bool,
+        tickets: [Option<LoadTicket>; MAX_PLAYERS],
+        nonce: u32,
+    ) -> Self {
+        let mut r = Self::new(
+            duel, nav, max_players, player_count.max(2), team_mask, bot_backfill, tickets, nonce,
+        );
+        r.phase = RoundPhase::Warmup;
+        r.elapsed = COUNTDOWN_TICKS + 1;
+        r.duel.warmup_enter();
+        for s in 0..r.player_count {
+            if r.tickets[s].is_some() {
+                r.rewind[s] = 4.min(MAX_REWIND);
+            } else {
+                r.duel.deactivate_seat(s);
+                r.active_mask &= !(1 << s);
+            }
+        }
+        r
+    }
+
+    #[cfg(test)]
+    pub fn phase(&self) -> RoundPhase {
+        self.phase
+    }
+
+    pub fn is_warmup(&self) -> bool {
+        self.phase == RoundPhase::Warmup
+    }
+
+    pub fn epoch(&self) -> u8 {
+        self.epoch
+    }
+
+    /// Current `start` nonce stamped on every packet of this round.
+    #[cfg(test)]
+    pub fn start(&self) -> u32 {
+        self.start
+    }
+
+    /// True during the post-`PhaseReset` 3-2-1 countdown of a Live round. New joiners are
+    /// refused at the door but already-loading clients are queued until it ends.
+    pub fn joins_queued(&self) -> bool {
+        self.phase == RoundPhase::Live && self.elapsed <= COUNTDOWN_TICKS && self.result.is_none()
     }
 
     pub fn player_count(&self) -> usize {
@@ -212,6 +334,10 @@ impl<'a> Round<'a> {
         if humans == 0 {
             return false;
         }
+        // A sole human can wait in Warmup indefinitely; Warmup never needs opponents.
+        if self.phase == RoundPhase::Warmup {
+            return true;
+        }
         if self.bot_backfill {
             return humans >= 1 && self.active_count() >= 2;
         }
@@ -236,7 +362,14 @@ impl<'a> Round<'a> {
 
     /// True when a new player can Join-in-Progress into this active round.
     pub fn accepts_jip(&self) -> bool {
-        if self.result.is_some() || self.elapsed <= COUNTDOWN_TICKS {
+        if self.result.is_some() {
+            return false;
+        }
+        if self.phase == RoundPhase::Warmup {
+            // Warmup is always joinable: no countdown gate, no score-limit lock.
+            return self.human_count() < self.max_players;
+        }
+        if self.elapsed <= COUNTDOWN_TICKS {
             return false;
         }
         if self.human_count() >= self.max_players {
@@ -296,7 +429,7 @@ impl<'a> Round<'a> {
                 self.active_mask &= !(1 << seat);
                 return true;
             }
-            if self.bot_backfill && self.human_count() > 1 {
+            if self.phase == RoundPhase::Live && self.bot_backfill && self.human_count() > 1 {
                 self.bot_mask |= 1 << seat;
                 self.bot_nav_cache[seat] = -1;
                 self.duel.set_seat_bot(seat, true);
@@ -406,7 +539,9 @@ impl<'a> Round<'a> {
     /// Issue lightweight 1 Hz `Body::Ping` probes to every active human during `Playing`.
     pub fn poll_pings(&mut self, now_ms: u32) -> [Option<Packet>; MAX_PLAYERS] {
         let mut out = [None; MAX_PLAYERS];
-        if self.elapsed <= COUNTDOWN_TICKS || self.result.is_some() {
+        // Warmup probes continuously so every seat has an RTT before the Live transition.
+        let counting_down = self.phase == RoundPhase::Live && self.elapsed <= COUNTDOWN_TICKS;
+        if counting_down || self.result.is_some() {
             return out;
         }
         let hmask = self.human_mask();
@@ -426,6 +561,145 @@ impl<'a> Round<'a> {
         out
     }
 
+    /// Every human has answered at least one RTT probe.
+    fn all_humans_pinged(&self) -> bool {
+        let hmask = self.human_mask();
+        (0..self.player_count).all(|i| (hmask & (1 << i)) == 0 || self.pings[i] != u16::MAX)
+    }
+
+    /// Human seats split across both teams with sizes differing by at most one.
+    pub fn humans_balanced(&self) -> bool {
+        let (mut red, mut blue) = (0usize, 0usize);
+        for i in 0..self.player_count {
+            if (self.human_mask() & (1 << i)) == 0 {
+                continue;
+            }
+            if (self.team_mask & (1 << i)) == 0 {
+                red += 1;
+            } else {
+                blue += 1;
+            }
+        }
+        red >= 1 && blue >= 1 && red.abs_diff(blue) <= 1
+    }
+
+    /// Warmup -> Live preconditions: at least two humans, balanced teams in team modes, and at
+    /// least one ping echo from every human seat.
+    pub fn ready_for_live(&self) -> bool {
+        self.phase == RoundPhase::Warmup
+            && self.human_count() >= 2
+            && (!self.mode.is_team() || self.humans_balanced())
+            && self.all_humans_pinged()
+    }
+
+    /// Flip Warmup -> Live. Resets the world in place (no map reload), bumps `epoch`, rotates the
+    /// `start` nonce and re-arms the 3-2-1 `ArenaCountdown`. `PhaseReset` packets are emitted by
+    /// `phase_reset_packets` (immediately, then on `BEACON_INTERVAL` until acknowledged).
+    /// Returns `false` (nothing changed) when preconditions fail or the sim refuses the reset.
+    pub fn begin_live(&mut self, nonce: u32) -> bool {
+        if !self.ready_for_live() {
+            return false;
+        }
+        let epoch = self.epoch.wrapping_add(1).max(1);
+        let warmup_tick = self.duel.world().tick_count;
+        let starts = self.duel.warmup_fresh_starts(nonce);
+        if !self.duel.warmup_reset_for_live(epoch, starts) {
+            return false;
+        }
+        let mut new_start = nonce.max(1);
+        if new_start == self.start {
+            new_start = new_start.wrapping_add(1).max(1);
+        }
+        self.prev_start = self.start;
+        self.start = new_start;
+        self.epoch = epoch;
+        self.live_start_tick = warmup_tick;
+        self.phase = RoundPhase::Live;
+        self.starts = starts;
+        self.player_count = self.duel.player_count();
+        self.active_mask = self.duel.active_mask();
+        self.team_mask = self.duel.team_mask();
+        self.bot_mask = self.duel.bot_mask();
+        self.elapsed = 0;
+        self.hold_ticks = PHASE_RESET_HOLD_TICKS;
+        self.echoed = [0; MAX_PLAYERS];
+        self.fast_echoes = [0; MAX_PLAYERS];
+        self.beacon_sent_ms = [0; 16];
+        self.inputs = Default::default();
+        self.history = ShotHistory::default();
+        self.bot_nav_cache = [-1; MAX_PLAYERS];
+        self.result = None;
+        self.done = [false; MAX_PLAYERS];
+        self.result_wait = 0;
+        self.idle_ticks = [0; MAX_PLAYERS];
+        self.afk_warned = [false; MAX_PLAYERS];
+        self.chat_in = [None; MAX_PLAYERS];
+        let tick = self.duel.world().tick_count;
+        self.last_input = [tick; MAX_PLAYERS];
+        let hmask = self.human_mask();
+        self.reset_pending = core::array::from_fn(|i| (hmask & (1 << i)) != 0);
+        self.reset_active = true;
+        self.reset_sends = 0;
+        self.reset_ticks = 0;
+        true
+    }
+
+    /// `Body::PhaseReset` for every human seat that has not yet answered under the new `start`.
+    /// Sent immediately after `begin_live`, then every `BEACON_INTERVAL` ticks for ~1 s.
+    /// Packets carry the PREVIOUS `start` nonce so clients still in the warmup session accept them.
+    pub fn phase_reset_packets(&mut self) -> [Option<Packet>; MAX_PLAYERS] {
+        let mut out = [None; MAX_PLAYERS];
+        if !self.reset_active {
+            return out;
+        }
+        let hmask = self.human_mask();
+        let pending = |s: &Self, i: usize| (hmask & (1 << i)) != 0 && s.reset_pending[i];
+        if self.reset_sends >= PHASE_RESET_SENDS || !(0..self.player_count).any(|i| pending(self, i)) {
+            self.reset_active = false;
+            return out;
+        }
+        if self.reset_sends != 0
+            && self.reset_ticks < self.reset_sends as u32 * BEACON_INTERVAL
+        {
+            return out;
+        }
+        for i in 0..self.player_count {
+            if pending(self, i) {
+                out[i] = Some(Packet {
+                    start: self.prev_start,
+                    tick: self.live_start_tick,
+                    body: Body::PhaseReset {
+                        epoch: self.epoch,
+                        live_start_tick: self.live_start_tick,
+                    },
+                });
+            }
+        }
+        self.reset_sends += 1;
+        out
+    }
+
+    /// In-game chat lines received since the last call (one per seat per drain).
+    pub fn take_chat(&mut self) -> [Option<ChatText>; MAX_PLAYERS] {
+        core::mem::take(&mut self.chat_in)
+    }
+
+    /// Fan a broadcast chat line out to every human seat as `Body::Chat`.
+    pub fn chat_packets(&self, msg: LobbyChat) -> [Option<Packet>; MAX_PLAYERS] {
+        let mut out = [None; MAX_PLAYERS];
+        let hmask = self.human_mask();
+        for i in 0..self.player_count {
+            if (hmask & (1 << i)) != 0 {
+                out[i] = Some(Packet {
+                    start: self.start,
+                    tick: self.duel.world().tick_count,
+                    body: Body::Chat(msg),
+                });
+            }
+        }
+        out
+    }
+
     pub fn receive(&mut self, i: usize, bytes: &[u8], now_ms: u32) -> Option<Packet> {
         if i >= self.player_count || (self.human_mask() & (1 << i)) == 0 {
             return None;
@@ -435,6 +709,8 @@ impl<'a> Round<'a> {
         if pkt.start != self.start {
             return None;
         }
+        // Any valid packet under the post-reset `start` nonce proves this seat applied `PhaseReset`.
+        self.reset_pending[i] = false;
         let tick = self.duel.world().tick_count;
         match pkt.body {
             Body::Ack
@@ -462,6 +738,9 @@ impl<'a> Round<'a> {
             Body::PingEcho if self.elapsed > COUNTDOWN_TICKS => {
                 let rtt = now_ms.wrapping_sub(pkt.tick);
                 self.record_ping(i, rtt);
+            }
+            Body::ChatSend(chat) if self.elapsed > COUNTDOWN_TICKS && self.result.is_none() => {
+                self.chat_in[i] = Some(chat);
             }
             Body::Input { count, samples }
                 if self.elapsed > COUNTDOWN_TICKS && self.result.is_none() =>
@@ -517,6 +796,13 @@ impl<'a> Round<'a> {
     }
 
     pub fn step(&mut self, now_ms: u32) -> Step {
+        if self.reset_active {
+            self.reset_ticks = self.reset_ticks.saturating_add(1);
+        }
+        if self.hold_ticks > 0 {
+            self.hold_ticks -= 1;
+            return Step::Wait;
+        }
         if self.elapsed < COUNTDOWN_TICKS {
             let tick = self.elapsed;
             self.elapsed += 1;
@@ -618,9 +904,11 @@ impl<'a> Round<'a> {
             const AFK_WARN_TICKS: u32 = 30 * 45;
             const AFK_KICK_TICKS: u32 = 30 * 60;
             // No AFK kick in team bot play or solo human-vs-bots matches.
-            let skip_afk = self.bot_mask != 0
+            let skip_afk = (self.bot_mask != 0
                 && (self.duel.world().mp_config.mode.is_team()
-                    || self.human_mask().count_ones() <= 1);
+                    || self.human_mask().count_ones() <= 1))
+                // A lone human waiting for an opponent in Warmup is not AFK.
+                || (self.phase == RoundPhase::Warmup && self.human_count() <= 1);
             for i in 0..self.player_count {
                 if (self.active_mask & (1 << i)) == 0 {
                     continue;
@@ -716,7 +1004,8 @@ impl<'a> Round<'a> {
                 p.observe(self.duel.world());
             }
         }
-        if self.result.is_none() {
+        // Warmup is never scored: no result, no carnage, no winner.
+        if self.result.is_none() && self.phase == RoundPhase::Live {
             let mut kills = [0u16; MAX_PLAYERS];
             let mut deaths = [0u16; MAX_PLAYERS];
             for i in 0..self.player_count {
@@ -1064,5 +1353,322 @@ mod tests {
         assert_eq!(q.take(10), m.held());
         assert_eq!(q.take(12), Movement::default());
         assert_eq!(q.applied, 1);
+    }
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use super::*;
+    use halo_net::lobby::{Rules, Seat};
+    use halo_net::play::MAX_BYTES;
+    use halo_sim::World;
+    use pack_format::campaign::PlayerProfile;
+
+    fn packs() -> Option<(Vec<u8>, Vec<u8>)> {
+        let dir = std::env::var("HALO_TEST_PACKS").ok()?;
+        Some((
+            std::fs::read(format!("{dir}/beavercreek/bsp0.hpak")).unwrap(),
+            std::fs::read(format!("{dir}/beavercreek/props.hpak")).unwrap(),
+        ))
+    }
+
+    fn ticket(i: u32, rules: Rules) -> LoadTicket {
+        LoadTicket { session: i + 1, attempt: 1, revision: 1, round: 1, digest: 1, rules, seat: Seat::Host }
+    }
+
+    fn as_client(t: LoadTicket) -> LoadTicket {
+        LoadTicket { seat: Seat::Guest, ..t }
+    }
+
+    fn warm<'a>(
+        world: &'a mut World,
+        bsp: &'a [u8],
+        props: &'a [u8],
+        humans: usize,
+        bot_backfill: bool,
+        rules: Rules,
+        team_mask: u8,
+    ) -> Round<'a> {
+        let duel = Duel::from_map_arena(world, rules, 2, 0, team_mask, bsp, props).unwrap();
+        let mut tickets = [None; MAX_PLAYERS];
+        for i in 0..humans {
+            tickets[i] = Some(ticket(i as u32, rules));
+        }
+        Round::new_warmup(duel, &[], 6, 2, team_mask, bot_backfill, tickets, 123)
+    }
+
+    fn send(round: &mut Round<'_>, seat: usize, start: u32, tick: u32, body: Body, now: u32) -> Option<Packet> {
+        let t = round.tickets[seat].unwrap();
+        let mut buf = [0; MAX_BYTES];
+        let bytes = Packet { start, tick, body }.encode(t, &mut buf).unwrap();
+        round.receive(seat, bytes, now)
+    }
+
+    fn echo(round: &mut Round<'_>, seat: usize, now: u32) {
+        let start = round.start();
+        send(round, seat, start, now - 40, Body::PingEcho, now);
+    }
+
+    fn drive_input(round: &mut Round<'_>, seats: usize, tick: u32, now: u32) {
+        let start = round.start();
+        for seat in 0..seats {
+            let body = Body::Input { count: 1, samples: [Movement::default(); 3] };
+            send(round, seat, start, tick, body, now);
+        }
+    }
+
+    #[test]
+    fn solo_warmup_stays_open_unscored_and_never_aborts() {
+        let Some((bsp, props)) = packs() else { return };
+        let mut world = World::new([0.; 3], 0.);
+        let mut round = warm(&mut world, &bsp, &props, 1, true, Rules::DUEL, 0);
+        assert_eq!(round.phase(), RoundPhase::Warmup);
+        assert_eq!(round.human_count(), 1);
+        assert_eq!(round.active_mask(), 0b01, "spare seat is vacated, not a bot");
+        assert_eq!(round.bot_mask(), 0);
+        assert!(round.can_continue());
+        assert!(round.accepts_jip(), "warmup is joinable from the first tick");
+        for n in 0..300u32 {
+            let tick = round.duel.world().tick_count;
+            drive_input(&mut round, 1, tick, 2_000 + n * 33);
+            // A leaked score must never end a warmup.
+            round.duel.world_mut().bipeds[0].kills = 999;
+            round.duel.world_mut().bipeds[0].deaths = 999;
+            match round.step(2_000 + n * 33) {
+                Step::Wait | Step::Send(_) => {}
+                Step::Complete | Step::Abort => panic!("solo warmup ended at step {n}"),
+            }
+        }
+        assert!(round.result.is_none(), "warmup never produces a result");
+        assert_eq!(round.phase(), RoundPhase::Warmup);
+        assert!(round.can_continue() && round.accepts_jip());
+        // Dropping the last human is the only thing that ends it.
+        assert!(!round.drop_seat(0));
+    }
+
+    #[test]
+    fn warmup_pings_run_continuously_but_not_during_the_live_countdown() {
+        let Some((bsp, props)) = packs() else { return };
+        let mut world = World::new([0.; 3], 0.);
+        let mut round = warm(&mut world, &bsp, &props, 2, false, Rules::DUEL, 0);
+        let first = round.poll_pings(5_000);
+        assert!(matches!(first[0], Some(Packet { body: Body::Ping, .. })));
+        assert!(matches!(first[1], Some(Packet { body: Body::Ping, .. })));
+        assert!(round.poll_pings(5_500).iter().all(Option::is_none));
+        let third = round.poll_pings(6_000);
+        assert!(third[0].is_some() && third[1].is_some() && third[2].is_none());
+        echo(&mut round, 0, 6_040);
+        echo(&mut round, 1, 6_040);
+        assert!(round.begin_live(777));
+        assert!(round.poll_pings(9_000).iter().all(Option::is_none), "no probes while 3-2-1 runs");
+    }
+
+    #[test]
+    fn warmup_never_backfills_bots() {
+        let Some((bsp, props)) = packs() else { return };
+        let mut world = World::new([0.; 3], 0.);
+        let mut round = warm(&mut world, &bsp, &props, 2, true, Rules::DUEL, 0);
+        assert!(round.drop_seat(1));
+        assert_eq!(round.bot_mask(), 0);
+        assert_eq!(round.human_count(), 1);
+        assert!(round.can_continue(), "one human may keep waiting in warmup");
+    }
+
+    #[test]
+    fn late_join_open_through_warmup_then_refused_and_queued_during_live_countdown() {
+        let Some((bsp, props)) = packs() else { return };
+        let rules = Rules::DUEL;
+        let mut world = World::new([0.; 3], 0.);
+        let mut round = warm(&mut world, &bsp, &props, 2, false, rules, 0);
+        let profile = PlayerProfile::DEFAULT;
+        assert_eq!(round.join_in_progress(ticket(2, rules), profile, 3_000), Some(2), "3rd joins in warmup");
+        assert!(round.accepts_jip() && !round.joins_queued());
+        for seat in 0..3 {
+            echo(&mut round, seat, 4_000);
+        }
+        assert!(round.ready_for_live());
+        assert!(round.begin_live(4_242));
+        assert_eq!(round.phase(), RoundPhase::Live);
+        // Post-PhaseReset 3-2-1: refuse the door, queue the loaders.
+        assert!(!round.accepts_jip());
+        assert!(round.joins_queued());
+        assert_eq!(round.join_in_progress(ticket(3, rules), profile, 4_100), None);
+        // Run the whole countdown; after it ends Live JIP opens as usual.
+        let mut now = 4_100;
+        for _ in 0..(COUNTDOWN_TICKS + 4) {
+            now += 33;
+            if let Step::Send(beacons) = round.step(now) {
+                for seat in 0..3 {
+                    if let Some(b) = beacons[seat] {
+                        assert_eq!(b.start, round.start());
+                        if matches!(b.body, Body::ArenaCountdown { .. }) {
+                            send(&mut round, seat, b.start, b.tick, Body::Ack, now);
+                        }
+                    }
+                }
+            }
+            assert_eq!(round.accepts_jip(), !round.joins_queued() && round.elapsed > COUNTDOWN_TICKS);
+        }
+        assert!(round.elapsed > COUNTDOWN_TICKS && !round.joins_queued());
+        assert!(round.accepts_jip(), "Live JIP reopens when the countdown ends");
+        assert_eq!(round.human_count(), 3, "nobody was dropped by the reset");
+    }
+
+    #[test]
+    fn begin_live_requires_two_humans_pings_and_balanced_teams() {
+        let Some((bsp, props)) = packs() else { return };
+        let mut world = World::new([0.; 3], 0.);
+        let mut solo = warm(&mut world, &bsp, &props, 1, false, Rules::DUEL, 0);
+        echo(&mut solo, 0, 3_000);
+        assert!(!solo.ready_for_live() && !solo.begin_live(9));
+        assert_eq!(solo.phase(), RoundPhase::Warmup);
+        assert_eq!(solo.epoch(), 0);
+        drop(solo);
+
+        let mut world = World::new([0.; 3], 0.);
+        let mut quiet = warm(&mut world, &bsp, &props, 2, false, Rules::DUEL, 0);
+        echo(&mut quiet, 0, 3_000);
+        assert!(!quiet.begin_live(9), "seat 1 has not echoed a ping yet");
+        echo(&mut quiet, 1, 3_010);
+        assert!(quiet.begin_live(9));
+        drop(quiet);
+
+        let team = Rules { mode: MpMode::TeamSlayer, ..Rules::DUEL };
+        let mut world = World::new([0.; 3], 0.);
+        // Both humans on the same team (team_mask 0): not balanced.
+        let mut lopsided = warm(&mut world, &bsp, &props, 2, false, team, 0);
+        echo(&mut lopsided, 0, 3_000);
+        echo(&mut lopsided, 1, 3_000);
+        assert!(!lopsided.humans_balanced() && !lopsided.begin_live(9));
+        drop(lopsided);
+        let mut world = World::new([0.; 3], 0.);
+        let mut even = warm(&mut world, &bsp, &props, 2, false, team, 0b10);
+        echo(&mut even, 0, 3_000);
+        echo(&mut even, 1, 3_000);
+        assert!(even.humans_balanced() && even.begin_live(9));
+    }
+
+    #[test]
+    fn phase_reset_transition_rotates_start_resends_until_acked_then_runs_the_countdown() {
+        let Some((bsp, props)) = packs() else { return };
+        let rules = Rules::DUEL;
+        let mut world = World::new([0.; 3], 0.);
+        let mut round = warm(&mut world, &bsp, &props, 2, false, rules, 0);
+        for _ in 0..10 {
+            round.step(1_000);
+        }
+        echo(&mut round, 0, 2_000);
+        echo(&mut round, 1, 2_000);
+        let old_start = round.start();
+        let warm_tick = round.duel.world().tick_count;
+        assert!(round.begin_live(555_555));
+        assert_eq!((round.phase(), round.epoch()), (RoundPhase::Live, 1));
+        assert_ne!(round.start(), old_start, "new start nonce re-arms the countdown");
+        assert!(round.result.is_none());
+
+        // First send is immediate, rides the OLD start, and decodes for the client.
+        let first = round.phase_reset_packets();
+        for seat in 0..2 {
+            let pkt = first[seat].expect("PhaseReset to every human seat");
+            assert_eq!(pkt.start, old_start);
+            assert_eq!(pkt.body, Body::PhaseReset { epoch: 1, live_start_tick: warm_tick });
+            let mut buf = [0; MAX_BYTES];
+            let bytes = pkt.encode(round.tickets[seat].unwrap(), &mut buf).unwrap();
+            let client = as_client(round.tickets[seat].unwrap());
+            assert_eq!(Packet::decode(client, bytes), Some(pkt));
+        }
+        assert!(round.phase_reset_packets().iter().all(Option::is_none), "resend waits one beacon interval");
+
+        // The sim is held for two ticks so PhaseReset leaves before the first beacon.
+        assert!(matches!(round.step(3_000), Step::Wait));
+        assert!(matches!(round.step(3_033), Step::Wait));
+        let Step::Send(beacons) = round.step(3_066) else { panic!("first live beacon") };
+        let beacon = beacons[0].unwrap();
+        assert_eq!(beacon.start, round.start());
+        assert!(matches!(beacon.body, Body::ArenaCountdown { player_count: 2, .. }));
+
+        // Resend on BEACON_INTERVAL for both unacked seats...
+        for _ in 0..BEACON_INTERVAL {
+            round.step(3_100);
+        }
+        let again = round.phase_reset_packets();
+        assert!(again[0].is_some() && again[1].is_some());
+        // ...then seat 0 acks with any packet under the new start and is left alone.
+        let start = round.start();
+        assert!(send(&mut round, 0, start, beacon.tick, Body::Ack, 3_150).is_some());
+        for _ in 0..BEACON_INTERVAL {
+            round.step(3_200);
+        }
+        let partial = round.phase_reset_packets();
+        assert!(partial[0].is_none() && partial[1].is_some());
+        // A seat that still talks under the OLD start never acks.
+        assert!(send(&mut round, 1, old_start, 0, Body::Ack, 3_250).is_none());
+        for _ in 0..BEACON_INTERVAL {
+            round.step(3_300);
+        }
+        assert!(round.phase_reset_packets()[1].is_some());
+        assert!(send(&mut round, 1, start, beacon.tick, Body::Ack, 3_350).is_some());
+        for _ in 0..BEACON_INTERVAL {
+            round.step(3_400);
+        }
+        assert!(round.phase_reset_packets().iter().all(Option::is_none), "fully acked: stop");
+    }
+
+    #[test]
+    fn phase_reset_resends_stop_after_about_one_second_even_unacked() {
+        let Some((bsp, props)) = packs() else { return };
+        let mut world = World::new([0.; 3], 0.);
+        let mut round = warm(&mut world, &bsp, &props, 2, false, Rules::DUEL, 0);
+        echo(&mut round, 0, 2_000);
+        echo(&mut round, 1, 2_000);
+        assert!(round.begin_live(31));
+        let mut sends = 0;
+        for tick in 0..120u32 {
+            if round.phase_reset_packets()[0].is_some() {
+                sends += 1;
+            }
+            round.step(3_000 + tick * 33);
+        }
+        assert_eq!(sends, PHASE_RESET_SENDS as usize);
+    }
+
+    #[test]
+    fn chat_send_is_queued_per_seat_and_fans_out_as_body_chat() {
+        let Some((bsp, props)) = packs() else { return };
+        let mut world = World::new([0.; 3], 0.);
+        let mut round = warm(&mut world, &bsp, &props, 2, false, Rules::DUEL, 0);
+        let chat = ChatText::from_str("gg warmup").unwrap();
+        let start = round.start();
+        assert!(send(&mut round, 1, start, 0, Body::ChatSend(chat), 2_000).is_none());
+        let queued = round.take_chat();
+        assert_eq!(queued[1], Some(chat));
+        assert!(queued[0].is_none());
+        assert!(round.take_chat().iter().all(Option::is_none), "drained once");
+
+        let msg = LobbyChat::from_profile(7, PlayerProfile::from_bytes(b"P2", 1), chat);
+        let out = round.chat_packets(msg);
+        for seat in 0..2 {
+            let pkt = out[seat].unwrap();
+            assert_eq!(pkt.body, Body::Chat(msg));
+            let mut buf = [0; MAX_BYTES];
+            let bytes = pkt.encode(round.tickets[seat].unwrap(), &mut buf).unwrap();
+            let client = as_client(round.tickets[seat].unwrap());
+            assert_eq!(Packet::decode(client, bytes), Some(pkt));
+        }
+        assert!(out[2].is_none());
+    }
+
+    #[test]
+    fn chat_is_ignored_during_the_live_countdown() {
+        let Some((bsp, props)) = packs() else { return };
+        let mut world = World::new([0.; 3], 0.);
+        let mut round = warm(&mut world, &bsp, &props, 2, false, Rules::DUEL, 0);
+        echo(&mut round, 0, 2_000);
+        echo(&mut round, 1, 2_000);
+        assert!(round.begin_live(99));
+        let chat = ChatText::from_str("hi").unwrap();
+        let start = round.start();
+        send(&mut round, 0, start, 0, Body::ChatSend(chat), 2_100);
+        assert!(round.take_chat().iter().all(Option::is_none));
     }
 }
