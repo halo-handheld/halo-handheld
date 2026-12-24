@@ -273,6 +273,7 @@ mod tests {
             open: true,
             minimum: GAME_VERSION,
             simulation: SIMULATION_REVISION,
+            locked: false,
         };
         let mut id = 0;
         let base = u32::MAX - 20;
@@ -347,7 +348,7 @@ mod tests {
         let open = Info {
             name: *b"FOOTHILLS       ", region: 1, map: Map::BattleCreek,
             players: 1, capacity: 2, mode: pack_format::campaign::MpMode::SlayerFfa, variant: pack_format::campaign::MpVariant::Classic, playing: false, open: true,
-            minimum: GAME_VERSION, simulation: SIMULATION_REVISION,
+            minimum: GAME_VERSION, simulation: SIMULATION_REVISION, locked: false,
         };
         let mut buf = [0; MAX_PACKET];
         let base = u32::MAX - 300;
@@ -396,6 +397,7 @@ mod tests {
             open: true,
             minimum: GAME_VERSION,
             simulation: SIMULATION_REVISION,
+            locked: false,
         };
         let mut query_id = 0;
         s.tick(1000, |a, b| {

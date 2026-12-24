@@ -440,6 +440,7 @@ mod tests {
             open: true,
             minimum: GAME_VERSION,
             simulation: SIMULATION_REVISION,
+            locked: false,
         };
         let mut tx = [0; MAX_PACKET];
         let mut rx = [0; MAX_PACKET];
@@ -493,6 +494,7 @@ mod tests {
             open: true,
             minimum: GAME_VERSION,
             simulation: SIMULATION_REVISION,
+            locked: false,
         };
         let mut tx = [0; MAX_PACKET];
         let mut rx = [0; MAX_PACKET];

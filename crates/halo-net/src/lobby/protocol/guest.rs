@@ -31,6 +31,8 @@ pub struct Guest<A> {
     last_tx: u32,
     sent_ready: bool,
     loader: bool,
+    // Salted digest only; the plaintext password is never kept by the protocol.
+    token: Option<u64>,
 }
 
 impl<A: Copy + Eq> Guest<A> {
@@ -39,7 +41,7 @@ impl<A: Copy + Eq> Guest<A> {
         Ok(Self {
             host, local, attempt, phase: Phase::Joining, session: 0, revision: 0,
             sequence: 0, last_host_sequence: None, last_rx: now,
-            last_tx: now.wrapping_sub(REFRESH_MS), sent_ready: false, loader: false,
+            last_tx: now.wrapping_sub(REFRESH_MS), sent_ready: false, loader: false, token: None,
         })
     }
 
@@ -47,6 +49,14 @@ impl<A: Copy + Eq> Guest<A> {
     /// menu deliberately keeps its guest in lobby-only mode.
     pub fn with_loader(mut self) -> Self {
         self.loader = true;
+        self
+    }
+
+    /// Join a private lobby. The Hello carries `password_token(password, attempt)`.
+    pub fn with_password(mut self, password: &[u8]) -> Self {
+        if !password.is_empty() {
+            self.token = Some(super::password_token(password, self.attempt));
+        }
         self
     }
 
@@ -65,7 +75,7 @@ impl<A: Copy + Eq> Guest<A> {
     fn send(&mut self, now: u32, message: Message) -> Packet {
         self.last_tx = now;
         self.sequence = self.sequence.wrapping_add(1);
-        let hello = matches!(message, Message::Hello(_));
+        let hello = matches!(message, Message::Hello(_) | Message::HelloLocked { .. });
         Packet {
             session: if hello { 0 } else { self.session },
             revision: if hello { 0 } else { self.revision },
@@ -106,7 +116,11 @@ impl<A: Copy + Eq> Guest<A> {
         let due = now.wrapping_sub(self.last_tx) >= REFRESH_MS;
         match self.phase {
             Phase::Joining | Phase::Accepting(_) if due => {
-                Some(self.send(now, Message::Hello(self.local)))
+                let hello = match self.token {
+                    Some(token) => Message::HelloLocked { manifest: self.local, token },
+                    None => Message::Hello(self.local),
+                };
+                Some(self.send(now, hello))
             }
             Phase::Joined => {
                 if let Some(progress) = room.load_message() {

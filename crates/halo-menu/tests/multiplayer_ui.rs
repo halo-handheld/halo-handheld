@@ -343,7 +343,7 @@ fn directory_toggle_filters_and_maximum_label_layout() {
         let info = Info {
             name: *b"WWWWWWWWWWWWWWWW", region: 3, map: Map::BattleCreek,
             players: 5, capacity: 6, mode: pack_format::campaign::MpMode::TeamSlayer, variant: pack_format::campaign::MpVariant::Classic, playing: true, open: true,
-            minimum: GAME_VERSION, simulation: SIMULATION_REVISION,
+            minimum: GAME_VERSION, simulation: SIMULATION_REVISION, locked: false,
         };
         let addr = format!("192.168.100.200:{}",65535-i).parse().unwrap();
         assert!(b.scan.receive(1031, addr, wire::encode(&mut buf, id, Pong(info))));
@@ -407,6 +407,7 @@ fn lobby_chat_room_and_composer_layout_and_browser_required_version() {
         open: true,
         minimum: newer,
         simulation: SIMULATION_REVISION + 1,
+        locked: false,
     };
     let addr = "192.168.100.201:27400".parse().unwrap();
     assert!(b.scan.receive(90, addr, wire::encode(&mut buf, id, Pong(info))));

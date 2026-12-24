@@ -773,6 +773,7 @@ fn live_pair() {
         bot_backfill: false,
         required_version: MIN_COMPAT_VERSION,
         banlist: None,
+        password: None,
     })
     .unwrap();
 }

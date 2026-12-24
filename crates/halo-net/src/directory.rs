@@ -140,6 +140,9 @@ pub struct Info {
     pub variant: pack_format::campaign::MpVariant,
     pub minimum: GameVersion,
     pub simulation: u32,
+    /// Private lobby: the server requires a password in `Hello` (`ALPHA 2.1.0`).
+    /// Wire: bit 7 of the region byte (`REGIONS.len() < 128`), so rows stay `INFO` bytes.
+    pub locked: bool,
 }
 
 impl Info {
@@ -152,7 +155,7 @@ impl Info {
     fn write(&self, out: &mut [u8]) {
         out[..16].copy_from_slice(&self.name);
         out[16..21].copy_from_slice(&[
-            self.region,
+            self.region | ((self.locked as u8) << 7),
             self.map as u8,
             self.players,
             self.capacity,
@@ -173,7 +176,7 @@ impl Info {
         if b.len() != INFO
             || !b[..16].iter().all(|c| (32..=126).contains(c))
             || b[..16].iter().all(|&c| c == 32)
-            || b[16] as usize >= REGIONS.len()
+            || (b[16] & 0x7F) as usize >= REGIONS.len()
             || !(2..=6).contains(&b[19])
             || b[18] > b[19]
         {
@@ -192,7 +195,7 @@ impl Info {
         };
         Some(Self {
             name: b[..16].try_into().ok()?,
-            region: b[16],
+            region: b[16] & 0x7F,
             map: Map::from_id(b[17])?,
             players: b[18],
             capacity: b[19],
@@ -202,6 +205,7 @@ impl Info {
             variant,
             minimum: GameVersion::from_wire(b[21..25].try_into().ok()?)?,
             simulation: u32::from_be_bytes(b[25..29].try_into().ok()?),
+            locked: b[16] & 0x80 != 0,
         })
     }
 }
@@ -365,6 +369,7 @@ mod tests {
             open: true,
             minimum: GAME_VERSION,
             simulation: SIMULATION_REVISION,
+            locked: false,
         };
         let addr = "127.0.0.1:27400".parse().unwrap();
         let mut buf = [0; MAX_PACKET];
@@ -396,6 +401,24 @@ mod tests {
                 assert_eq!(decode(wire), Some((777, Register(m_info))));
             }
         }
+        // Private lobbies: the lock flag round-trips and never disturbs the region.
+        for region in 0..REGIONS.len() as u8 {
+            for locked in [false, true] {
+                let l = Info { region, locked, ..info };
+                let wire = encode(&mut buf, 5, Register(l));
+                assert_eq!(wire.len(), HEADER + INFO);
+                assert_eq!(decode(wire), Some((5, Register(l))));
+            }
+        }
+        assert!(!info.locked);
+        let wire = encode(&mut buf, 5, Register(Info { locked: true, ..info }));
+        assert_eq!(wire[HEADER + 16], 0x80 | info.region);
+        // An out-of-range region stays invalid even with the lock bit set.
+        let mut bad = [0u8; MAX_PACKET];
+        let wire = encode(&mut bad, 5, Register(info));
+        let mut bad_wire = wire.to_vec();
+        bad_wire[HEADER + 16] = 0x80 | REGIONS.len() as u8;
+        assert!(decode(&bad_wire).is_none());
         assert!(notice.update_available());
         assert!(!notice.update_required());
         assert_eq!(

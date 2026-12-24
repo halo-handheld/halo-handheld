@@ -1,6 +1,9 @@
 //! A single modal text request. The platform owns the keyboard and its buffers.
 use crate::{MenuSfx, MenuState};
-use halo_net::lobby::{ChatText, LOBBY_CHAT_MAX_LEN};
+use halo_net::lobby::{
+    protocol::{valid_password, PASSWORD_MAX},
+    ChatText, LOBBY_CHAT_MAX_LEN,
+};
 use halo_net::relay::parse_ipv4;
 use pack_format::campaign::{PlayerProfile, PROFILE_NAME_MAX, SERVICE_TAG_MAX};
 
@@ -11,6 +14,8 @@ pub enum TextField {
     ServerIp,
     ServerPort,
     LobbyChat,
+    /// Private-lobby join password (never prefilled, never logged).
+    ServerPassword,
 }
 
 impl TextField {
@@ -21,6 +26,7 @@ impl TextField {
             Self::ServerIp => 15,
             Self::ServerPort => 5,
             Self::LobbyChat => LOBBY_CHAT_MAX_LEN,
+            Self::ServerPassword => PASSWORD_MAX,
         }
     }
 
@@ -32,7 +38,7 @@ impl TextField {
             Self::ServiceTag => menu.profile.service_tag_str(),
             Self::ServerPort => decimal(cfg.port, buf),
             Self::ServerIp => ipv4(cfg.ip, buf),
-            Self::LobbyChat => "",
+            Self::LobbyChat | Self::ServerPassword => "",
         }
     }
 }
@@ -78,6 +84,7 @@ impl MenuState {
 
     pub fn keyboard_failed(&mut self) {
         self.text_request = None;
+        self.server.password_join = false;
         self.set_status("KEYBOARD UNAVAILABLE");
         self.last_sfx = MenuSfx::Error;
     }
@@ -87,7 +94,11 @@ impl MenuState {
         let Some(field) = self.text_request.take() else {
             return;
         };
-        let Some(s) = input else { return };
+        let Some(s) = input else {
+            // Cancelling the password prompt abandons the pending locked-room join.
+            self.server.password_join = false;
+            return;
+        };
         let error = match field {
             TextField::PlayerName => {
                 if PlayerProfile::is_valid_input(s) {
@@ -149,6 +160,23 @@ impl MenuState {
                     return;
                 }
                 "ENTER PRINTABLE TEXT"
+            }
+            TextField::ServerPassword => {
+                let join = core::mem::take(&mut self.server.password_join);
+                if valid_password(s.as_bytes()) {
+                    self.server.set_password(s.as_bytes());
+                    if join {
+                        // Locked room chosen in the Server Browser: connect now.
+                        self.server.browser.open = false;
+                        self.server.browser.quick_join_pending = false;
+                        self.status_ticks = 0;
+                        self.begin_network(false);
+                    } else {
+                        self.set_status("SERVER PASSWORD SET");
+                    }
+                    return;
+                }
+                "PASSWORD: 1-16 PRINTABLE CHARACTERS"
             }
         };
         self.set_status(error);

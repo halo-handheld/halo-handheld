@@ -39,11 +39,36 @@ pub enum Refusal {
     Simulation = 3,
     Map = 4,
     UnsupportedRules = 5,
+    /// Private lobby: the `Hello` carried no password token or a wrong one.
+    Password = 6,
+}
+
+/// Longest private-lobby password (fits the PSP on-screen keyboard and a `Copy` buffer).
+pub const PASSWORD_MAX: usize = 16;
+
+/// Passwords are 1..=16 printable ASCII bytes (space allowed, no control/UTF-8).
+pub fn valid_password(password: &[u8]) -> bool {
+    (1..=PASSWORD_MAX).contains(&password.len()) && password.iter().all(|b| (32..=126).contains(b))
+}
+
+/// Salted join token. The raw password never goes on the wire: the guest sends a
+/// keyed digest bound to its join `attempt` nonce, which the host recomputes.
+/// This is a simple admin gate over UDP, not transport encryption.
+pub fn password_token(password: &[u8], attempt: u32) -> u64 {
+    crate::directory::sign_challenge(0x4850_4C42_5057_0000 ^ attempt as u64, password)
+}
+
+/// Branch-free equality so a rejected token leaks no prefix-match timing.
+pub fn token_eq(a: u64, b: u64) -> bool {
+    let d = a ^ b;
+    ((d | d.wrapping_neg()) >> 63) == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Message {
     Hello(Manifest),
+    /// `Hello` for a private lobby: same manifest plus `password_token(pw, attempt)`.
+    HelloLocked { manifest: Manifest, token: u64 },
     Offer(Rules),
     Accept,
     State {
@@ -148,7 +173,7 @@ fn read_rules(bytes: &[u8]) -> Result<Rules, Error> {
 
 impl Packet {
     fn validate(&self) -> Result<(), Error> {
-        let initial = matches!(self.message, Message::Hello(_) | Message::Reject(_) | Message::RejectVersion { .. });
+        let initial = matches!(self.message, Message::Hello(_) | Message::HelloLocked { .. } | Message::Reject(_) | Message::RejectVersion { .. });
         if self.attempt == 0 || initial != (self.session == 0) || (initial && self.revision != 0) {
             return Err(Error::Fields);
         }
@@ -163,7 +188,7 @@ impl Packet {
         self.validate()?;
         let data = &mut out[HEADER..];
         let (kind, len): (u8, u16) = match self.message {
-            Message::Hello(m) => {
+            Message::Hello(m) | Message::HelloLocked { manifest: m, .. } => {
                 data[..4].copy_from_slice(&m.simulation.to_le_bytes());
                 data[4..8].copy_from_slice(&m.maps[Map::BattleCreek].to_le_bytes());
                 data[8..12].copy_from_slice(&m.maps[Map::BloodGulch].to_le_bytes());
@@ -173,7 +198,12 @@ impl Packet {
                 data[24..28].copy_from_slice(&m.maps[Map::Damnation].to_le_bytes());
                 data[28] = m.capabilities.team_slayer as u8 | ((m.capabilities.bots as u8) << 1);
                 data[29..46].copy_from_slice(&m.profile.to_wire());
-                (1, 46)
+                if let Message::HelloLocked { token, .. } = self.message {
+                    data[46..54].copy_from_slice(&token.to_le_bytes());
+                    (1, 54)
+                } else {
+                    (1, 46)
+                }
             }
             Message::Offer(r) => {
                 data[..5].copy_from_slice(&write_rules(r)?);
@@ -317,15 +347,22 @@ impl Packet {
         // Every indexed read below follows an exact header or payload size check.
         let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i+1], bytes[i+2], bytes[i+3]]);
         let message = match (bytes[5], data.len()) {
-            (1, 46) => {
+            (1, 46 | 54) => {
                 if data[28] & !3 != 0 { return Err(Error::Fields); }
                 let profile = PlayerProfile::from_wire(&data[29..46]).ok_or(Error::Fields)?;
-                Message::Hello(Manifest {
+                let manifest = Manifest {
                     simulation: word(24),
                     maps: Maps::new(word(28), word(32), word(36), word(40), word(44), word(48)),
                     capabilities: Capabilities { team_slayer: data[28] & 1 != 0, bots: data[28] & 2 != 0 },
                     profile,
-                })
+                };
+                if data.len() == 54 {
+                    let mut token = [0u8; 8];
+                    token.copy_from_slice(&data[46..54]);
+                    Message::HelloLocked { manifest, token: u64::from_le_bytes(token) }
+                } else {
+                    Message::Hello(manifest)
+                }
             }
             (2, 5) => Message::Offer(read_rules(data)?),
             (3, 0) => Message::Accept,
@@ -350,6 +387,7 @@ impl Packet {
                 3 => Refusal::Simulation,
                 4 => Refusal::Map,
                 5 => Refusal::UnsupportedRules,
+                6 => Refusal::Password,
                 _ => return Err(Error::Fields),
             }),
             (8, 13) => Message::Load {

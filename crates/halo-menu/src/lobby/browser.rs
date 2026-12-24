@@ -59,7 +59,8 @@ impl Browser {
     pub fn best_quick_join(&self, installed_mask: u16) -> Option<Row> {
         let mut best: Option<Row> = None;
         for &r in self.scan.rows() {
-            if !r.joinable() || (installed_mask & r.info.map.mask()) == 0 {
+            // Private (password) rooms are never auto-joined; players must pick them deliberately.
+            if !r.joinable() || r.info.locked || (installed_mask & r.info.map.mask()) == 0 {
                 continue;
             }
             let r_fav = self.scan.favorites.contains(&Some(r.address));
@@ -201,11 +202,18 @@ impl MenuState {
                 self.last_sfx = MenuSfx::Error;
                 return;
             }
-            b.open = false;
             b.quick_join_pending = false;
             self.server.endpoint.ip = row.address.ip().octets();
             self.server.endpoint.port = row.address.port();
             self.status_ticks = 0;
+            self.server.clear_password();
+            if row.info.locked {
+                // Ask for the password through the OSK; the join resumes in `finish_text`.
+                self.server.password_join = true;
+                self.request_text(crate::TextField::ServerPassword);
+                return;
+            }
+            self.server.browser.open = false;
             self.begin_network(false);
         } else {
             self.last_sfx = MenuSfx::None;
@@ -240,6 +248,7 @@ impl MenuState {
         };
         self.server.browser.open = false;
         self.server.browser.quick_join_pending = false;
+        self.server.clear_password();
         self.server.endpoint.ip = row.address.ip().octets();
         self.server.endpoint.port = row.address.port();
         self.status_ticks = 0;
@@ -311,6 +320,9 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         }
         draw(Column(32, y, 130, ink, r.info.title()));
         draw(Text(169, y, ink, REGIONS[r.info.region as usize]));
+        if r.info.locked {
+            draw(Text(217, y, Gold, "LOCK"));
+        }
         draw(Text(
             243,
             y,
@@ -391,6 +403,8 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
             "MATCH LOCKED"
         } else if menu.installed_missions_mask & r.info.map.mask() == 0 {
             "MAP MISSING"
+        } else if r.info.locked {
+            "[X] ENTER PASSWORD"
         } else if r.info.playing {
             "[X] JOIN IN PROGRESS"
         } else {
@@ -453,6 +467,7 @@ mod tests {
                     open,
                     minimum: GAME_VERSION,
                     simulation: SIMULATION_REVISION,
+                    locked: false,
                 },
             )
         };
@@ -499,5 +514,129 @@ mod tests {
         let no_hangem = u16::MAX & !Map::HangEmHigh.mask();
         let picked2 = b.best_quick_join(no_hangem).unwrap();
         assert_eq!(picked2.address.ip().octets()[3], 3);
+    }
+
+    fn info(locked: bool, players: u8, map: Map) -> Info {
+        Info {
+            name: *b"PRIVATE ROOM    ",
+            region: 1,
+            map,
+            players,
+            capacity: 6,
+            mode: pack_format::campaign::MpMode::SlayerFfa,
+            variant: pack_format::campaign::MpVariant::Classic,
+            playing: false,
+            open: true,
+            minimum: GAME_VERSION,
+            simulation: SIMULATION_REVISION,
+            locked,
+        }
+    }
+
+    /// Feed directory rows (and instant pongs) into a browser scan.
+    fn load(b: &mut Browser, entries: &[(SocketAddrV4, Info, u32)]) {
+        let master = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 250), 27450);
+        b.scan.master = Some(master);
+        let mut pkt = [0u8; MAX_PACKET];
+        let mut query_id = None;
+        b.scan.tick(1000, |_, bytes| {
+            if let Some((id, Message::Query)) = halo_net::directory::decode(bytes) {
+                query_id = Some(id);
+            }
+        });
+        let list = halo_net::directory::encode_list(
+            &mut pkt,
+            query_id.unwrap(),
+            entries.iter().map(|&(a, i, _)| (a, i)),
+        );
+        b.scan.receive(1000, master, list);
+        let mut pings = [(master, 0u64); 8];
+        let mut n = 0usize;
+        b.scan.tick(1000, |dst, bytes| {
+            if let Some((id, Message::Ping)) = halo_net::directory::decode(bytes) {
+                pings[n] = (dst, id);
+                n += 1;
+            }
+        });
+        for &(dst, id) in &pings[..n] {
+            let &(_, i, rtt) = entries.iter().find(|(a, ..)| *a == dst).unwrap();
+            let pong = encode(&mut pkt, id, Message::Pong(i));
+            b.scan.receive(1000 + rtt, dst, pong);
+        }
+    }
+
+    fn addr(last: u8) -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, last), 27400)
+    }
+
+    #[test]
+    fn quick_join_skips_locked_rooms_even_when_they_are_busiest() {
+        let mut b = Browser::NEW;
+        load(&mut b, &[
+            (addr(1), info(true, 5, Map::BloodGulch), 10),  // busiest + fastest but locked
+            (addr(2), info(false, 1, Map::BloodGulch), 90), // open
+        ]);
+        assert!(b.rows().find(|r| r.address == addr(1)).unwrap().joinable());
+        assert_eq!(b.best_quick_join(u16::MAX).unwrap().address, addr(2));
+
+        let mut only_locked = Browser::NEW;
+        load(&mut only_locked, &[(addr(1), info(true, 5, Map::BloodGulch), 10)]);
+        assert!(only_locked.best_quick_join(u16::MAX).is_none());
+    }
+
+    fn menu_with_rows(entries: &[(SocketAddrV4, Info, u32)]) -> MenuState {
+        let mut m = MenuState::new(crate::MenuScreen::DedicatedServer, 0, false);
+        m.network = Some(super::super::network::Display::new(super::super::Seat::Guest, true));
+        m.installed_missions_mask = u16::MAX;
+        m.server.browser.open = true;
+        load(&mut m.server.browser, entries);
+        m.server.browser.sync();
+        m
+    }
+
+    #[test]
+    fn locked_row_shows_marker_and_prompts_for_password_before_connecting() {
+        use crate::TextField;
+        let mut m = menu_with_rows(&[(addr(1), info(true, 1, Map::BloodGulch), 20)]);
+        let (mut lock, mut hint) = (0, 0);
+        draw(&m, &mut |d| {
+            if let Draw::Text(_, _, _, "LOCK") = d { lock += 1; }
+            if let Draw::Text(_, _, _, "[X] ENTER PASSWORD") = d { hint += 1; }
+        });
+        assert_eq!((lock, hint), (1, 1));
+        // X opens the OSK instead of connecting.
+        m.browser_input(btn::CROSS);
+        assert_eq!(m.text_request(), Some(TextField::ServerPassword));
+        assert_ne!(m.screen, crate::MenuScreen::AdHocLobby);
+        // Cancelling abandons the join and stores nothing.
+        m.finish_text(None);
+        assert_ne!(m.screen, crate::MenuScreen::AdHocLobby);
+        assert!(m.server.password().is_empty() && !m.server.password_join);
+        // Invalid input is rejected without connecting.
+        m.browser_input(btn::CROSS);
+        m.finish_text(Some(""));
+        assert_ne!(m.screen, crate::MenuScreen::AdHocLobby);
+        assert!(m.server.password().is_empty());
+        // A valid password connects to the chosen server.
+        m.browser_input(btn::CROSS);
+        m.finish_text(Some("MOSS 117"));
+        assert_eq!(m.screen, crate::MenuScreen::AdHocLobby);
+        assert_eq!(m.server.password(), b"MOSS 117");
+        assert_eq!(m.server.endpoint.ip, [198, 51, 100, 1]);
+    }
+
+    #[test]
+    fn open_rows_never_show_a_lock_or_ask_for_a_password() {
+        let mut m = menu_with_rows(&[(addr(2), info(false, 1, Map::BloodGulch), 20)]);
+        let mut lock = 0;
+        draw(&m, &mut |d| {
+            if let Draw::Text(_, _, _, "LOCK") = d { lock += 1; }
+        });
+        assert_eq!(lock, 0);
+        m.server.set_password(b"stale");
+        m.browser_input(btn::CROSS);
+        assert!(m.text_request().is_none());
+        assert_eq!(m.screen, crate::MenuScreen::AdHocLobby);
+        assert!(m.server.password().is_empty());
     }
 }

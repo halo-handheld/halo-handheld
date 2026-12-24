@@ -1,7 +1,10 @@
 //! Direct connect, fixed-size and independent of the handheld's network API.
 use super::view::{Draw, Ink};
 use crate::{MenuScreen, MenuSfx, MenuState, TextField};
-use halo_net::relay::{RelayConfig, DEFAULT_PORT};
+use halo_net::{
+    lobby::protocol::PASSWORD_MAX,
+    relay::{RelayConfig, DEFAULT_PORT},
+};
 use halo_sim::controls::btn;
 
 pub struct Server {
@@ -9,8 +12,27 @@ pub struct Server {
     pub endpoint: RelayConfig,
     pub active: bool,
     pub legacy_relay: bool,
+    /// Join password for private lobbies. Held only until the join resolves, then wiped.
+    password: [u8; PASSWORD_MAX],
+    password_len: u8,
+    /// A locked Server Browser row is waiting on the password prompt before connecting.
+    pub(crate) password_join: bool,
 }
 impl Server {
+    pub fn password(&self) -> &[u8] {
+        &self.password[..self.password_len as usize]
+    }
+    pub(crate) fn set_password(&mut self, password: &[u8]) {
+        self.clear_password();
+        let n = password.len().min(PASSWORD_MAX);
+        self.password[..n].copy_from_slice(&password[..n]);
+        self.password_len = n as u8;
+    }
+    pub(crate) fn clear_password(&mut self) {
+        self.password = [0; PASSWORD_MAX];
+        self.password_len = 0;
+    }
+
     pub(crate) const DEFAULT: Self = Self {
         browser: super::browser::Browser::NEW,
         endpoint: RelayConfig {
@@ -22,6 +44,9 @@ impl Server {
         },
         active: false,
         legacy_relay: false,
+        password: [0; PASSWORD_MAX],
+        password_len: 0,
+        password_join: false,
     };
 }
 
@@ -36,6 +61,11 @@ impl MenuState {
             self.cursor = 1;
             self.status_ticks = 0;
             self.last_sfx = MenuSfx::Back;
+            return;
+        }
+        if pressed & btn::SQUARE != 0 {
+            // Direct IP has no directory row to say a room is locked: let players pre-enter it.
+            self.request_text(TextField::ServerPassword);
             return;
         }
         let cfg = &self.server.endpoint;
@@ -123,6 +153,6 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         46,
         237,
         Muted,
-        "UP/DOWN SELECT   START CONNECT   [O] BACK",
+        "UP/DOWN  START CONNECT  [SQ] PASSWORD  [O] BACK",
     ));
 }

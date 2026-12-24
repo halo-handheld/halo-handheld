@@ -94,7 +94,7 @@ impl Advertiser {
 }
 
 impl Arena {
-    fn server_info(&self, ad: &Advertiser, playing: bool, jip: bool) -> Info {
+    pub(super) fn server_info(&self, ad: &Advertiser, playing: bool, jip: bool) -> Info {
         let players = self.occupied_count() as u8;
         Info {
             name: ad.name,
@@ -108,6 +108,7 @@ impl Arena {
             open: self.has_open_seat(playing, jip, players as usize),
             minimum: self.required_version,
             simulation: self.manifest.simulation,
+            locked: self.password.is_some(),
         }
     }
     pub(super) fn has_open_seat(&self, playing: bool, jip: bool, occupied: usize) -> bool {

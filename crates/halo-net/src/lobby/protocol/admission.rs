@@ -3,6 +3,7 @@
 
 use super::{newer, Error, Manifest, Message, Packet, Refusal, Rules,
             REFRESH_MS};
+use super::{password_token, token_eq, valid_password, PASSWORD_MAX};
 use crate::lobby::{Block, Capabilities, GameVersion, Lobby, LobbyChat, LoadTicket, Seat};
 
 pub const RESERVATION_MS: u32 = 5_000;
@@ -39,6 +40,8 @@ pub struct Admission<A> {
     next_round: u32,
     next_chat_seq: u32,
     sequence: u32,
+    // Opt-in private lobby. Absent on every default/official server.
+    password: Option<([u8; PASSWORD_MAX], u8)>,
 }
 
 impl<A: Copy + Eq> Admission<A> {
@@ -46,7 +49,31 @@ impl<A: Copy + Eq> Admission<A> {
         Self {
             local, required_version: None, peer: None, retired: [None; 4],
             next_session: seed.max(1), next_round: 1, next_chat_seq: 0, sequence: 0,
+            password: None,
         }
+    }
+
+    /// Require this password in every `Hello` (`Refusal::Password` otherwise). Passwords that
+    /// fail `valid_password` (including empty) leave the lobby public.
+    pub fn with_password(mut self, password: &[u8]) -> Self {
+        if valid_password(password) {
+            let mut buf = [0u8; PASSWORD_MAX];
+            buf[..password.len()].copy_from_slice(password);
+            self.password = Some((buf, password.len() as u8));
+        }
+        self
+    }
+
+    pub fn locked(&self) -> bool {
+        self.password.is_some()
+    }
+
+    fn authorized(&self, attempt: u32, token: Option<u64>) -> bool {
+        let Some((buf, len)) = self.password else { return true };
+        let expected = password_token(&buf[..len as usize], attempt);
+        // Evaluate the compare even when no token was sent so timing is uniform.
+        let (given, present) = (token.unwrap_or(0), token.is_some());
+        token_eq(given, expected) & present
     }
 
     /// Enable versioned rejection (`Message::RejectVersion`) advertising the minimum
@@ -218,7 +245,7 @@ impl<A: Copy + Eq> Admission<A> {
     }
 
     fn hello(&mut self, room: &Lobby, source: A, pkt: Packet, manifest: Manifest,
-             now_ms: u32) -> Result<Packet, Error> {
+             token: Option<u64>, now_ms: u32) -> Result<Packet, Error> {
         if self.retired.contains(&Some((source, pkt.attempt))) {
             return Err(Error::WrongSession);
         }
@@ -231,6 +258,8 @@ impl<A: Copy + Eq> Admission<A> {
                 return self.snapshot(room);
             }
             Refusal::Full
+        } else if !self.authorized(pkt.attempt, token) {
+            Refusal::Password
         } else if let Err(reason) = self.local.check(manifest, room.rules()) {
             reason
         } else {
@@ -265,7 +294,10 @@ impl<A: Copy + Eq> Admission<A> {
         let pkt = Packet::decode(bytes)?;
         self.expire_contact(room, now_ms);
         match pkt.message {
-            Message::Hello(m) => return self.hello(room, source, pkt, m, now_ms).map(Some),
+            Message::Hello(m) => return self.hello(room, source, pkt, m, None, now_ms).map(Some),
+            Message::HelloLocked { manifest, token } => {
+                return self.hello(room, source, pkt, manifest, Some(token), now_ms).map(Some);
+            }
             Message::Accept
             | Message::Ready(_)
             | Message::SwitchTeam(_)

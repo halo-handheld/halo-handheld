@@ -52,6 +52,11 @@ unsafe fn open(field: TextField, menu: &MenuState) -> i32 {
             SceUtilityOskInputLanguage::Default,
             SceUtilityOskInputType::All,
         ),
+        TextField::ServerPassword => (
+            "Server password (1-16)",
+            SceUtilityOskInputLanguage::English,
+            SceUtilityOskInputType::All,
+        ),
     };
     TITLE = wide(label);
     INITIAL = wide(field.value(menu, &mut [0; 15]));

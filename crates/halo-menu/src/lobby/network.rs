@@ -309,6 +309,7 @@ impl<B: Backend> Network<B> {
         self.reported_failure = None;
         self.last_countdown_secs = 0;
         menu.leave_lobby();
+        menu.server.clear_password();
         if menu.server.active {
             menu.screen = MenuScreen::DedicatedServer;
             menu.server.active = false;
@@ -450,6 +451,7 @@ impl<B: Backend> Network<B> {
                         if let Some(dst) = first_peer {
                             let guest = Guest::new(dst, content, self.backend.seed().max(1), now)
                                 .map_err(|_| "E209: FAILED TO JOIN")?
+                                .with_password(menu.server.password())
                                 .with_loader();
                             let link = Link::new(adapter, Peer::Guest(guest)).map_err(B::explain)?;
                             let mut room = Lobby::new();
@@ -487,7 +489,8 @@ impl<B: Backend> Network<B> {
                         } else if !new && view.pressed & btn::CROSS != 0 {
                             if let Some(Listing { key: Key::Player(dst), .. }) = self.list.selected() {
                                 let guest = Guest::new(dst, content, self.backend.seed().max(1), now)
-                                    .map_err(|_| "FAILED TO JOIN")?;
+                                    .map_err(|_| "FAILED TO JOIN")?
+                                    .with_password(menu.server.password());
                                 let guest = if self.playable { guest.with_loader() } else { guest };
                                 let link = Link::new(adapter, Peer::Guest(guest)).map_err(B::explain)?;
                                 let mut controller = Controller::new(Seat::Guest, input);
@@ -587,6 +590,7 @@ impl<B: Backend> Network<B> {
                     }
                 }
                 if joined_now {
+                    menu.server.clear_password();
                     menu.last_sfx = MenuSfx::Forward;
                 } else if countdown_go {
                     menu.last_sfx = MenuSfx::CountdownGo;
@@ -623,6 +627,7 @@ fn refusal(reason: Refusal) -> &'static str {
         Refusal::Simulation => "E203: GAME VERSIONS DIFFER",
         Refusal::Map => "E204: MAP MISMATCH - RE-RUN SETUP",
         Refusal::UnsupportedRules => "E205: ROOM RULES NOT SUPPORTED",
+        Refusal::Password => "E210: WRONG PASSWORD",
     }
 }
 
@@ -738,6 +743,7 @@ mod version_tests {
             (Refusal::Simulation, "E203: GAME VERSIONS DIFFER"),
             (Refusal::Map, "E204: MAP MISMATCH - RE-RUN SETUP"),
             (Refusal::UnsupportedRules, "E205: ROOM RULES NOT SUPPORTED"),
+            (Refusal::Password, "E210: WRONG PASSWORD"),
         ] {
             let msg = refusal(reason);
             assert_eq!(msg, expected);

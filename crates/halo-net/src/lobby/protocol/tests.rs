@@ -78,9 +78,10 @@ fn golden_bytes_round_trip_and_reject_every_truncation() {
         },
         Message::Reject(Refusal::Full), Message::Reject(Refusal::Closed),
         Message::Reject(Refusal::Simulation), Message::Reject(Refusal::Map),
-        Message::Reject(Refusal::UnsupportedRules),
+        Message::Reject(Refusal::UnsupportedRules), Message::Reject(Refusal::Password),
+        Message::HelloLocked { manifest: BUILD, token: 0x0123_4567_89ab_cdef },
     ] {
-        if matches!(message, Message::Hello(_) | Message::Reject(_)) { p = hello(); }
+        if matches!(message, Message::Hello(_) | Message::HelloLocked { .. } | Message::Reject(_)) { p = hello(); }
         else { p.session = 9; p.revision = 3; }
         p.message = message;
         let bytes = p.encode(&mut buf).unwrap();
@@ -385,4 +386,91 @@ fn multilingual_chat_and_profile_wire_round_trip_and_reject_invalid_utf8() {
     // Payload starts at offset 28: byte 28 = len, bytes 29.. = UTF-8 text.
     bad[29] = 0xFF;
     assert_eq!(Packet::decode(&bad), Err(Error::Fields));
+}
+
+const SECRET: &[u8] = b"MOSS 117";
+
+fn guest_hello(attempt: u32, password: Option<&[u8]>) -> Packet {
+    let mut room = Lobby::new();
+    let mut guest = Guest::new(A, BUILD, attempt, 0).unwrap();
+    if let Some(pw) = password { guest = guest.with_password(pw); }
+    guest.poll(&mut room, 0).unwrap()
+}
+
+#[test]
+fn default_admission_is_unlocked_and_never_asks_for_a_password() {
+    let host = Admission::<u16>::new(BUILD, 900);
+    assert!(!host.locked());
+    // An empty or invalid password leaves the lobby public.
+    assert!(!Admission::<u16>::new(BUILD, 900).with_password(b"").locked());
+    assert!(!Admission::<u16>::new(BUILD, 900).with_password(&[b'x'; PASSWORD_MAX + 1]).locked());
+    assert!(!Admission::<u16>::new(BUILD, 900).with_password(b"bad\x07").locked());
+    let (_, room, _) = admitted();
+    assert!(room.has_guest());
+    // Extra token on an unlocked server is harmless.
+    let mut host = Admission::<u16>::new(BUILD, 900);
+    let mut room = Lobby::new();
+    let reply = send(&mut host, &mut room, A, 1, guest_hello(5, Some(SECRET))).unwrap().unwrap();
+    assert!(matches!(reply.message, Message::Offer(_)));
+}
+
+#[test]
+fn locked_lobby_admits_only_the_correct_password() {
+    let new_host = || Admission::<u16>::new(BUILD, 900).with_password(SECRET);
+    assert!(new_host().locked());
+    // Correct password admits.
+    let mut host = new_host();
+    let mut room = Lobby::new();
+    let offer = send(&mut host, &mut room, A, 1, guest_hello(5, Some(SECRET))).unwrap().unwrap();
+    assert_eq!(offer.message, Message::Offer(Rules::DUEL));
+    send(&mut host, &mut room, A, 2, answer(offer, 2, Message::Accept)).unwrap().unwrap();
+    assert!(room.has_guest());
+    // Wrong, missing and case-changed passwords all get `Refusal::Password`.
+    for attempt in [None, Some(&b"MOSS 118"[..]), Some(&b"moss 117"[..]), Some(&b"MOSS 11"[..])] {
+        let mut host = new_host();
+        let mut room = Lobby::new();
+        let reply = send(&mut host, &mut room, A, 1, guest_hello(5, attempt)).unwrap().unwrap();
+        assert_eq!(reply.message, Message::Reject(Refusal::Password));
+        assert!(!room.has_guest());
+        // A refusal never reserves the seat: the right password still gets in afterwards.
+        let ok = send(&mut host, &mut room, B, 2, guest_hello(6, Some(SECRET))).unwrap().unwrap();
+        assert!(matches!(ok.message, Message::Offer(_)));
+    }
+}
+
+#[test]
+fn password_token_is_salted_by_attempt_and_plaintext_never_hits_the_wire() {
+    let (a, b) = (guest_hello(5, Some(SECRET)), guest_hello(6, Some(SECRET)));
+    let (Message::HelloLocked { token: ta, .. }, Message::HelloLocked { token: tb, .. }) =
+        (a.message, b.message) else { panic!("expected locked hello") };
+    assert_ne!(ta, tb);
+    assert_eq!(ta, password_token(SECRET, 5));
+    let mut buf = [0; MAX_PACKET];
+    let bytes = a.encode(&mut buf).unwrap();
+    assert_eq!(bytes.len(), HEADER + 54);
+    assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET));
+    assert!(!bytes.windows(4).any(|w| w == b"MOSS"));
+    // A token captured for one attempt cannot be replayed under another attempt id.
+    let replay = Packet { attempt: 9, ..a };
+    let mut host = Admission::<u16>::new(BUILD, 900).with_password(SECRET);
+    let mut room = Lobby::new();
+    let reply = send(&mut host, &mut room, A, 1, replay).unwrap().unwrap();
+    assert_eq!(reply.message, Message::Reject(Refusal::Password));
+    assert!(token_eq(5, 5) && !token_eq(5, 6) && !token_eq(0, u64::MAX));
+    assert!(valid_password(b"A") && valid_password(&[b'z'; PASSWORD_MAX]));
+    assert!(!valid_password(b"") && !valid_password(&[b'z'; PASSWORD_MAX + 1]) && !valid_password("é".as_bytes()));
+}
+
+#[test]
+fn guest_surfaces_wrong_password_as_rejection() {
+    let mut host = Admission::<u16>::new(BUILD, 900).with_password(SECRET);
+    let mut room = Lobby::new();
+    let mut guest_room = Lobby::new();
+    let mut guest = Guest::new(A, BUILD, 5, 0).unwrap().with_password(b"WRONG");
+    let hello = guest.poll(&mut guest_room, 0).unwrap();
+    let mut buf = [0; MAX_PACKET];
+    let reply = host.receive(&mut room, A, 0, hello.encode(&mut buf).unwrap()).unwrap().unwrap();
+    let mut rbuf = [0; MAX_PACKET];
+    guest.receive(&mut guest_room, A, 1, reply.encode(&mut rbuf).unwrap()).unwrap();
+    assert_eq!(guest.phase(), Phase::Rejected(Refusal::Password));
 }

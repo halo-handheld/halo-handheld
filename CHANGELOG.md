@@ -17,6 +17,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ### New features:
 - Added Reach / Halo 3-style **4-character Service Tags** (e.g. `117`, `S06`, `DOC`): edit under Player Options → SERVICE TAG (on-screen keyboard), saved in `PROFILE.BIN` (v3, older saves still load), and shown as `[TAG]` next to names in lobby rosters, the scoreboard and over teammates in-game. New `PlayerProfile::to_wire_tagged`/`from_wire_tagged` (21 B) helpers; network integration lands with the ALPHA 2.1.0 `SIMULATION_REVISION` bump.
+- **Private lobbies (opt-in):** `halo-server --password <secret>` (or `HALO_SERVER_PASSWORD`) locks a server. Locked servers show `LOCK` in the Server Browser, Quick Join skips them, and joining prompts for the password via the OSK (Direct IP: `[SQ]` to pre-enter). Wrong/missing password → `Refusal::Password` (`E210: WRONG PASSWORD`); the password is never sent or logged in plaintext (salted join token). Off by default on all official servers. **Wire:** `Hello` gains an optional 8-byte token (`HelloLocked`, payload 54B), `Refusal::Password = 6`, directory `Info` lock flag = bit 7 of the region byte (`SIMULATION_REVISION` bump required on integration).
 
 ### Improvements:
 

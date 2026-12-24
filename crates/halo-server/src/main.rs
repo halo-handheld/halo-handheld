@@ -246,6 +246,8 @@ impl ActiveVote {
 }
 
 struct Arena {
+    // Opt-in private lobby. `None` (the default) keeps the server public. Never logged or echoed.
+    password: Option<Vec<u8>>,
     advertiser: Option<Advertiser>,
     socket: UdpSocket,
     clients: [Option<Client>; MAX_PLAYERS],
@@ -295,6 +297,15 @@ fn ip_tag(ip: IpAddr) -> u32 {
 }
 
 impl Arena {
+    /// Fresh per-client admission; carries the private-lobby password when one is configured.
+    fn new_admission(&self) -> Admission<u32> {
+        let admission = Admission::new(self.manifest, self.seed).with_required_version(self.required_version);
+        match self.password.as_deref() {
+            Some(password) => admission.with_password(password),
+            None => admission,
+        }
+    }
+
     fn allow_control_ip(&mut self, now: u32, ip: IpAddr) -> bool {
         if let Some((start, count)) = self.control_rates.get_mut(&ip) {
             if now.wrapping_sub(*start) >= CONTROL_RATE_WINDOW_MS {
@@ -681,8 +692,7 @@ impl Arena {
                 id,
                 addr,
                 lobby,
-                admission: Admission::new(self.manifest, self.seed)
-                    .with_required_version(self.required_version),
+                admission: self.new_admission(),
                 last: now,
                 lobby_active_ms: now,
                 last_chat_ms: now.wrapping_sub(CHAT_COOLDOWN_MS),
@@ -953,6 +963,7 @@ impl Arena {
                                             protocol::Refusal::Simulation => "E203",
                                             protocol::Refusal::Map => "E204",
                                             protocol::Refusal::UnsupportedRules => "E205",
+                                            protocol::Refusal::Password => "E210",
                                         };
                                         println!(
                                             "Rejected seat {} from {}: {code} {:?} (map={:?} srv_digest={:08x})",
@@ -1652,6 +1663,22 @@ struct ServerConfig {
     bot_backfill: bool,
     required_version: GameVersion,
     banlist: Option<PathBuf>,
+    password: Option<Vec<u8>>,
+}
+
+/// Private lobby password: `--password` wins over `HALO_SERVER_PASSWORD`; empty means public.
+/// Errors never echo the supplied value.
+fn resolve_password(flag: Option<String>, env: Option<String>) -> Result<Option<Vec<u8>>, String> {
+    let raw = flag.or(env).map(|s| s.trim_end_matches(['\r', '\n']).to_owned());
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else { return Ok(None) };
+    if protocol::valid_password(raw.as_bytes()) {
+        Ok(Some(raw.into_bytes()))
+    } else {
+        Err(format!(
+            "Server password must be 1-{} printable ASCII characters",
+            protocol::PASSWORD_MAX
+        ))
+    }
 }
 
 fn parse_version(raw: &str) -> Result<GameVersion, String> {
@@ -1717,7 +1744,9 @@ fn run() -> Result<(), String> {
         bot_backfill: false,
         required_version: MIN_COMPAT_VERSION,
         banlist: None,
+        password: None,
     };
+    let mut password_flag: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(k) = args.next() {
         if k == "--no-discovery" {
@@ -1737,7 +1766,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --friendly-fire, --no-friendly-fire, --require-version ALPHA:1.0.0, --banlist FILE, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --friendly-fire, --no-friendly-fire, --require-version ALPHA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
@@ -1745,6 +1774,7 @@ fn run() -> Result<(), String> {
                 master_secret = (!v.trim().is_empty()).then(|| v.trim().as_bytes().to_vec());
             }
             "--banlist" => cfg.banlist = Some(v.into()),
+            "--password" => password_flag = Some(v),
             "--name" => name = v,
             "--region" => region = v,
             "--bind" => cfg.bind = v,
@@ -1811,6 +1841,7 @@ fn run() -> Result<(), String> {
     if !cfg.rules.valid() {
         return Err("Score limit must be 15, 25 or 50".into());
     }
+    cfg.password = resolve_password(password_flag, std::env::var("HALO_SERVER_PASSWORD").ok())?;
     if discover {
         cfg.advertiser = Some(Advertiser::new_with_secret(
             &name,
@@ -1834,6 +1865,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         bot_backfill,
         required_version,
         banlist,
+        password,
     } = cfg;
     let playlist: Vec<Map> = if rotation.is_empty() {
         vec![rules.map]
@@ -1898,6 +1930,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
     let socket = UdpSocket::bind(&bind).map_err(|e| format!("Bind {bind} {e}"))?;
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     let mut arena = Arena {
+        password,
         advertiser,
         socket,
         clients: core::array::from_fn(|_| None),
@@ -1935,6 +1968,9 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             .unwrap_or_default()
             .subsec_nanos(),
     };
+    if arena.password.is_some() {
+        println!("Private lobby: password required to join (value not logged)");
+    }
     let mut ver_buf = [0u8; 20];
     let mut gver_buf = [0u8; 20];
     println!(
@@ -2259,6 +2295,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         Arena {
+            password: None,
             advertiser: None,
             socket,
             manifest: Manifest {
@@ -2397,6 +2434,57 @@ mod tests {
             .receive(&mut c.lobby, c.id, now, raw)
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn password_is_opt_in_and_flag_beats_env_without_echoing() {
+        assert_eq!(resolve_password(None, None), Ok(None));
+        assert_eq!(resolve_password(Some(String::new()), None), Ok(None));
+        assert_eq!(resolve_password(None, Some("\n".into())), Ok(None));
+        assert_eq!(resolve_password(None, Some("MOSS 117\n".into())), Ok(Some(b"MOSS 117".to_vec())));
+        assert_eq!(
+            resolve_password(Some("flag".into()), Some("env".into())),
+            Ok(Some(b"flag".to_vec()))
+        );
+        for bad in ["x".repeat(protocol::PASSWORD_MAX + 1), "caf\u{e9}".into(), "tab\there".into()] {
+            let err = resolve_password(Some(bad.clone()), None).unwrap_err();
+            assert!(!err.contains(&bad), "error must not echo the password");
+        }
+    }
+
+    #[test]
+    fn default_server_is_unlocked_and_password_locks_directory_info() {
+        let mut s = arena_with_max(2);
+        let ad = Advertiser::new("TEST", "LAN", None).unwrap();
+        assert!(!s.server_info(&ad, false, false).locked);
+        assert!(!s.new_admission().locked());
+        s.password = Some(b"MOSS 117".to_vec());
+        assert!(s.server_info(&ad, false, false).locked);
+        assert!(s.new_admission().locked());
+    }
+
+    #[test]
+    fn locked_server_admits_correct_password_and_refuses_wrong_or_missing() {
+        use protocol::{password_token, Message::*, Refusal};
+        let mut s = arena_with_max(4);
+        s.password = Some(b"MOSS 117".to_vec());
+        let manifest = s.manifest;
+        let reply = |s: &mut Arena, id: u32, port: u16, pw: Option<&[u8]>| {
+            s.join(id, SocketAddr::from(([127, 0, 0, 1], port)), 0, false);
+            let slot = s.clients.iter().position(|c| c.as_ref().is_some_and(|c| c.id == id)).unwrap();
+            let c = s.clients[slot].as_mut().unwrap();
+            let hello = match pw {
+                Some(pw) => HelloLocked { manifest, token: password_token(pw, id) },
+                None => Hello(manifest),
+            };
+            submit(c, 1, 0, 0, hello).message
+        };
+        assert_eq!(reply(&mut s, 11, 32001, None), Reject(Refusal::Password));
+        assert_eq!(reply(&mut s, 12, 32002, Some(b"moss 117")), Reject(Refusal::Password));
+        assert!(matches!(reply(&mut s, 13, 32003, Some(b"MOSS 117")), Offer(_)));
+        // Default (unlocked) server still admits a plain Hello.
+        let mut open = arena_with_max(2);
+        assert!(matches!(reply(&mut open, 14, 32004, None), Offer(_)));
     }
 
     fn loading_group(count: usize) -> (Arena, Vec<u32>) {
