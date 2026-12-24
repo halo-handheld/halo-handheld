@@ -148,8 +148,8 @@ impl BindingTable {
                 Binding { primary: btn::R, secondary: 0, trigger: TriggerKind::Continuous },          // Fire
                 Binding { primary: btn::L, secondary: 0, trigger: TriggerKind::TapOnRelease },        // ThrowGrenade (L tap)
                 Binding { primary: btn::LEFT, secondary: 0, trigger: TriggerKind::Press },            // Melee (Left D-Pad default!)
-                Binding { primary: btn::UP, secondary: 0, trigger: TriggerKind::Press },              // Jump
-                Binding { primary: btn::DOWN, secondary: 0, trigger: TriggerKind::Continuous },       // Crouch
+                Binding { primary: btn::DOWN, secondary: 0, trigger: TriggerKind::Press },            // Jump
+                Binding { primary: btn::UP, secondary: 0, trigger: TriggerKind::Continuous },         // Crouch
                 Binding { primary: btn::L, secondary: 0, trigger: TriggerKind::HoldThreshold },       // Reload (L hold)
                 Binding { primary: btn::RIGHT, secondary: 0, trigger: TriggerKind::HoldThreshold },   // Use / Pick Up (D-Right hold)
                 Binding { primary: btn::RIGHT, secondary: 0, trigger: TriggerKind::TapOnRelease },    // ChangeWeapon (D-Right tap)
@@ -502,8 +502,8 @@ mod tests {
         t.update(neutral());
 
         // 9-10: Jump & Crouch
-        assert!(t.update(InputTick { buttons: btn::UP, ..neutral() }).jump);
-        assert!(t.update(InputTick { buttons: btn::DOWN, ..neutral() }).crouch);
+        assert!(t.update(InputTick { buttons: btn::DOWN, ..neutral() }).jump);
+        assert!(t.update(InputTick { buttons: btn::UP, ..neutral() }).crouch);
         t.update(neutral());
 
         // 11: L hold (>= 9 ticks) = Reload (and NO grenade on release!)
@@ -748,15 +748,21 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 }
 
 impl BindingTable {
+    pub const fn stick_moves_preset() -> Self {
+        let mut t = Self::stick_aims_preset();
+        // Default PSP stick-move preset: Analog stick moves/strafes, face buttons look, D-Pad DOWN jumps & UP crouches!
+        t.stick_moves = true;
+        t.bindings[Action::Jump as usize] = Binding { primary: btn::DOWN, secondary: 0, trigger: TriggerKind::Press };
+        t.bindings[Action::Crouch as usize] = Binding { primary: btn::UP, secondary: 0, trigger: TriggerKind::Continuous };
+        t
+    }
+
     pub const fn from_preset(preset: ControlPreset) -> Self {
         let mut t = Self::stick_aims_preset();
         match preset {
             ControlPreset::StickAims => {}
             ControlPreset::StickMoves => {
-                // Classic PSP stick-move preset: Analog stick moves/strafes, face buttons look, D-Pad UP jumps!
-                t.stick_moves = true;
-                t.bindings[Action::Jump as usize] = Binding { primary: btn::UP, secondary: 0, trigger: TriggerKind::Press };
-                t.bindings[Action::Crouch as usize] = Binding { primary: btn::DOWN, secondary: 0, trigger: TriggerKind::Continuous };
+                t = Self::stick_moves_preset();
             }
             ControlPreset::Southpaw => {
                 // Swap Fire (L) and Grenade/Reload (R)
@@ -803,12 +809,12 @@ pub fn sensitivity_scale(sensitivity: u8) -> f32 {
 impl ControlsConfig {
     pub const fn default_config() -> Self {
         Self {
-            preset: ControlPreset::StickAims,
+            preset: ControlPreset::StickMoves,
             aim_assist: AimAssistMode::Psp,
             sensitivity: 5,
             invert_y: false,
             debug_overlay: false,
-            table: BindingTable::stick_aims_preset(),
+            table: BindingTable::stick_moves_preset(),
         }
     }
 
@@ -903,7 +909,7 @@ impl ControlsConfig {
         if cfg.preset == ControlPreset::StickMoves
             && cfg.table.bindings[Action::Jump as usize].primary == btn::CROSS
         {
-            cfg.table.bindings[Action::Jump as usize].primary = btn::UP;
+            cfg.table.bindings[Action::Jump as usize].primary = btn::DOWN;
         }
         // Auto-migrate legacy L+R Chord Melee + D-Left Reload to new Left D-Pad Melee default!
         if cfg.table.bindings[Action::Melee as usize].trigger == TriggerKind::Chord
@@ -956,15 +962,15 @@ mod phase9_controls_tests {
     fn step_9_4_crouch_hold_and_toggle_modes() {
         let mut hold_tbl = BindingTable::stick_aims_preset();
         hold_tbl.crouch_toggle = false;
-        let c1 = hold_tbl.update(InputTick { buttons: btn::DOWN, lx: 128, ly: 128, _pad: [0; 2] });
+        let c1 = hold_tbl.update(InputTick { buttons: btn::UP, lx: 128, ly: 128, _pad: [0; 2] });
         let c2 = hold_tbl.update(InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0; 2] });
         assert!(c1.crouch && !c2.crouch, "hold crouch must release when button released");
 
         let mut tog_tbl = BindingTable::stick_aims_preset();
         tog_tbl.crouch_toggle = true;
-        let t1 = tog_tbl.update(InputTick { buttons: btn::DOWN, lx: 128, ly: 128, _pad: [0; 2] });
+        let t1 = tog_tbl.update(InputTick { buttons: btn::UP, lx: 128, ly: 128, _pad: [0; 2] });
         let t2 = tog_tbl.update(InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0; 2] });
-        let t3 = tog_tbl.update(InputTick { buttons: btn::DOWN, lx: 128, ly: 128, _pad: [0; 2] });
+        let t3 = tog_tbl.update(InputTick { buttons: btn::UP, lx: 128, ly: 128, _pad: [0; 2] });
         assert!(t1.crouch && t2.crouch && !t3.crouch, "toggle crouch must latch then untoggle");
     }
 

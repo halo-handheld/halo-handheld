@@ -38,7 +38,8 @@ DEFAULT_CAP_ROOT = "<HOME>/.gemini/antigravity/brain/<SESSION_ID>/scratch/captur
 MAX_SKEL_NODES = 34  # halo-psp/src/models.rs
 SHARED_PACK_CAP_BYTES = 3200 * 1024
 BSP_PACK_CAP_BYTES = 7 * 1024 * 1024
-EBOOT_CAP_BYTES = 4 * 1024 * 1024
+EBOOT_CAP_BYTES = 5 * 1024 * 1024      # container EBOOT.PBP storage size (Memory Stick)
+PRX_RAM_CAP_BYTES = 4 * 1024 * 1024    # halo-psp.prx = actual loaded PSP RAM footprint
 
 def cargo_env():
     env = os.environ.copy()
@@ -151,6 +152,14 @@ def cmd_build(_args, destination=None):
     src = os.path.join(REPO, build, "mipsel-sony-psp/release/EBOOT.PBP")
     dst = os.path.join(destination or HALO_DIR, "EBOOT.PBP")
     sz = os.path.getsize(src)
+    prx = os.path.join(os.path.dirname(src), "halo-psp.prx")
+    prx_sz = os.path.getsize(prx) if os.path.isfile(prx) else None
+    if prx_sz is None:
+        print(f"[build] WARNING: {prx} not found; PRX RAM cap not checked")
+    else:
+        assert prx_sz <= PRX_RAM_CAP_BYTES, f"halo-psp.prx RAM footprint too large: {prx_sz} > {PRX_RAM_CAP_BYTES}"
+        print(f"[build] PRX (RAM)      {prx_sz/1048576:.2f} MiB / {PRX_RAM_CAP_BYTES/1048576:.0f} MiB cap")
+    print(f"[build] EBOOT (storage) {sz/1048576:.2f} MiB / {EBOOT_CAP_BYTES/1048576:.0f} MiB cap")
     assert sz <= EBOOT_CAP_BYTES, f"EBOOT.PBP too large: {sz} > {EBOOT_CAP_BYTES}"
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copy2(src, dst)

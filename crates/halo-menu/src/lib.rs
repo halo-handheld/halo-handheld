@@ -1281,10 +1281,11 @@ mod phase9_menu_tests {
         tap(&mut m, &mut cfg, btn::CROSS, false);
         assert_eq!(m.screen, MenuScreen::ControlsSubmenu);
 
-        tap(&mut m, &mut cfg, btn::RIGHT, false);
         assert_eq!(cfg.preset, ControlPreset::StickMoves);
+        tap(&mut m, &mut cfg, btn::RIGHT, false);
+        assert_eq!(cfg.preset, ControlPreset::Southpaw);
         tap(&mut m, &mut cfg, btn::LEFT, false);
-        assert_eq!(cfg.preset, ControlPreset::StickAims);
+        assert_eq!(cfg.preset, ControlPreset::StickMoves);
 
         tap(&mut m, &mut cfg, btn::DOWN, false);
         tap(&mut m, &mut cfg, btn::RIGHT, false);

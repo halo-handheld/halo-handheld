@@ -51,7 +51,8 @@ assert m, "GAME_VERSION not found"
 body = m.group(1)
 major = int(re.search(r"major:\s*(\d+)", body).group(1))
 minor = int(re.search(r"minor:\s*(\d+)", body).group(1))
-print(f"{major}.{minor:02d}")
+patch = int(re.search(r"patch:\s*(\d+)", body).group(1))
+print(f"{major}.{minor}{patch}")
 ')"
   # Match adhocctl product + stamped DISC_VERSION on every build so XMB Game Info matches GAME_VERSION.
   mksfo --bare -s TITLE="Halo Handheld" -s DISC_ID=HBMP00001 -s CATEGORY=MG \

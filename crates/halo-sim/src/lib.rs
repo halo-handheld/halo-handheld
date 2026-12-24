@@ -11198,15 +11198,15 @@ mod tier2_opence_parity_tests {
         }
         assert!(w.player().on_ground, "Player must stay grounded on double-sided inverted-normal floor");
 
-        // Trigger jump via StickMoves preset (D-Pad UP)
+        // Trigger jump via StickMoves preset (D-Pad DOWN)
         let mut cfg = crate::controls::ControlsConfig::default_config();
         cfg.apply_preset(crate::controls::ControlPreset::StickMoves);
         assert!(cfg.table.stick_moves);
-        assert_eq!(cfg.table.bindings[crate::controls::Action::Jump as usize].primary, crate::controls::btn::UP);
+        assert_eq!(cfg.table.bindings[crate::controls::Action::Jump as usize].primary, crate::controls::btn::DOWN);
         w.controls = cfg.table;
 
         w.tick_pad(
-            pack_format::InputTick { buttons: crate::controls::btn::UP, lx: 128, ly: 0, _pad: [0, 0] },
+            pack_format::InputTick { buttons: crate::controls::btn::DOWN, lx: 128, ly: 0, _pad: [0, 0] },
             CollisionWorld::from_flat(&tris),
         );
         let mut peak_z = w.player().pos[2];
