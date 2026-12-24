@@ -513,7 +513,7 @@ impl Arena {
             last_kills: self.last_kills,
             countdown_secs,
             in_progress: false,
-            warmup: false,
+            warmup: self.warmup_enabled && self.vote.is_none(),
         };
         let mut first_other = None;
         let mut others_ready = true;
@@ -1175,11 +1175,7 @@ impl Arena {
                                     );
                                 }
                                 if let Some(g) = game.as_deref() {
-                                    if g.is_warmup() {
-                                        // Warmup joiners are auto-READY (the lobby READY row is hidden).
-                                        let c = self.clients[slot].as_mut().unwrap();
-                                        let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), true);
-                                    }
+                                    // Never auto-ready joiners: players explicitly choose JOIN WARMUP.
                                     let (roster, host_prof) = self.build_jip_roster_for(slot, g);
                                     let c = self.clients[slot].as_mut().unwrap();
                                     c.lobby.set_arena_roster(Some(roster));
@@ -1612,10 +1608,7 @@ impl Arena {
                     continue;
                 }
                 if !c.lobby.loading() {
-                    // Warmup joiners are auto-ready; an unscored round never waits on a READY press.
-                    if g.is_warmup() && !c.lobby.is_ready(Seat::Guest) {
-                        let _ = c.lobby.set_ready(Seat::Guest, c.lobby.revision(), true);
-                    }
+                    // Never auto-ready joiners: wait until they explicitly click JOIN WARMUP / READY.
                     // During the Live 3-2-1 countdown latecomers are queued: they preload and
                     // enter the moment the countdown ends.
                     if c.lobby.is_ready(Seat::Guest) && (g.accepts_jip() || g.joins_queued()) {
