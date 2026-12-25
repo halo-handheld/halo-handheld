@@ -4,7 +4,7 @@ To keep things 100% legal, **no Halo game files are included**. You must supply 
 
 > [!TIP]
 > **Already installed and updating?**
-> Open the **[GitHub Releases](https://github.com/halo-handheld/ce-handheld/releases)** page, grab the newest Installer zip for your OS from the latest release, and re-run it — it updates `EBOOT.PBP`, `ERROR_CODES.txt`, and `packs/` automatically while keeping your saves, callsign, armor, stats, and controls untouched.
+> Open the **[GitHub Releases](https://github.com/halo-handheld/halo-handheld/releases)** page, grab the newest Installer zip for your OS from the latest release, and re-run it — it updates `EBOOT.PBP`, `ERROR_CODES.txt`, and `packs/` automatically while keeping your saves, callsign, armor, stats, and controls untouched.
 
 ---
 
@@ -23,7 +23,7 @@ To keep things 100% legal, **no Halo game files are included**. You must supply 
 ## Easy Setup (GUI Wizard — Recommended)
 
 ### Step 1: Download the Installer
-Open the **[GitHub Releases](https://github.com/halo-handheld/ce-handheld/releases)** page and grab the one installer zip for your computer from the latest release:
+Open the **[GitHub Releases](https://github.com/halo-handheld/halo-handheld/releases)** page and grab the one installer zip for your computer from the latest release:
 - **Windows:** `halo-handheld-installer-<version>-windows-x64.zip`
 - **Mac (M1/M2/M3/M4):** `halo-handheld-installer-<version>-macos-arm64.zip`
 - **Linux:** `halo-handheld-installer-<version>-linux-x64.zip`
@@ -55,7 +55,7 @@ PSP/GAME/HALO/
 Safely eject your PSP, launch **Game → Memory Stick → Halo Handheld**, and open **Multiplayer → Server Browser**. Live servers load automatically!
 
 ### Advanced / Terminal Usage *(Optional)*
-Run these inside the unzipped installer folder (or with the standalone `halo-standalone-cook-*` binary from **[GitHub Releases](https://github.com/halo-handheld/ce-handheld/releases)**):
+Run these inside the unzipped installer folder (or with the standalone `halo-standalone-cook-*` binary from **[GitHub Releases](https://github.com/halo-handheld/halo-handheld/releases)**):
 
 ```bash
 ./halo-cook --wizard --no-open                   # open manually (optional: --port 8080)
@@ -67,7 +67,7 @@ Run these inside the unzipped installer folder (or with the standalone `halo-sta
 
 ### Need Help?
 - Check **[docs/error-codes.md](error-codes.md)** *(also bundled as `ERROR_CODES.txt`)* or the **[Troubleshooting table](#troubleshooting-common-problems)** below.
-- Still stuck? Open a **[GitHub Issue](https://github.com/halo-handheld/ce-handheld/issues/new)** with a screenshot, your **OS**, **PSP model & CFW** *(or PPSSPP version)*, and any **error code shown on screen (`E1xx`–`E4xx`)**.
+- Still stuck? Open a **[GitHub Issue](https://github.com/halo-handheld/halo-handheld/issues/new)** with a screenshot, your **OS**, **PSP model & CFW** *(or PPSSPP version)*, and any **error code shown on screen (`E1xx`–`E4xx`)**.
 
 ### Want to Host Your Own Dedicated Server?
 See **[docs/dedicated-server.md](dedicated-server.md#quick-start-host-your-own-dedicated-server)** for step-by-step LAN, port-forwarding, playlist, and server-browser instructions.
@@ -153,8 +153,8 @@ Open your **Terminal** app:
 ### Option A: One-Command Automatic Installer (Recommended!)
 Download this project and run `./install-tools.sh` — it automatically installs your OS build tools, **Rust**, **`cargo-psp`**, and **PSPDEV** in one shot:
 ```bash
-git clone https://github.com/halo-handheld/ce-handheld.git
-cd ce-handheld
+git clone https://github.com/halo-handheld/halo-handheld.git
+cd halo-handheld
 ./install-tools.sh
 ```
 *(If you downloaded the `.zip` instead of using `git`, unzip it, `cd` into the unzipped folder, and run `./install-tools.sh`. On macOS, if Apple's Command Line Tools popup appears, click Install, let it finish, and run `./install-tools.sh` once more.)*
@@ -201,8 +201,8 @@ export PATH="$PSPDEV/bin:$PATH"
 
 Download/clone this repository:
 ```bash
-git clone https://github.com/halo-handheld/ce-handheld.git
-cd ce-handheld
+git clone https://github.com/halo-handheld/halo-handheld.git
+cd halo-handheld
 ```
 
 Now run **either** the easy **GUI window** or the **Terminal script**:

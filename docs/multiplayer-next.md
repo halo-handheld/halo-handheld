@@ -160,7 +160,7 @@ ALL             SLAYER          [X] JOIN LOBBY
   - [x] Double-check entire git history has **zero** retail Halo `.map` / `.hpak` / `.hbnk` assets or retail textures/audio (verified across all 340 paths; largest blob is `crates/halo-sim/src/lib.rs`, 654 KB).
   - [x] Double-check current tree & git history for leaked tokens, SSH keys, or ignored secrets (`secrets.yml`, `inventory.ini`, `host_vars/` absent; zero real tokens). Replaced remaining live IP literal in `test_halo_metrics_agent.py` with `198.51.100.10`. *(Note: `<US_EAST_IP>` appears in 5 older commits if you wish to filter history before going public.)*
   - [x] Update public `README.md` / `docs/HOW_TO_BUILD.md` for legal local map cooking (including simplified `--cook-only` + prebuilt `EBOOT.PBP` flow, Chill Out, `ms0:` / `ef0:` / CategoryLite, and PPSSPP).
-  - [ ] Flip `halo-handheld/ce-handheld` public once ready (explicit maintainer action).
+  - [ ] Flip `halo-handheld/halo-handheld` public once ready (explicit maintainer action).
 - [x] **Lightweight Public-Lobby Anti-Abuse:**
   - [x] **Chat spam throttle:** Tightened per-client lobby chat cooldown from `800 ms` to `2000 ms` (`CHAT_COOLDOWN_MS`) in `halo-server`.
   - [x] **Basic IP blocklist / kick:** Added hot-reloadable `--banlist <path>` file support in `halo-server` (auto-reloads on mtime/size change every 1s, drops packets from banned IPs, and immediately disconnects newly banned connected clients).
@@ -211,7 +211,7 @@ ALL             SLAYER          [X] JOIN LOBBY
 #### Release Sequence
 1. **Closed Alpha (`ALPHA 1.1.0` → `ALPHA 1.2.0`):** Playtest `ALPHA 1.2.0` (`SIMULATION_REVISION = 17`) locally on PPSSPP/PSP (Wave 1 QoL + Juice + authentic Halo CE audio), then tag/publish & deploy to US/EU servers once verified.
 2. **Beta Content & Hardening (Waves 2–4 + Remaining Gates):** Implement Wizard + Damnation, Slayer Presets, CTF/KotH, and Banshee/Scorpion as desired for `BETA 1.0.0`, and complete the 48–72h real-PSP soak test (`MP-3A.06`).
-3. **Public Beta (`BETA 1.0.0`):** Flip `halo-handheld/ce-handheld` public, cut `beta-v1.0.0` via `python3 tools/release.py BETA 1.0.0 --breaking`, push tags (`git push origin main --tags`) so CI publishes the official GitHub Release + Discord announcement, and open servers publicly.
+3. **Public Beta (`BETA 1.0.0`):** Flip `halo-handheld/halo-handheld` public, cut `beta-v1.0.0` via `python3 tools/release.py BETA 1.0.0 --breaking`, push tags (`git push origin main --tags`) so CI publishes the official GitHub Release + Discord announcement, and open servers publicly.
 
 ### Phase 5 · Post-Launch Modes & Maps
 Limit the next expansion to three objective modes, each with a separate playtest.
