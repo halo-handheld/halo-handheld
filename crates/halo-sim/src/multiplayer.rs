@@ -1287,23 +1287,31 @@ impl<'a> Duel<'a> {
             if mode.is_team() && them.team == me.team {
                 continue;
             }
-            let j_ban_vi = self.world.biped_vehicle(j).and_then(|(vi, _)| {
-                (self.world.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee).then_some(vi)
+            let j_veh_vi = self.world.biped_vehicle(j).map(|(vi, _)| vi);
+            let j_ban_vi = j_veh_vi.filter(|&vi| {
+                self.world.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee
             });
-            let t_pt = j_ban_vi.map_or(them.eye_pos(), |vi| self.world.vehicles[vi].com_world());
+            let j_koth_veh_holder = mode.is_koth()
+                && j_veh_vi.is_some()
+                && (obj_plan.priority_enemy == Some(j)
+                    || active_hill.is_some_and(|h| h.contains_point(them.pos)));
+            let t_pt = j_veh_vi.map_or(them.eye_pos(), |vi| self.world.vehicles[vi].com_world());
             let dx = t_pt[0] - me.pos[0];
             let dy = t_pt[1] - me.pos[1];
             let dz = t_pt[2] - me.pos[2];
             let d2 = dx * dx + dy * dy + dz * dz;
             // Respect Active Camo stealth identically to Offline bots: cloaked targets
-            // stay hidden beyond close bump range (`3.5 wu`) unless actively firing (Banshee hulls are never cloaked).
-            if j_ban_vi.is_none() && them.active_camo_ticks > 0 && them.fire_anim_ticks == 0 && d2 > 3.5 * 3.5 {
+            // stay hidden beyond close bump range (`3.5 wu`) unless actively firing (vehicle hulls are never cloaked).
+            if j_veh_vi.is_none() && them.active_camo_ticks > 0 && them.fire_anim_ticks == 0 && d2 > 3.5 * 3.5 {
                 continue;
             }
             let vis = collision::has_line_of_sight(me.eye_pos(), t_pt, col);
             // Objective target priority: enemy CTF carrier, carrier pursuers/blockers, base campers, or KotH holder!
             let mut score_d2 = d2;
-            if obj_plan.priority_enemy == Some(j) {
+            if j_koth_veh_holder {
+                // Aggressively focus-fire any armored vehicle (Warthog/Ghost/Scorpion/Banshee) holding the active hill!
+                score_d2 *= 0.06;
+            } else if obj_plan.priority_enemy == Some(j) {
                 score_d2 *= 0.16;
             } else if mode == MpMode::CaptureTheFlag {
                 let eflag = self.world.mp_objective.flags[1 - (me.team as usize).min(1)];
@@ -1321,8 +1329,9 @@ impl<'a> Duel<'a> {
                 score_d2 *= 0.35;
             }
             // Smart Anti-Air distribution: deterministically assign at most 1-2 best-equipped unobstructed bots
-            // to engage a player-piloted Banshee in the sky so the rest keep playing ground combat & objectives!
-            if j_ban_vi.is_some() {
+            // to engage a player-piloted Banshee in the sky so the rest keep playing ground combat & objectives
+            // (lifted completely if that Banshee is actively controlling the KotH hill!).
+            if j_ban_vi.is_some() && !j_koth_veh_holder {
                 let d_me = crate::sqrtf_approx(d2);
                 let my_aa_score = d_me + aa_w_bonus(my_wk, d_me) + if has_close_ground { 24.0 } else { 0.0 };
                 let mut squad_bots = 1u32;
@@ -1725,17 +1734,23 @@ impl<'a> Duel<'a> {
 
         // Decouple aim direction (aim at visible threat when shooting, else look along movement route)
         // from movement stick (`forward`/`right` projected into facing frame) so bots can push onto
-        // hills and flags while accurately shooting enemies (including airborne Banshees with lead!).
-        let target_ban_vi = best_target.and_then(|(ti, _, _, vis)| {
+        // hills and flags while accurately shooting enemies (including ALL vehicles with center-of-mass + lead!).
+        let target_veh_vi = best_target.and_then(|(ti, _, _, vis)| {
             if !vis {
                 return None;
             }
-            self.world.biped_vehicle(ti).and_then(|(vi, _)| {
-                (self.world.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee).then_some(vi)
-            })
+            self.world.biped_vehicle(ti).map(|(vi, _)| vi)
         });
-        let eff_aim_pos = if let Some(bvi) = target_ban_vi {
-            let v = &self.world.vehicles[bvi];
+        let target_ban_vi = target_veh_vi
+            .filter(|&vi| self.world.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee);
+        let target_is_koth_veh = mode.is_koth()
+            && best_target.is_some_and(|(ti, _, _, vis)| {
+                vis && target_veh_vi.is_some()
+                    && (obj_plan.priority_enemy == Some(ti)
+                        || active_hill.is_some_and(|h| h.contains_point(self.world.bipeds[ti].pos)))
+            });
+        let eff_aim_pos = if let Some(vvi) = target_veh_vi {
+            let v = &self.world.vehicles[vvi];
             let com = v.com_world();
             let (bdx, bdy, bdz) = (com[0] - me.pos[0], com[1] - me.pos[1], com[2] - me.pos[2]);
             let bd = crate::sqrtf_approx(bdx * bdx + bdy * bdy + bdz * bdz);
@@ -1758,12 +1773,12 @@ impl<'a> Duel<'a> {
         while angle < -core::f32::consts::PI {
             angle += core::f32::consts::TAU;
         }
-        let aim_dz = if target_ban_vi.is_some() {
+        let aim_dz = if target_veh_vi.is_some() {
             eff_aim_pos[2] - me.eye_pos()[2]
         } else {
             eff_aim_pos[2] - me.pos[2] - 0.12
         };
-        let desired_pitch = crate::lib_atan2(aim_dz, adist) - me.pitch;
+        let mut desired_pitch = crate::lib_atan2(aim_dz, adist) - me.pitch;
         let dist_3d = crate::sqrtf_approx(adx * adx + ady * ady + aim_dz * aim_dz);
 
         let mdx = move_goal[0] - me.pos[0];
@@ -1927,7 +1942,11 @@ impl<'a> Duel<'a> {
                             | crate::WeaponKind::RocketLauncher
                             | crate::WeaponKind::PlasmaRifle
                     ))
-                || (target_ban_vi.is_some()
+                || (target_veh_vi.is_some()
+                    && adist >= 4.2
+                    && cur_w.kind != crate::WeaponKind::RocketLauncher
+                    && other_w.kind == crate::WeaponKind::RocketLauncher)
+                || (target_veh_vi.is_some()
                     && matches!(
                         cur_w.kind,
                         crate::WeaponKind::Shotgun | crate::WeaponKind::PlasmaPistol | crate::WeaponKind::Needler
@@ -1943,17 +1962,26 @@ impl<'a> Duel<'a> {
                     )));
 
         // Fair grenade throwing (Frag & Plasma): mid-range visible enemies when clear of friendly teammates!
+        // Escalate strongly against enemy vehicles (especially vehicles controlling an active KotH hill).
+        let (gren_min_d, gren_max_d, gren_period, gren_seed) = if target_is_koth_veh {
+            (3.5f32, 18.0f32, 45u32, 17u32)
+        } else if target_veh_vi.is_some() {
+            (3.8f32, 15.5f32, 75u32, 29u32)
+        } else {
+            (4.2f32, 13.5f32, 150u32, 37u32)
+        };
+        let ban_too_high = target_ban_vi.is_some() && aim_dz > if target_is_koth_veh { 5.5 } else { 2.0 };
         let mut want_grenade = false;
         if !carrying_flag
             && visible
             && can_shoot
-            && target_ban_vi.is_none()
+            && !ban_too_high
             && me.grenade_cd == 0
             && (me.grenades > 0 || me.plasma_grenades > 0)
-            && adist >= 4.2
-            && adist <= 13.5
-            && angle.abs() < 0.25
-            && (tick + seat as u32 * 37) % 150 == 0
+            && adist >= gren_min_d
+            && adist <= gren_max_d
+            && angle.abs() < if target_is_koth_veh { 0.34 } else { 0.25 }
+            && (tick + seat as u32 * gren_seed) % gren_period == 0
         {
             let mut ally_near_blast = false;
             if mode.is_team() {
@@ -1963,7 +1991,7 @@ impl<'a> Duel<'a> {
                     }
                     let ob = &self.world.bipeds[k];
                     if ob.active && ob.health > 0.0 && ob.team == me.team {
-                        let (gx, gy, gz) = (ob.pos[0] - aim_pos[0], ob.pos[1] - aim_pos[1], ob.pos[2] - aim_pos[2]);
+                        let (gx, gy, gz) = (ob.pos[0] - eff_aim_pos[0], ob.pos[1] - eff_aim_pos[1], ob.pos[2] - eff_aim_pos[2]);
                         if gx * gx + gy * gy + gz * gz < 3.2 * 3.2 {
                             ally_near_blast = true;
                             break;
@@ -1973,10 +2001,24 @@ impl<'a> Duel<'a> {
             }
             want_grenade = !ally_near_blast;
         }
+        if want_grenade && target_veh_vi.is_some() {
+            // Pitch up for ballistic gravity compensation so grenades thrown at 10-18 wu land on the vehicle!
+            let use_plasma = (me.selected_grenade == 1 && me.plasma_grenades > 0) || me.grenades == 0;
+            let throw_spd = if use_plasma { 8.4f32 } else { 9.2f32 };
+            let g_grav = if use_plasma { crate::GRAVITY * 0.65 } else { crate::GRAVITY * 0.52 };
+            let t_flight = (adist / throw_spd).clamp(0.25, 2.0);
+            let want_vz = ((aim_dz / t_flight) - 0.5 * g_grav * t_flight - 1.25).clamp(-throw_spd * 0.85, throw_spd * 0.90);
+            let gren_pitch = crate::lib_atan2(want_vz, throw_spd).clamp(-0.6, 1.05);
+            desired_pitch = gren_pitch - me.pitch;
+        }
 
-        // Fair Normal-level burst firing (not aimbot laser!)
-        let fire_burst = (tick + seat as u32 * 7) % 24 < 14;
-        let max_fire_d = if target_ban_vi.is_some() {
+        // Fair Normal-level burst firing (sustained anti-vehicle duty cycle when breaking a KotH vehicle!)
+        let fire_burst = if target_is_koth_veh {
+            (tick + seat as u32 * 7) % 24 < 20
+        } else {
+            (tick + seat as u32 * 7) % 24 < 14
+        };
+        let max_fire_d = if target_veh_vi.is_some() {
             match cur_w.kind {
                 crate::WeaponKind::SniperRifle => 85.0f32,
                 crate::WeaponKind::RocketLauncher => 62.0f32,
@@ -1995,7 +2037,7 @@ impl<'a> Duel<'a> {
         };
         let fire_ok = if want_grenade || smart_swap {
             false
-        } else if target_ban_vi.is_some() {
+        } else if target_veh_vi.is_some() {
             can_shoot && fire_burst && angle.abs() < 0.24 && desired_pitch.abs() < 0.28 && dist_3d < max_fire_d
         } else {
             can_shoot && fire_burst && angle.abs() < 0.18 && adist < max_fire_d
@@ -2008,6 +2050,10 @@ impl<'a> Duel<'a> {
             jump: dodge_jump || stuck_jump || ((!visible || (move_goal[2] - me.pos[2]) > 0.5) && tick % 53 == 0),
             fire: fire_ok,
             throw_grenade: want_grenade,
+            change_grenade: target_is_koth_veh
+                && me.selected_grenade == 0
+                && me.plasma_grenades > 0
+                && tick % 12 == 0,
             use_action: want_board_hog || want_pickup_use,
             melee: if carrying_flag {
                 flag_blocker.is_some() && adist < 1.25 && angle.abs() < 0.45 && me.melee_cooldown == 0

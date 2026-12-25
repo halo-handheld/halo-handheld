@@ -1979,7 +1979,11 @@ impl World {
         if actor_kind == ACTOR_CREWMAN && weapon_kind != 1 {
             self.bipeds[idx].grenades = 0;
         }
-        ai.grenade_cd = 150 + ((idx as u16 * 37) % 120);
+        ai.grenade_cd = if actor_kind == ACTOR_SPARTAN_BOT && self.mp_config.mode.is_koth() {
+            30 + ((idx as u16 * 17) % 30)
+        } else {
+            150 + ((idx as u16 * 37) % 120)
+        };
         ai.special_fire_cd = if actor_kind == ACTOR_JACKAL {
             75 + ((idx as u16 * 29) % 75)
         } else if actor_kind == ACTOR_HUNTER {
@@ -2396,6 +2400,11 @@ impl World {
                 let t_veh = self.biped_vehicle(ti).map(|(vi, _)| vi);
                 let t_in_banshee = t_veh
                     .is_some_and(|vi| self.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee);
+                let is_koth_veh_holder = is_mp_bot
+                    && self.mp_config.mode.is_koth()
+                    && t_veh.is_some()
+                    && (obj_plan.priority_enemy == Some(ti)
+                        || self.mp_objective.active_hill(self.script_vm.mission_id).contains_point(tb.pos));
                 let t_eye = t_veh.map_or(tb.eye_pos(), |vi| self.vehicles[vi].com_world());
                 let dx = t_eye[0] - my_eye[0];
                 let dy = t_eye[1] - my_eye[1];
@@ -2420,11 +2429,25 @@ impl World {
                     98.0 * 98.0
                 } else if t_in_banshee {
                     // Weapon-smart anti-air detection radius: Sniper/Rocket spot across the canyon;
-                    // Rifles/Pistols track overhead sweeps; CQB Shotguns ignore high-altitude flyers!
+                    // Rifles/Pistols track overhead sweeps; CQB Shotguns ignore high-altitude flyers
+                    // unless that Banshee is actively controlling the KotH hill!
+                    if is_koth_veh_holder {
+                        match weapon_kind {
+                            4 | 6 => 88.0 * 88.0,
+                            0 | 1 | 2 => 72.0 * 72.0,
+                            _ => 40.0 * 40.0,
+                        }
+                    } else {
+                        match weapon_kind {
+                            4 | 6 => 88.0 * 88.0,
+                            0 | 1 | 2 => 58.0 * 58.0,
+                            _ => 24.0 * 24.0,
+                        }
+                    }
+                } else if is_koth_veh_holder {
                     match weapon_kind {
                         4 | 6 => 88.0 * 88.0,
-                        0 | 1 | 2 => 58.0 * 58.0,
-                        _ => 24.0 * 24.0,
+                        _ => 68.0 * 68.0,
                     }
                 } else if is_elevated_sniper {
                     82.0 * 82.0
@@ -2444,7 +2467,7 @@ impl World {
                 // - Periph ±120° (`dot >= -0.50`): 6.0 wu
                 // - Sky Banshee detection: 360° engine-roar hearing within 30 wu (or 45 wu while firing/revenge/locked);
                 //   beyond 30 wu bots must visually spot the Banshee inside their forward ±75° hemisphere (no map-wide ESP!).
-                if t_in_banshee {
+                if t_in_banshee && !is_koth_veh_holder {
                     let ban_firing = t_veh.is_some_and(|vi| self.vehicles[vi].fire_cooldown > 0);
                     let hear_r = if ban_firing { 45.0f32 } else { 30.0f32 };
                     if !is_magic_tgt && !is_revenge_tgt && !already_locked && dist > hear_r {
@@ -2454,7 +2477,7 @@ impl World {
                             continue;
                         }
                     }
-                } else if !is_magic_tgt && !is_mp_bot && self.ai[idx].alert_ticks == 0 && d2 > 4.0 * 4.0 {
+                } else if !t_in_banshee && !is_magic_tgt && !is_mp_bot && self.ai[idx].alert_ticks == 0 && d2 > 4.0 * 4.0 {
                     let inv_xy = 1.0 / sqrtf_approx(dx * dx + dy * dy + 1e-6);
                     let dot_fwd = (dx * fwd_xy[0] + dy * fwd_xy[1]) * inv_xy;
                     let cone_max = if dot_fwd >= 0.64 {
@@ -2481,8 +2504,9 @@ impl World {
                     score -= 3.2;
                 }
                 // Smart Anti-Air Squad Distribution (hard cap prevents ALL AIs from staring at the sky while ensuring
-                // 1-2 best-equipped unobstructed bots engage player-piloted Banshees overhead!):
-                if t_in_banshee {
+                // 1-2 best-equipped unobstructed bots engage player-piloted Banshees overhead — lifted completely if the
+                // Banshee is actively controlling the KotH hill!):
+                if t_in_banshee && !is_koth_veh_holder {
                     // CQB Shotgun / Needler / Plasma Pistol bots ignore distant high-altitude Banshees unless strafed!
                     if !is_revenge_tgt && matches!(weapon_kind, 7 | 5 | 3) && dist > 15.0 {
                         continue;
@@ -2564,6 +2588,10 @@ impl World {
                     {
                         score -= 12.0;
                     }
+                    if is_koth_veh_holder {
+                        // Heavily prioritize breaking any vehicle (Warthog/Ghost/Scorpion/Banshee) controlling the hill!
+                        score -= 22.0;
+                    }
                     if is_revenge_tgt && (is_elevated_sniper || ti == self.player_index) {
                         // Immediately return fire at an elevated/sniper attacker or player who just shot this bot!
                         score -= 16.0;
@@ -2572,7 +2600,10 @@ impl World {
                         score -= 5.5;
                     }
                     if !t_in_banshee {
-                        if ti == self.player_index {
+                        if is_koth_veh_holder {
+                            // Allow full squad focus-fire against an armored vehicle sitting on the active hill.
+                            score += (ally_attackers as f32) * 0.35;
+                        } else if ti == self.player_index {
                             // Fair balanced threat scoring (allows 2-3 bots to engage a sniper without 7-bot dogpiling!)
                             let dp_pen = if is_revenge_tgt { 1.5 } else { 3.6 };
                             score += (ally_attackers as f32) * dp_pen;
@@ -4307,6 +4338,11 @@ impl World {
             let target_veh = self.biped_vehicle(ti).map(|(vi, _)| vi);
             let target_in_banshee = target_veh
                 .is_some_and(|vi| self.vehicles[vi].kind == crate::vehicle::VehicleKind::Banshee);
+            let target_koth_veh_holder = is_mp_bot
+                && self.mp_config.mode.is_koth()
+                && target_veh.is_some()
+                && (obj_plan.priority_enemy == Some(ti)
+                    || self.mp_objective.active_hill(self.script_vm.mission_id).contains_point(self.bipeds[ti].pos));
             let t_eye = target_veh.map_or(self.bipeds[ti].eye_pos(), |vi| self.vehicles[vi].com_world());
             let t_vel = target_veh.map_or(self.bipeds[ti].vel, |vi| self.vehicles[vi].vel);
             let vs_player = ti == self.player_index;
@@ -4588,7 +4624,7 @@ impl World {
                             self.ai[idx].charge_windup_ticks = 0;
                             let len = sqrtf_approx(dx * dx + dy * dy + dz * dz).max(0.1);
                             let odir = [dx / len, dy / len, dz / len];
-                            if self.raycast_all_blocked(my_eye, odir, (len - 0.25).max(0.1), col) {
+                            if self.raycast_all_blocked_ignoring_vehicle(my_eye, odir, (len - 0.25).max(0.1), col, target_veh) {
                                 self.ai[idx].seen_target = false;
                                 return;
                             }
@@ -4636,8 +4672,22 @@ impl World {
                 }
 
                 // 4. Ballistic Grenade Throws (Plasma for Elites/Grunts, Frag for Marines/Johnson/MP Bots)
+                // Escalate heavily against vehicles (especially any vehicle actively controlling a KotH hill!).
+                let max_gren_d = if target_koth_veh_holder {
+                    18.5f32
+                } else if is_mp_bot && target_veh.is_some() {
+                    16.5f32
+                } else {
+                    15.0f32
+                };
                 let gren_chance = if is_mp_bot {
-                    18u32
+                    if target_koth_veh_holder {
+                        48u32
+                    } else if target_veh.is_some() {
+                        38u32
+                    } else {
+                        18u32
+                    }
                 } else {
                     match self.difficulty {
                         pack_format::campaign::Difficulty::Easy => 8u32,
@@ -4647,7 +4697,7 @@ impl World {
                     }
                 };
                 let mut ally_near_blast = false;
-                if self.bipeds[idx].grenades > 0 && self.ai[idx].grenade_cd == 0 && dist >= 2.8 && dist <= 15.0 {
+                if self.bipeds[idx].grenades > 0 && self.ai[idx].grenade_cd == 0 && dist >= 2.8 && dist <= max_gren_d {
                     let tp = self.bipeds[ti].pos;
                     for oi in 0..MAX_BIPEDS {
                         if oi != idx && self.bipeds[oi].active && self.bipeds[oi].health > 0.0 && self.bipeds[oi].team == my_team {
@@ -4658,26 +4708,65 @@ impl World {
                         }
                     }
                 }
+                let ban_too_high = target_in_banshee && dz > if target_koth_veh_holder { 5.5 } else { 2.0 };
                 if !ally_near_blast
-                    && !(target_in_banshee && dz > 2.0)
+                    && !ban_too_high
                     && self.bipeds[idx].grenades > 0
                     && self.ai[idx].grenade_cd == 0
                     && self.ai[idx].surprise_ticks == 0
-                    && (self.ai[idx].react_ticks == 0 || !is_mp_bot)
+                    && (self.ai[idx].react_ticks == 0 || !is_mp_bot || target_koth_veh_holder)
                     && dist >= 2.8
-                    && dist <= 15.0
+                    && dist <= max_gren_d
                 {
                     let roll = self.next_rand_u32() % 100;
                     if roll < gren_chance {
                         self.bipeds[idx].grenades -= 1;
-                        self.ai[idx].grenade_cd = match self.difficulty {
-                            pack_format::campaign::Difficulty::Easy => 720,
-                            pack_format::campaign::Difficulty::Normal => 600,
-                            pack_format::campaign::Difficulty::Heroic => 420,
-                            pack_format::campaign::Difficulty::Legendary => 300,
+                        self.ai[idx].grenade_cd = if target_koth_veh_holder {
+                            match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => 180,
+                                pack_format::campaign::Difficulty::Normal => 135,
+                                pack_format::campaign::Difficulty::Heroic => 105,
+                                pack_format::campaign::Difficulty::Legendary => 85,
+                            }
+                        } else if is_mp_bot && target_veh.is_some() {
+                            match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => 300,
+                                pack_format::campaign::Difficulty::Normal => 210,
+                                pack_format::campaign::Difficulty::Heroic => 150,
+                                pack_format::campaign::Difficulty::Legendary => 120,
+                            }
+                        } else {
+                            match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => 720,
+                                pack_format::campaign::Difficulty::Normal => 600,
+                                pack_format::campaign::Difficulty::Heroic => 420,
+                                pack_format::campaign::Difficulty::Legendary => 300,
+                            }
+                        };
+                        let gkind = if (my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT)
+                            || (is_mp_bot && target_koth_veh_holder)
+                        {
+                            ProjectileKind::PlasmaGrenade
+                        } else {
+                            ProjectileKind::FragGrenade
                         };
                         let inv_d = 1.0 / dist.max(0.1);
-                        let speed = (dist * 1.15).clamp(4.8, 8.6);
+                        let (speed, vz, fuse) = if is_mp_bot && target_veh.is_some() {
+                            let g_grav = if gkind == ProjectileKind::PlasmaGrenade {
+                                crate::GRAVITY * 0.65
+                            } else {
+                                crate::GRAVITY * 0.52
+                            };
+                            let spd = (dist * 1.05).clamp(5.4, 9.2);
+                            let hdist = sqrtf_approx(dx * dx + dy * dy).max(0.5);
+                            let t_flight = (hdist / spd).clamp(0.25, 2.0);
+                            let v_z = ((dz / t_flight) - 0.5 * g_grav * t_flight).clamp(-2.0, 7.5);
+                            let f = ((t_flight * 30.0) as u16 + 24).clamp(60, 120);
+                            (spd, v_z, f)
+                        } else {
+                            let spd = (dist * 1.15).clamp(4.8, 8.6);
+                            (spd, (dz * inv_d * spd) + 1.85, 70u16)
+                        };
                         let gpos = [
                             my_eye[0] + dx * inv_d * 0.35,
                             my_eye[1] + dy * inv_d * 0.35,
@@ -4686,19 +4775,14 @@ impl World {
                         let gvel = [
                             dx * inv_d * speed,
                             dy * inv_d * speed,
-                            (dz * inv_d * speed) + 1.85,
+                            vz,
                         ];
-                        let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT {
-                            ProjectileKind::PlasmaGrenade
-                        } else {
-                            ProjectileKind::FragGrenade
-                        };
-                        let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
+                        let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, fuse);
                         self.emit_sound(gpos, 10.0, my_team);
                         stats.grenades_thrown += 1;
                         return;
                     } else {
-                        self.ai[idx].grenade_cd = if is_mp_bot { 45 } else { 15 };
+                        self.ai[idx].grenade_cd = if target_koth_veh_holder { 20 } else if is_mp_bot { 45 } else { 15 };
                     }
                 }
 
@@ -4713,11 +4797,12 @@ impl World {
                     4 => 180.0f32,    // Retail Sniper Rifle cross-map reach
                     _ => 36.0f32,
                 };
-                let eff_ai_fire_wu = if target_in_banshee {
+                let eff_ai_fire_wu = if target_in_banshee || (is_mp_bot && target_veh.is_some()) {
                     match weapon_kind {
                         0 => 38.0f32,
                         1 => 46.0f32,
                         2 => 44.0f32,
+                        3 => 40.0f32,
                         6 => 68.0f32,
                         4 => 96.0f32,
                         7 => 14.0f32,
@@ -4737,11 +4822,21 @@ impl World {
                     && dyaw.abs() < 0.55
                 {
                     let max_p_shots = if is_mp_bot {
-                        match self.difficulty {
-                            pack_format::campaign::Difficulty::Easy => 1usize,
-                            pack_format::campaign::Difficulty::Normal => 2usize,
-                            pack_format::campaign::Difficulty::Heroic => 4usize,
-                            pack_format::campaign::Difficulty::Legendary => 5usize,
+                        if target_koth_veh_holder {
+                            // Player is armored inside a vehicle scoring the active hill: allow real focus-fire!
+                            match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => 3usize,
+                                pack_format::campaign::Difficulty::Normal => 6usize,
+                                pack_format::campaign::Difficulty::Heroic => 8usize,
+                                pack_format::campaign::Difficulty::Legendary => 10usize,
+                            }
+                        } else {
+                            match self.difficulty {
+                                pack_format::campaign::Difficulty::Easy => 1usize,
+                                pack_format::campaign::Difficulty::Normal => 2usize,
+                                pack_format::campaign::Difficulty::Heroic => 4usize,
+                                pack_format::campaign::Difficulty::Legendary => 5usize,
+                            }
                         }
                     } else {
                         match self.difficulty {
@@ -4755,7 +4850,7 @@ impl World {
                         self.ai[idx].fire_cd = 8 + (self.next_rand_u32() % 10) as u8;
                         return;
                     }
-                    let (mut spread_mul, pause_mul, extra_burst) = if ti == self.player_index {
+                    let (mut spread_mul, mut pause_mul, mut extra_burst) = if ti == self.player_index {
                         if is_mp_bot {
                             // Balanced Halo CE MP bot duels: Normal is fair & approachable while Heroic/Legendary bite hard!
                             let mut tup = match self.difficulty {
@@ -4794,6 +4889,12 @@ impl World {
                             (0.85f32, 0.92f32, 0u8)
                         }
                     };
+                    if target_koth_veh_holder {
+                        // Pour sustained, accurate fire into any armored vehicle controlling the active KotH hill!
+                        spread_mul *= 0.55;
+                        pause_mul *= 0.58;
+                        extra_burst = extra_burst.saturating_add(2);
+                    }
                     // Never add rapid extra_burst shots or compress cooldowns on single-shot power weapons!
                     let extra_burst = if matches!(weapon_kind, 4 | 6 | 7) { 0u8 } else { extra_burst };
                     let pause_mul = if weapon_kind == 6 { pause_mul.max(0.85) } else { pause_mul };

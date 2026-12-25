@@ -13,11 +13,12 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ## [Unreleased]
 
-### Bug fixes:
-
 ### New features:
 
 ### Improvements:
+- Made Local Practice and online backfill AI bots much more aggressive against any vehicle (Warthog, Ghost, Scorpion, Banshee) controlling an active King of the Hill / Crazy King hill across all MP maps: lifted Banshee AA and CQB skips, slashed dogpile and per-tick player-shot caps, extended vehicle firing ranges/duty cycles, swapped to Rockets when available, and added ballistic-arc Plasma Grenade sticks with shorter cooldowns (wire-compatible; server-side `--bot-backfill` updates automatically when servers are upgraded).
+
+### Bug fixes:
 
 ---
 

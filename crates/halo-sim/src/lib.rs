@@ -15980,6 +15980,246 @@ mod tier2_opence_parity_tests {
     }
 
     #[test]
+    fn koth_vehicle_holder_gets_focus_fired_and_destroyed_offline_and_online() {
+        use crate::collision::CollisionWorld;
+        use crate::controls::ControlValues;
+        use crate::objective::koth_hills;
+        use crate::vehicle::VehicleKind;
+        use pack_format::campaign::{Difficulty, MpMode, BLOOD_GULCH_MISSION_ID};
+
+        let hill = koth_hills(BLOOD_GULCH_MISSION_ID)[0];
+        let hz = hill.nav_target[2];
+        let floor = [
+            PackCollisionTri {
+                v0: [hill.center[0] - 40.0, hill.center[1] - 40.0, hz],
+                v1: [hill.center[0] + 40.0, hill.center[1] - 40.0, hz],
+                v2: [hill.center[0] + 40.0, hill.center[1] + 40.0, hz],
+                normal: [0.0, 0.0, 1.0],
+                flags: 0,
+                _p1: 0.0,
+                _p2: 0.0,
+                d: -hz,
+            },
+            PackCollisionTri {
+                v0: [hill.center[0] - 40.0, hill.center[1] - 40.0, hz],
+                v1: [hill.center[0] + 40.0, hill.center[1] + 40.0, hz],
+                v2: [hill.center[0] - 40.0, hill.center[1] + 40.0, hz],
+                normal: [0.0, 0.0, 1.0],
+                flags: 0,
+                _p1: 0.0,
+                _p2: 0.0,
+                d: -hz,
+            },
+        ];
+        let col = CollisionWorld::from_flat(&floor);
+
+        // 1. Offline Local Practice KotH: 4 enemy bots vs stationary Warthog/Ghost/Scorpion/Banshee inside hill!
+        for kind in [
+            VehicleKind::Warthog,
+            VehicleKind::Ghost,
+            VehicleKind::Scorpion,
+            VehicleKind::Banshee,
+        ] {
+            let mut w = World::new(hill.nav_target, 0.0);
+            w.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+            w.mp_config.mode = MpMode::KingOfTheHill;
+            w.mp_objective.hill_index = 0;
+            w.difficulty = Difficulty::Normal;
+            w.bipeds[0].team = 0;
+
+            let vz = if kind == VehicleKind::Banshee { hz + 0.85 } else { hz + 0.15 };
+            let vpos = [hill.nav_target[0], hill.nav_target[1], vz];
+            let vi = w.spawn_vehicle(kind, vpos, 0.0).unwrap();
+            w.vehicles[vi].seats[0] = 0;
+            w.bipeds[0].pos = vpos;
+            assert!(
+                hill.contains_point(w.bipeds[0].pos),
+                "Test setup: {:?} occupant must sit inside active hill",
+                kind
+            );
+            let start_hp = w.vehicles[vi].health;
+
+            // Place 4 enemy bots 11..13 wu around the hill (including a Shotgun bot to verify Banshee CQB-skip lift!).
+            let bot_specs: [(u8, [f32; 3]); 4] = [
+                (0, [hill.nav_target[0] + 11.5, hill.nav_target[1] + 2.0, hz]),
+                (1, [hill.nav_target[0] - 11.5, hill.nav_target[1] + 2.0, hz]),
+                (2, [hill.nav_target[0] + 2.0, hill.nav_target[1] + 12.0, hz]),
+                (7, [hill.nav_target[0] - 2.0, hill.nav_target[1] - 12.0, hz]),
+            ];
+            let mut bot_ids = [0usize; 4];
+            for (k, &(wk, bpos)) in bot_specs.iter().enumerate() {
+                let bi = w.spawn_ai_actor(ai::ACTOR_SPARTAN_BOT, 1, wk, bpos, 0.0, 0, 0).unwrap();
+                w.bipeds[bi].grenades = 4;
+                if wk == 0 {
+                    w.bipeds[bi].weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 240 };
+                } else if wk == 1 {
+                    w.bipeds[bi].weapons[0] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 96 };
+                } else if wk == 2 {
+                    w.bipeds[bi].weapons[0] = WeaponSlot { kind: WeaponKind::PlasmaRifle, mag_ammo: 100, reserve_ammo: 100 };
+                }
+                bot_ids[k] = bi;
+            }
+
+            let mut total_grenades = 0usize;
+            let mut max_locked = 0usize;
+            let mut destroyed_or_killed_tick: Option<u32> = None;
+            for tick in 0..360u32 {
+                if kind == VehicleKind::Banshee {
+                    w.vehicles[vi].pos = vpos;
+                    w.vehicles[vi].vel = [0.0; 3];
+                }
+                let av = ai::AiViewParams::from_player(&w);
+                w.tick_controls_world(ControlValues::default(), col);
+                let st = w.step_ai(col, &[], &[], av, false);
+                total_grenades += st.grenades_thrown;
+                let locked = bot_ids
+                    .iter()
+                    .filter(|&&bi| w.bipeds[bi].active && w.bipeds[bi].health > 0.0 && w.ai[bi].target_idx == 0)
+                    .count();
+                if locked > max_locked {
+                    max_locked = locked;
+                }
+                if w.vehicles[vi].health <= 0.0 || !w.vehicles[vi].active || w.bipeds[0].health <= 0.0 {
+                    destroyed_or_killed_tick = Some(tick);
+                    break;
+                }
+            }
+            assert!(
+                total_grenades >= 2,
+                "Offline KotH bots must aggressively grenade {:?} in hill (thrown={})",
+                kind,
+                total_grenades
+            );
+            assert!(
+                max_locked >= 3,
+                "Offline KotH bots must focus-fire {:?} in hill without AA/dogpile capping (max_locked={})",
+                kind,
+                max_locked
+            );
+            assert!(
+                destroyed_or_killed_tick.is_some() || w.vehicles[vi].health < start_hp * 0.35,
+                "Offline KotH bots must rapidly kill or heavily cripple {:?} in hill (hp={:.1}/{:.1}, grenades={}, killed_at={:?})",
+                kind,
+                w.vehicles[vi].health,
+                start_hp,
+                total_grenades,
+                destroyed_or_killed_tick
+            );
+        }
+
+        // 2. Online `--bot-backfill` (`Duel::sample_bot_movement`) KotH on real Blood Gulch BSP: verifies focus-fire,
+        //    AA-cap lift, rocket swap, extended engagement range, and upward-compensated grenade throwing vs hill vehicle!
+        extern crate std;
+        if let Ok(packs_dir) = std::env::var("HALO_TEST_PACKS") {
+            let bsp_p = std::path::Path::new(&packs_dir).join("bloodgulch/bsp0.hpak");
+            let props_p = std::path::Path::new(&packs_dir).join("bloodgulch/props.hpak");
+            if let (Ok(bsp_bytes), Ok(props_bytes)) = (std::fs::read(&bsp_p), std::fs::read(&props_p)) {
+                let mut mw = World::new(hill.nav_target, 0.0);
+                let rules = halo_net::lobby::Rules {
+                    map: halo_net::lobby::Map::BloodGulch,
+                    mode: MpMode::KingOfTheHill,
+                    variant: pack_format::campaign::MpVariant::Classic,
+                    score_limit: 120,
+                    bots: halo_net::lobby::Bots::Off,
+                    friendly_fire: false,
+                };
+                let mut duel = multiplayer::Duel::from_map_arena(
+                    &mut mw,
+                    rules,
+                    6,
+                    0,
+                    0b0011_1100u8,
+                    &bsp_bytes,
+                    &props_bytes,
+                )
+                .expect("Blood Gulch KotH Duel arena init");
+                for seat in 2..=5 {
+                    duel.set_seat_bot(seat, true);
+                }
+                {
+                    let wref = duel.world_mut();
+                    wref.mp_objective.hill_index = 0;
+                    // Seat 0 (Red): Banshee hovering low inside active center hill (z_mid = hz + 1.50 <= max_z + 1.05)!
+                    let bpos = [hill.center[0], hill.center[1], hz + 1.15];
+                    let mban = wref
+                        .vehicles
+                        .iter()
+                        .position(|v| v.active && v.kind == VehicleKind::Banshee)
+                        .expect("Blood Gulch Duel must spawn Banshees");
+                    wref.vehicles[mban].pos = bpos;
+                    wref.vehicles[mban].vel = [0.0; 3];
+                    wref.vehicles[mban].seats[0] = 0;
+                    wref.bipeds[0].pos = bpos;
+                    wref.bipeds[0].health = 100.0;
+                    wref.bipeds[0].team = 0;
+                    // Seat 1 (Red): closer distraction on foot OUTSIDE the hill!
+                    wref.bipeds[1].pos = [hill.center[0] + 6.0, hill.center[1] - 4.0, hz + 0.4];
+                    wref.bipeds[1].health = 100.0;
+                    wref.bipeds[1].team = 0;
+                    // Seats 2..=5 (Blue/FFA bots): spaced around the open central canyon clearing around hill 0
+                    let online_bot_spots: [[f32; 3]; 4] = [
+                        [hill.center[0] + 7.5, hill.center[1] + 5.5, hz + 1.2],
+                        [hill.center[0] - 7.5, hill.center[1] - 5.5, hz + 1.2],
+                        [hill.center[0] - 7.5, hill.center[1] + 5.5, hz + 1.2],
+                        [hill.center[0] + 7.5, hill.center[1] - 5.5, hz + 1.2],
+                    ];
+                    for (k, seat) in (2..=5usize).enumerate() {
+                        let bpos_k = online_bot_spots[k];
+                        let byaw_k = lib_atan2(hill.center[1] - bpos_k[1], hill.center[0] - bpos_k[0]);
+                        wref.bipeds[seat].pos = bpos_k;
+                        wref.bipeds[seat].health = 100.0;
+                        wref.bipeds[seat].team = 1;
+                        wref.bipeds[seat].yaw = byaw_k;
+                        wref.bipeds[seat].pitch = 0.0;
+                        wref.bipeds[seat].grenades = 2;
+                        wref.bipeds[seat].grenade_cd = 0;
+                        wref.bipeds[seat].weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 240 };
+                        wref.bipeds[seat].weapons[1] = if seat == 2 {
+                            WeaponSlot { kind: WeaponKind::RocketLauncher, mag_ammo: 2, reserve_ammo: 4 }
+                        } else {
+                            WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 48 }
+                        };
+                        wref.bipeds[seat].active_weapon = 0;
+                    }
+                }
+                // Seat 2 holding AR with Rocket secondary must swap to Rocket against the hill vehicle!
+                let mut c2 = -1i16;
+                let inp_swap = duel.sample_bot_movement(2, &[], &mut c2, 15);
+                assert!(inp_swap.change_weapon, "Online bot must swap to Rocket Launcher vs vehicle controlling KotH hill");
+                // Complete the weapon swap on seat 2 so the firing check sees the newly drawn Rocket Launcher.
+                duel.world_mut().bipeds[2].active_weapon = 1;
+
+                // All 4 bots must actively fire at the Banshee inside the hill (AA cap lifted!) and throw grenades!
+                let mut grenade_thrown = false;
+                let mut engaged_count = 0usize;
+                for seat in 2..=5 {
+                    let mut cache = -1i16;
+                    let mut fired = false;
+                    for t in 0..45u32 {
+                        let gi = duel.sample_bot_movement(seat, &[], &mut cache, t);
+                        if gi.fire {
+                            fired = true;
+                        }
+                        if gi.throw_grenade {
+                            grenade_thrown = true;
+                            assert!(gi.pitch > 0, "Online anti-vehicle grenade must pitch upward for ballistic arc");
+                        }
+                    }
+                    if fired {
+                        engaged_count += 1;
+                    }
+                }
+                assert!(
+                    engaged_count >= 3,
+                    "Online KotH bots must lift AA cap vs Banshee holding the active hill (engaged={}/4)",
+                    engaged_count
+                );
+                assert!(grenade_thrown, "Online KotH bots must throw grenades against vehicle controlling the active hill");
+            }
+        }
+    }
+
+    #[test]
     fn ghost_retail_levitation_acceleration_boost_and_seat_parity() {
         use crate::collision::CollisionWorld;
         use crate::controls::ControlValues;
