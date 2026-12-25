@@ -1708,9 +1708,9 @@ pub struct RemoteRenderPose {
     pub crouching: bool,
 }
 
-/// Render-only interpolated poses for a live Ad Hoc duel or 2..=6 player dedicated arena replica.
+/// Render-only interpolated poses for a live Ad Hoc duel or 2..=8 player dedicated arena replica.
 pub struct DuelRenderOverrides {
-    pub remotes: [Option<RemoteRenderPose>; 6],
+    pub remotes: [Option<RemoteRenderPose>; halo_net::play::MAX_PLAYERS],
     pub proj_pos: [Option<[f32; 3]>; 28],
 }
 

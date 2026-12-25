@@ -73,7 +73,7 @@ halo_lobbies:
     map: bloodgulch
     rotation: "bloodgulch,hangemhigh,beavercreek,chillout,wizard,damnation"
     mode: team
-    max_players: 6
+    max_players: 8
     score_limit: 25
     countdown_secs: 5
     bot_backfill: false

@@ -28,14 +28,8 @@ use pack_format::hud_pack::HudSpriteId;
 
 static mut LOCAL_PROFILE: PlayerProfile = PlayerProfile::DEFAULT;
 static mut LOCAL_EMBLEM: u8 = 0;
-static mut ARENA_PROFILES: [PlayerProfile; 6] = [
-    PlayerProfile::DEFAULT,
-    PlayerProfile::GUEST_DEFAULT,
-    PlayerProfile::DEFAULT,
-    PlayerProfile::DEFAULT,
-    PlayerProfile::DEFAULT,
-    PlayerProfile::DEFAULT,
-];
+static mut ARENA_PROFILES: [PlayerProfile; halo_net::play::MAX_PLAYERS] =
+    [PlayerProfile::DEFAULT; halo_net::play::MAX_PLAYERS];
 static mut ARENA_PLAYER_COUNT: usize = 0;
 
 /// Update the local player's Spartan emblem ID for lobby/scoreboard badges.
@@ -60,12 +54,16 @@ pub fn set_mp_profiles(local: PlayerProfile, duel: Option<[PlayerProfile; 2]>) {
     }
 }
 
-/// Update active 2..=6 player profiles for a dedicated arena session.
-pub fn set_mp_arena_profiles(local: PlayerProfile, count: usize, profiles: [PlayerProfile; 6]) {
+/// Update active 2..=8 player profiles for a dedicated arena session.
+pub fn set_mp_arena_profiles(
+    local: PlayerProfile,
+    count: usize,
+    profiles: [PlayerProfile; halo_net::play::MAX_PLAYERS],
+) {
     unsafe {
         *core::ptr::addr_of_mut!(LOCAL_PROFILE) = local;
         *core::ptr::addr_of_mut!(ARENA_PROFILES) = profiles;
-        *core::ptr::addr_of_mut!(ARENA_PLAYER_COUNT) = count.clamp(2, 6);
+        *core::ptr::addr_of_mut!(ARENA_PLAYER_COUNT) = count.clamp(2, halo_net::play::MAX_PLAYERS);
     }
 }
 
@@ -1118,14 +1116,14 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                     use pack_format::campaign::MP_BOT_NAMES;
                     let is_net_mp = world.mp_config.team1_bots == 0
                         && world.mp_config.team2_bots == 0
-                        && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2;
+                        && (0..halo_net::play::MAX_PLAYERS).filter(|&i| world.bipeds[i].is_player).count() >= 2;
                     let hi = world.reticle_hover_biped_idx as usize;
-                    let hover_name = if is_net_mp && hi < 6 {
+                    let hover_name = if is_net_mp && hi < halo_net::play::MAX_PLAYERS {
                         mp_seat_name(hi, true, world.player_index, world.reticle_hover_name_id)
                     } else {
                         MP_BOT_NAMES[(world.reticle_hover_name_id as usize) % MP_BOT_NAMES.len()]
                     };
-                    let hover_tag = if is_net_mp && hi < 6 && world.reticle_hover_friendly {
+                    let hover_tag = if is_net_mp && hi < halo_net::play::MAX_PLAYERS && world.reticle_hover_friendly {
                         mp_seat_tag(hi, true, world.player_index)
                     } else {
                         ""
@@ -1827,7 +1825,7 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
 
     // 2b. Live Multiplayer Join / Leave Event Notice ("<NAME> LEFT THE GAME", "<NAME> JOINED THE GAME")
     if world.mp_notice_ticks > 0 && world.mp_notice_kind != 0 {
-        let seat = (world.mp_notice_seat as usize).min(5);
+        let seat = (world.mp_notice_seat as usize).min(halo_net::play::MAX_PLAYERS - 1);
         let who = mp_seat_name(seat, true, world.player_index, world.mp_notice_seat);
         let mut nbuf = StackBuf::<48>::new();
         let rgb: u32 = match world.mp_notice_kind {
@@ -2157,7 +2155,7 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     let is_net_mp = net_count >= 2
         || (world.mp_config.team1_bots == 0
             && world.mp_config.team2_bots == 0
-            && (0..6).filter(|&i| world.bipeds[i].is_player).count() >= 2);
+            && (0..halo_net::play::MAX_PLAYERS).filter(|&i| world.bipeds[i].is_player).count() >= 2);
     for i in 0..halo_sim::MAX_BIPEDS {
         let include_left_human = is_net_mp
             && i < net_count
@@ -2208,7 +2206,7 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let cidx = (world.bipeds[bi].armor_color as usize) % MP_COLOR_COUNT;
         let emb = if bi == world.player_index {
             unsafe { *core::ptr::addr_of!(LOCAL_EMBLEM) }
-        } else if is_net_mp && bi < 6 {
+        } else if is_net_mp && bi < halo_net::play::MAX_PLAYERS {
             (bi as u8) % 8
         } else {
             0
@@ -2327,8 +2325,8 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         };
         draw_text_hud_compact(x_diff, y, scol, sb.as_str());
         if is_net_mp {
-            let is_bot = bi < 6 && (world.mp_bot_mask & (1 << bi)) != 0;
-            let ping = if bi < 6 { world.mp_pings[bi] } else { u16::MAX };
+            let is_bot = bi < halo_net::play::MAX_PLAYERS && (world.mp_bot_mask & (1 << bi)) != 0;
+            let ping = if bi < halo_net::play::MAX_PLAYERS { world.mp_pings[bi] } else { u16::MAX };
             if is_bot {
                 draw_text_hud_compact(392, y, HALO_CYAN_BRIGHT, "BOT");
             } else if !b.active && world.mp_bot_respawn[bi] == 0 {
@@ -2402,7 +2400,7 @@ pub unsafe fn draw_duel_overlay(
             }
             let mw = measure_text(msg.as_str(), false);
             draw_text_hud_compact((480 - mw) / 2, 108, HALO_AMBER, msg.as_str());
-            let seat_idx = if is_arena { local_seat.min(5) } else { (seat as usize).min(1) };
+            let seat_idx = if is_arena { local_seat.min(halo_net::play::MAX_PLAYERS - 1) } else { (seat as usize).min(1) };
             let p_prof = unsafe { (*core::ptr::addr_of!(ARENA_PROFILES))[seat_idx] };
             let col_name = MP_COLOR_NAMES[(p_prof.ffa_color as usize) % MP_COLOR_COUNT];
             let mut role = StackBuf::<48>::new();

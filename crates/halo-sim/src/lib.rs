@@ -16966,14 +16966,14 @@ mod tier2_opence_parity_tests {
                     bots: halo_net::lobby::Bots::Off,
                     friendly_fire: false,
                 };
-                // 6 seats: seats 0,1,2 Red (team_mask bit=0); seats 3,4,5 Blue (team_mask bit=1)
-                let team_mask = 0b0011_1000u8;
-                let mut duel = multiplayer::Duel::from_map_arena(&mut mw, rules, 6, 0, team_mask, bytes, pbytes)
+                // 8 seats (4v4): seats 0..4 Red (team_mask bit=0); seats 4..8 Blue (team_mask bit=1)
+                let team_mask = 0b1111_0000u8;
+                let mut duel = multiplayer::Duel::from_map_arena(&mut mw, rules, 8, 0, team_mask, bytes, pbytes)
                     .expect("Online TeamSlayer Duel");
                 let starts_a = duel.dedicated_arena_starts(0xCAFE_0001);
                 let starts_b = duel.dedicated_arena_starts(0xBEEF_9999);
-                assert!(duel.configure_arena(0, 6, 0b0011_1111, team_mask, starts_a, [0; 6]));
-                for seat in 0..6 {
+                assert!(duel.configure_arena(0, 8, 0b1111_1111, team_mask, starts_a, [0; 8]));
+                for seat in 0..8 {
                     let want_team = if (team_mask & (1 << seat)) != 0 { 1u8 } else { 0u8 };
                     let pos = duel.world().bipeds[seat].pos;
                     assert_eq!(

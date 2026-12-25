@@ -7,7 +7,7 @@ use crate::lobby::{
 };
 
 const RX_PER_FRAME: usize = 4;
-pub const RECEIVE_CAP: usize = 1200;
+pub const RECEIVE_CAP: usize = 1344;
 
 pub enum Received<'a, A> {
     Idle,

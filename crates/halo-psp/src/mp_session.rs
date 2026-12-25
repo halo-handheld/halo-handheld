@@ -291,8 +291,8 @@ impl DuelSession {
             local_player.on_ladder = lp.ladder;
             local_player.crouching = lp.crouching;
         }
-        let mut remotes = [None; 6];
-        let count = duel.player_count().min(6);
+        let mut remotes = [None; halo_net::play::MAX_PLAYERS];
+        let count = duel.player_count().min(halo_net::play::MAX_PLAYERS);
         let mask = duel.active_mask();
         for s in 0..count {
             if s == local_seat || (mask & (1 << s)) == 0 {

@@ -21,10 +21,12 @@ use pack_format::campaign::{
 /// the optional private-lobby password token (`HelloLocked`) and `Refusal::Password`.
 /// Revision 20 adds the Warmup Arena: roster countdown-byte bit 6 (`warmup`), and play-channel
 /// `PhaseReset` (kind 12), `ChatSend` (kind 13) and `Chat` (kind 14).
-pub const SIMULATION_REVISION: u32 = 20;
+/// Revision 21 expands arena lobbies and matches to 8 players (up to 4v4), widens `ArenaVehicle`
+/// seats to 4 bits (`EMPTY_SEAT = 15`), and bumps snapshot/transport MTU cap to 1344 B.
+pub const SIMULATION_REVISION: u32 = 21;
 
-/// Maximum simultaneous human players supported by a dedicated arena server.
-pub const MAX_ARENA_PLAYERS: usize = 6;
+/// Maximum simultaneous human players supported by a dedicated arena server (up to 4v4).
+pub const MAX_ARENA_PLAYERS: usize = 8;
 
 /// Maximum ASCII characters in a single lobby chat message.
 pub const LOBBY_CHAT_MAX_LEN: usize = 36;
@@ -210,8 +212,8 @@ impl ArenaRoster {
             && (2..=MAX_ARENA_PLAYERS as u8).contains(&self.max_players)
             && self.count <= self.max_players
             && self.local_seat < self.count
-            && (self.ready_mask >> self.count) == 0
-            && (self.team_mask >> self.count) == 0
+            && ((self.ready_mask as u16) >> self.count) == 0
+            && ((self.team_mask as u16) >> self.count) == 0
             && (self.last_winner == u8::MAX || self.last_winner < MAX_ARENA_PLAYERS as u8)
             && self.countdown_secs <= 60
     }
@@ -283,7 +285,7 @@ impl CarnageStats {
     pub fn valid(&self) -> bool {
         self.round_seq != 0
             && (2..=MAX_ARENA_PLAYERS as u8).contains(&self.count)
-            && (self.team_mask >> self.count) == 0
+            && ((self.team_mask as u16) >> self.count) == 0
             && self.winner < MAX_ARENA_PLAYERS as u8
             && self.kills[self.count as usize..].iter().all(|&v| v == 0)
             && self.deaths[self.count as usize..].iter().all(|&v| v == 0)
@@ -315,7 +317,7 @@ impl CarnageStats {
     /// Returns seat indices `0..count` sorted by kills desc, then deaths asc.
     pub fn sorted_seats(&self) -> [usize; MAX_ARENA_PLAYERS] {
         let n = (self.count as usize).min(MAX_ARENA_PLAYERS);
-        let mut order = [0, 1, 2, 3, 4, 5];
+        let mut order: [usize; MAX_ARENA_PLAYERS] = core::array::from_fn(|i| i);
         for i in 1..n {
             let key = order[i];
             let (kk, kd) = (self.kills[key], self.deaths[key]);

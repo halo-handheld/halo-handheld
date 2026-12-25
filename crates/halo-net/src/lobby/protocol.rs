@@ -23,8 +23,8 @@ use pack_format::campaign::{Difficulty, MpMode, MpVariant, PlayerProfile, PROFIL
 const MAGIC: &[u8; 4] = b"HPLB";
 pub const VERSION: u8 = 1;
 const HEADER: usize = 24;
-/// Largest payload is the six-seat `Roster` (151 B with 21-byte tagged profiles).
-pub const MAX_PACKET: usize = HEADER + 160;
+/// Largest payload is the eight-seat `Roster` (197 B with 21-byte tagged profiles).
+pub const MAX_PACKET: usize = HEADER + 208;
 
 /// Tagged profile length (`PlayerProfile::to_wire_tagged`): 17 legacy bytes + 4-byte service tag.
 const PROF: usize = PROFILE_WIRE_TAGGED_SIZE;
@@ -38,6 +38,12 @@ const STATE_LEN: usize = 6 + 2 * PROF;
 const ROSTER_KILLS: usize = 12 + MAX_ARENA_PLAYERS * PROF;
 const ROSTER_COUNTDOWN: usize = ROSTER_KILLS + MAX_ARENA_PLAYERS * 2;
 const ROSTER_LEN: usize = ROSTER_COUNTDOWN + 1;
+/// `Carnage` kills/deaths/accolades table offsets and total payload length.
+const CARNAGE_DEATHS: usize = 7 + MAX_ARENA_PLAYERS * 2;
+const CARNAGE_ACCOLADES: usize = CARNAGE_DEATHS + MAX_ARENA_PLAYERS * 2;
+const CARNAGE_LEN: usize = CARNAGE_ACCOLADES + MAX_ARENA_PLAYERS;
+const _: () = assert!(HEADER + ROSTER_LEN <= MAX_PACKET);
+const _: () = assert!(HEADER + CARNAGE_LEN <= MAX_PACKET);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -300,11 +306,11 @@ impl Packet {
                     data[off..off + 2].copy_from_slice(&k.to_le_bytes());
                 }
                 for (i, &d) in stats.deaths.iter().enumerate() {
-                    let off = 19 + i * 2;
+                    let off = CARNAGE_DEATHS + i * 2;
                     data[off..off + 2].copy_from_slice(&d.to_le_bytes());
                 }
-                data[31..31 + MAX_ARENA_PLAYERS].copy_from_slice(&stats.accolades);
-                (13, 37)
+                data[CARNAGE_ACCOLADES..CARNAGE_LEN].copy_from_slice(&stats.accolades);
+                (13, CARNAGE_LEN as u16)
             }
             Message::CastVote(option) => {
                 if option > 2 { return Err(Error::Fields); }
@@ -465,15 +471,15 @@ impl Packet {
             }
             (12, 1) if data[0] <= 1 => Message::SwitchTeam(data[0]),
             (12, 1) => return Err(Error::Fields),
-            (13, 37) => {
+            (13, CARNAGE_LEN) => {
                 let mut kills = [0u16; MAX_ARENA_PLAYERS];
                 let mut deaths = [0u16; MAX_ARENA_PLAYERS];
                 let mut accolades = [0u8; MAX_ARENA_PLAYERS];
                 for i in 0..MAX_ARENA_PLAYERS {
                     kills[i] = u16::from_le_bytes([data[7 + i * 2], data[8 + i * 2]]);
-                    deaths[i] = u16::from_le_bytes([data[19 + i * 2], data[20 + i * 2]]);
+                    deaths[i] = u16::from_le_bytes([data[CARNAGE_DEATHS + i * 2], data[CARNAGE_DEATHS + 1 + i * 2]]);
                 }
-                accolades.copy_from_slice(&data[31..31 + MAX_ARENA_PLAYERS]);
+                accolades.copy_from_slice(&data[CARNAGE_ACCOLADES..CARNAGE_LEN]);
                 let stats = CarnageStats {
                     round_seq: word(24),
                     count: data[4],

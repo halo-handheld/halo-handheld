@@ -5714,7 +5714,7 @@ fn warmup_hud_snapshot(
     if !out.active {
         return out;
     }
-    out.humans = (0..halo_sim::MAX_BIPEDS.min(6))
+    out.humans = (0..halo_sim::MAX_BIPEDS.min(halo_net::play::MAX_PLAYERS))
         .filter(|&i| world.bipeds[i].active && world.bipeds[i].is_player)
         .count() as u8;
     // Newest-last shared chat feed (3 lines max), aged by the sim.

@@ -2966,8 +2966,8 @@ mod tests {
     }
 
     #[test]
-    fn three_and_six_player_lobbies_sync_roster_and_launch_together() {
-        for count in [3, 6] {
+    fn three_six_and_eight_player_lobbies_sync_roster_and_launch_together() {
+        for count in [3, 6, 8] {
             let (s, launch) = confirmed_group(count);
             assert_eq!(launch.count, count);
             for i in 0..count {
@@ -2983,7 +2983,7 @@ mod tests {
     fn postgame_departure_clears_the_old_winner_without_closing_the_arena() {
         let (mut s, launch) = confirmed_group(2);
         s.last_winner = 0;
-        s.last_kills = [15, 1, 0, 0, 0, 0];
+        s.last_kills = [15, 1, 0, 0, 0, 0, 0, 0];
         for r in 0..2 {
             let t = launch.tickets[r].unwrap();
             let room = &mut s.clients[r].as_mut().unwrap().lobby;
@@ -3893,7 +3893,7 @@ mod tests {
             let mut world = World::new([0.; 3], 0.);
             let mut g = round_for(&mut s, &mut world, &bsp, &props, 2);
             s.last_winner = 3;
-            s.last_kills = [4, 3, 0, 0, 0, 0];
+            s.last_kills = [4, 3, 0, 0, 0, 0, 0, 0];
             // First leaver: warmup (and the other human) carry on.
             s.disconnect(1, Some(&mut g));
             assert!(g.can_continue() && g.is_warmup());

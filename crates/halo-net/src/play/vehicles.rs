@@ -1,17 +1,17 @@
-//! Compact authoritative vehicle snapshots for 2..=6 player dedicated arenas (Blood Gulch
+//! Compact authoritative vehicle snapshots for 2..=8 player dedicated arenas (Blood Gulch
 //! Warthogs, Ghosts, Scorpions & Banshees). Uses 1 byte when no vehicles are active, and at most
-//! 225 bytes with all 8 Blood Gulch vehicles active — keeping 6-player `ArenaSnapshot` <= 1200 B MTU.
+//! 233 bytes with all 8 Blood Gulch vehicles active — keeping 8-player `ArenaSnapshot` <= 1344 B MTU.
 use super::{word, MAX_PLAYERS};
 
 pub const ARENA_VEHICLES: usize = 8;
-pub const RECORD: usize = 28;
+pub const RECORD: usize = 29;
 pub(super) const MAX_BYTES: usize = 1 + RECORD * ARENA_VEHICLES;
 
 pub const KIND_WARTHOG: u8 = 0;
 pub const KIND_GHOST: u8 = 1;
 pub const KIND_BANSHEE: u8 = 2;
 pub const KIND_SCORPION: u8 = 3;
-pub const EMPTY_SEAT: u8 = 7;
+pub const EMPTY_SEAT: u8 = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArenaVehicle {
@@ -92,18 +92,18 @@ impl ArenaVehicle {
         dst[21] = ((self.up[1].clamp(-1.0, 1.0) * 127.0) as i8) as u8;
         dst[22] = ((wrap_pi(self.turret_yaw) * (127.0 / PI)).clamp(-127.0, 127.0) as i8) as u8;
         dst[23] = ((self.turret_pitch * 80.0).clamp(-127.0, 127.0) as i8) as u8;
-        let steer_q = (self.steer.clamp(-3, 3) + 3) as u16;
-        let meta: u16 = (self.seats[0] as u16 & 7)
-            | ((self.seats[1] as u16 & 7) << 3)
-            | ((self.seats[2] as u16 & 7) << 6)
-            | ((self.kind as u16 & 1) << 9)
-            | (((self.up[2] < 0.0) as u16) << 10)
-            | ((self.firing as u16) << 11)
-            | ((steer_q & 7) << 12)
-            | (((self.kind as u16 >> 1) & 1) << 15);
-        dst[24..26].copy_from_slice(&meta.to_le_bytes());
-        dst[26] = self.health;
-        dst[27] = self.engine_rpm;
+        let steer_q = (self.steer.clamp(-3, 3) + 3) as u32;
+        let meta: u32 = (self.seats[0] as u32 & 15)
+            | ((self.seats[1] as u32 & 15) << 4)
+            | ((self.seats[2] as u32 & 15) << 8)
+            | ((self.kind as u32 & 3) << 12)
+            | (((self.up[2] < 0.0) as u32) << 14)
+            | ((self.firing as u32) << 15)
+            | ((steer_q & 7) << 16);
+        let mb = meta.to_le_bytes();
+        dst[24..27].copy_from_slice(&mb[..3]);
+        dst[27] = self.health;
+        dst[28] = self.engine_rpm;
     }
 
     fn read(src: &[u8]) -> Option<Self> {
@@ -113,8 +113,8 @@ impl ArenaVehicle {
         }
         let float = |i| f32::from_bits(word(src, i));
         let i16_at = |i: usize| i16::from_le_bytes([src[i], src[i + 1]]);
-        let meta = u16::from_le_bytes([src[24], src[25]]);
-        let steer_raw = ((meta >> 12) & 7) as i8;
+        let meta = u32::from_le_bytes([src[24], src[25], src[26], 0]);
+        let steer_raw = ((meta >> 16) & 7) as i8;
         if steer_raw > 6 {
             return None;
         }
@@ -128,10 +128,10 @@ impl ArenaVehicle {
                 uz = 0.5 * (uz + uz_sq / uz);
             }
         }
-        if (meta & (1 << 10)) != 0 {
+        if (meta & (1 << 14)) != 0 {
             uz = -uz;
         }
-        let kind = (((meta >> 9) & 1) | (((meta >> 15) & 1) << 1)) as u8;
+        let kind = ((meta >> 12) & 3) as u8;
         let v = Self {
             kind,
             pos: [float(0), float(4), float(8)],
@@ -145,13 +145,13 @@ impl ArenaVehicle {
             turret_yaw: ((src[22] as i8) as f32) * (PI / 127.0),
             turret_pitch: ((src[23] as i8) as f32) / 80.0,
             seats: [
-                (meta & 7) as u8,
-                ((meta >> 3) & 7) as u8,
-                ((meta >> 6) & 7) as u8,
+                (meta & 15) as u8,
+                ((meta >> 4) & 15) as u8,
+                ((meta >> 8) & 15) as u8,
             ],
-            health: src[26],
-            engine_rpm: src[27],
-            firing: (meta & (1 << 11)) != 0,
+            health: src[27],
+            engine_rpm: src[28],
+            firing: (meta & (1 << 15)) != 0,
             steer: steer_raw - 3,
         };
         v.valid().then_some(v)

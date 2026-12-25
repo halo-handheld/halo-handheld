@@ -200,7 +200,7 @@ fn mp08d_pickup_snapshot_is_sparse_and_bounded_even_with_a_full_drop_pool() {
     let packet = frame(Body::Snapshot { effects: Default::default(), projectiles, accepted: None, players: actors, pickups: state });
     let data = packet.encode(ticket(Seat::Host), &mut buf).unwrap();
     assert_eq!(data.len(), 1187);
-    assert_eq!(MAX_BYTES, 1200);
+    assert_eq!(MAX_BYTES, 1344);
     assert_eq!(Packet::decode(receiver, data), Some(packet));
 
     // Cosmetic history can shrink. The full inventory and flight set cannot.
@@ -216,15 +216,14 @@ fn mp08d_pickup_snapshot_is_sparse_and_bounded_even_with_a_full_drop_pool() {
     };
     let mut effects = Effects::default();
     effects.record(Cue::Surface, [1.; 3], [0., 0., 1.]);
-    let (len, skipped) = encode(effects);
-    assert_eq!(len, 1187);
+    let (len, kept) = encode(effects);
+    assert!(len <= MAX_BYTES);
     let mut cursor = None;
-    assert_eq!(skipped.unseen(&mut cursor).count(), 0);
-    assert_eq!(cursor, None);
+    assert_eq!(kept.unseen(&mut cursor).count(), 1);
     effects.record(Cue::Blast, [2.; 3], [0.; 3]);
-    let (len, limited) = encode(effects);
-    assert_eq!(len, MAX_BYTES);
-    assert_eq!(limited.unseen(&mut cursor).next().unwrap().kind, Cue::Blast);
+    let (len, both) = encode(effects);
+    assert!(len <= MAX_BYTES);
+    assert_eq!(both.unseen(&mut cursor).next().unwrap().kind, Cue::Blast);
     assert_eq!(effects.unseen(&mut cursor).count(), 0);
 }
 
@@ -338,23 +337,23 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
     let (host, guest) = (ticket(Seat::Host), ticket(Seat::Guest));
     let mut buf = [0u8; MAX_BYTES];
 
-    // 1. ArenaCountdown with 6 players & team mask
+    // 1. ArenaCountdown with 8 players (4v4) & team mask
     let cd = Packet {
         start: 0x1234_5678,
         tick: 12,
         body: Body::ArenaCountdown {
-            local_seat: 3,
-            player_count: 6,
-            active_mask: 0b11_1111,
-            team_mask: 0b11_1000,
-            starts: [0, 3, 7, 11, 14, 19],
+            local_seat: 7,
+            player_count: 8,
+            active_mask: 0b1111_1111,
+            team_mask: 0b1111_0000,
+            starts: [0, 3, 7, 11, 14, 19, 2, 5],
         },
     };
     let wire = cd.encode(host, &mut buf).unwrap();
     assert_eq!(Packet::decode(guest, wire), Some(cd));
 
-    // 2. Worst-case 6-player ArenaSnapshot: 1 exact Player + 5 RemotePlayers +
-    //    32 non-ready map pickups + 8 dynamic drops + 20 rockets + effects <= 1200 B!
+    // 2. Worst-case 8-player (4v4) ArenaSnapshot: 1 exact Player + 7 RemotePlayers +
+    //    32 non-ready map pickups + 8 dynamic drops + 12 rockets + 8 vehicles + CTF + effects <= 1344 B!
     let base_players = players();
     let mut local = base_players[0];
     local.kills = 4;
@@ -410,7 +409,11 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
             up: [0.1, -0.05, 0.99],
             turret_yaw: -0.75,
             turret_pitch: 0.25,
-            seats: [if i == 0 { 0 } else { 7 }, if i == 0 { 1 } else { 7 }, 7],
+            seats: [
+                if i == 0 { 0 } else if i == 1 { 7 } else { halo_net::play::vehicles::EMPTY_SEAT },
+                if i == 0 { 1 } else { halo_net::play::vehicles::EMPTY_SEAT },
+                halo_net::play::vehicles::EMPTY_SEAT,
+            ],
             health: 175,
             engine_rpm: 180,
             firing: i == 0,
@@ -423,15 +426,15 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
         body: Body::ArenaSnapshot {
             accepted: Some(98),
             local_seat: 2,
-            player_count: 6,
-            active_mask: 0b11_1111,
-            team_mask: 0b11_1000,
-            bot_mask: 0b10_0000,
-            pings: [24, 65, 112, 240, 1000, u16::MAX],
+            player_count: 8,
+            active_mask: 0b1111_1111,
+            team_mask: 0b1111_0000,
+            bot_mask: 0b1000_0000,
+            pings: [24, 65, 112, 240, 1000, 88, 42, u16::MAX],
             event: halo_net::play::ArenaEvent {
                 seq: 3,
                 kind: halo_net::play::ARENA_EVENT_LEFT_BOT,
-                seat: 5,
+                seat: 7,
             },
             local,
             remotes,
@@ -443,7 +446,7 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
                 flags: [
                     halo_net::play::objective::WireFlag {
                         state: halo_net::play::objective::FLAG_CARRIED,
-                        carrier_or_reset: 3,
+                        carrier_or_reset: 7,
                         pos: [95.69, -159.45, -0.10],
                     },
                     halo_net::play::objective::WireFlag {
@@ -457,16 +460,17 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
         },
     };
     let wire = snap.encode(host, &mut buf).unwrap();
-    assert!(wire.len() <= MAX_BYTES, "worst-case 6p+4v+ctf snapshot exceeded 1200 B: {}", wire.len());
-    let decoded = Packet::decode(guest, wire).expect("valid 6p arena snapshot must decode");
+    assert!(wire.len() <= MAX_BYTES, "worst-case 8p+8v+ctf snapshot exceeded {} B: {}", MAX_BYTES, wire.len());
+    let decoded = Packet::decode(guest, wire).expect("valid 8p arena snapshot must decode");
     let Body::ArenaSnapshot { local_seat, player_count, bot_mask, pings, event, remotes: dec_remotes, projectiles: dec_proj, vehicles: dec_veh, objective: dec_obj, .. } = decoded.body else {
         panic!("expected ArenaSnapshot");
     };
     assert!(matches!(dec_obj, halo_net::play::objective::ObjectiveState::Ctf { scores: [2, 1], .. }));
-    assert_eq!((local_seat, player_count, bot_mask), (2, 6, 0b10_0000));
-    assert_eq!(pings, [24, 65, 112, 240, 1000, u16::MAX]);
+    assert_eq!((local_seat, player_count, bot_mask), (2, 8, 0b1000_0000));
+    assert_eq!(pings, [24, 65, 112, 240, 1000, 88, 42, u16::MAX]);
     assert_eq!(event.kind, halo_net::play::ARENA_EVENT_LEFT_BOT);
-    assert_eq!(dec_veh.0[0].unwrap().seats, [0, 1, 7]);
+    assert_eq!(dec_veh.0[0].unwrap().seats, [0, 1, halo_net::play::vehicles::EMPTY_SEAT]);
+    assert_eq!(dec_veh.0[1].unwrap().seats, [7, halo_net::play::vehicles::EMPTY_SEAT, halo_net::play::vehicles::EMPTY_SEAT]);
     assert_eq!(dec_veh.0[0].unwrap().firing, true);
     assert_eq!(dec_veh.0[2].unwrap().kind, halo_net::play::vehicles::KIND_GHOST);
 
@@ -480,7 +484,7 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
     assert_eq!(Packet::decode(host, qwire), Some(echo));
     assert_eq!(Packet::decode(guest, qwire), None);
     assert!(dec_remotes[2].is_none());
-    for s in 0..6 {
+    for s in 0..8 {
         if s != 2 {
             let r = dec_remotes[s].unwrap();
             assert_eq!(r.position, remotes[s].unwrap().position);
@@ -492,15 +496,15 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
         ((ARENA_SLOTS - 1) % MAX_PLAYERS) as u8
     );
 
-    // 3. ArenaResultAck round-trip
-    let kills = [15, 9, 7, 5, 3, 1];
-    let deaths = [4, 7, 8, 9, 6, 6];
-    let res = ArenaRoundResult::from_totals(host, 2000, 6, 0, kills, deaths).unwrap();
+    // 3. ArenaResultAck round-trip (8 players)
+    let kills = [15, 9, 7, 5, 3, 1, 8, 4];
+    let deaths = [4, 7, 8, 9, 6, 6, 5, 7];
+    let res = ArenaRoundResult::from_totals(host, 2000, 8, 0, kills, deaths).unwrap();
     assert_eq!(res.winner, 0);
     let ack = Packet {
         start: 0x1234_5678,
         tick: 2000,
-        body: Body::ArenaResultAck { player_count: 6, winner: res.winner, kills, deaths },
+        body: Body::ArenaResultAck { player_count: 8, winner: res.winner, kills, deaths },
     };
     let wire = ack.encode(guest, &mut buf).unwrap();
     assert_eq!(Packet::decode(host, wire), Some(ack));
@@ -533,7 +537,7 @@ fn arena_snapshot_accepts_jip_reused_seat_with_deaths_below_kills() {
             active_mask: 0b11,
             team_mask: 0,
             bot_mask: 0,
-            pings: [63, 72, u16::MAX, u16::MAX, u16::MAX, u16::MAX],
+            pings: [63, 72, u16::MAX, u16::MAX, u16::MAX, u16::MAX, u16::MAX, u16::MAX],
             event: halo_net::play::ArenaEvent {
                 seq: 2,
                 kind: halo_net::play::ARENA_EVENT_JOINED,

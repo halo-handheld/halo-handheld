@@ -2121,11 +2121,11 @@ fn pre_beta_high_rtt_and_packet_loss_combat_pickups_and_vehicles_parity() {
             ..Default::default()
         };
         // Simulate 165ms RTT rewind (5 ticks latency) on hitscan verification!
-        srv.advance_arena_with_history(tick, &inputs, 0b1111, &mut history, [5, 5, 5, 5, 0, 0])
+        srv.advance_arena_with_history(tick, &inputs, 0b1111, &mut history, [5, 5, 5, 5, 0, 0, 0, 0])
             .unwrap();
 
         let body = srv
-            .arena_snapshot_body(1, Some(tick), [160, 165, 140, 175, 0, 0], play::ArenaEvent::default())
+            .arena_snapshot_body(1, Some(tick), [160, 165, 140, 175, 0, 0, 0, 0], play::ArenaEvent::default())
             .unwrap();
         let pkt = play::Packet { start: 1, tick: tick + 1, body };
         let encoded = pkt.encode(ticket_srv, &mut wire_buf).unwrap();
@@ -3074,7 +3074,7 @@ fn online_remote_melee_and_blood_decal_expiration_parity() {
         tick: 10,
         body: srv.arena_snapshot_body(1, Some(0), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap(),
     };
-    let mut wire = [0u8; 1200];
+    let mut wire = [0u8; play::MAX_BYTES];
     let b1 = pkt1.encode(ticket_host, &mut wire).expect("standard melee ArenaSnapshot must encode");
     let dec1 = Packet::decode(ticket_b, b1).expect("standard melee ArenaSnapshot must decode");
     client_b.receive(1000, dec1);
@@ -3437,13 +3437,13 @@ fn reset_for_live_reseeds_every_seat_clean_and_ignores_stale_or_invalid_calls() 
     assert!(d.world().tick_count > 0);
     // Invalid rows (duplicate / out of range) change nothing at all.
     let before = d.world().world_state_hash();
-    assert!(!d.reset_for_live(1, [0, 0, 0, 0, 0, 0]));
-    assert!(!d.reset_for_live(1, [0, 99, 0, 0, 0, 0]));
+    assert!(!d.reset_for_live(1, [0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(!d.reset_for_live(1, [0, 99, 0, 0, 0, 0, 0, 0]));
     assert_eq!(d.world().world_state_hash(), before);
     assert_eq!(d.warmup_epoch(), 0);
     assert!(d.is_warmup());
     // Fresh epoch applies and starts the new tick numbering.
-    assert!(d.reset_for_live(3, [2, 0, 0, 0, 0, 0]));
+    assert!(d.reset_for_live(3, [2, 0, 0, 0, 0, 0, 0, 0]));
     assert_eq!(d.warmup_epoch(), 3);
     assert!(!d.is_warmup());
     assert_eq!(d.world().tick_count, 0);
@@ -3464,9 +3464,9 @@ fn reset_for_live_reseeds_every_seat_clean_and_ignores_stale_or_invalid_calls() 
     assert!(d.humans.iter().all(|h| h.respawn.is_none() && h.deaths == 0));
     // A stale epoch (and a resend of the applied one) is ignored: progress survives.
     d.world.bipeds[0].kills = 2;
-    assert!(!d.reset_for_live(2, [0, 1, 0, 0, 0, 0]));
-    assert!(d.reset_for_live(3, [0, 1, 0, 0, 0, 0]));
-    assert!(d.reset_for_live(3, [1, 0, 0, 0, 0, 0]));
+    assert!(!d.reset_for_live(2, [0, 1, 0, 0, 0, 0, 0, 0]));
+    assert!(d.reset_for_live(3, [0, 1, 0, 0, 0, 0, 0, 0]));
+    assert!(d.reset_for_live(3, [1, 0, 0, 0, 0, 0, 0, 0]));
     assert_eq!(d.world().bipeds[0].kills, 2);
     assert_eq!(d.player_seat(0).pos[0], 10.0);
     // The Live match plays at the normal 3 s respawn and a real win is possible again.
@@ -3486,8 +3486,8 @@ fn reset_for_live_is_deterministic_across_independent_replicas() {
     b.set_warmup(true);
     // Different warmup histories converge to bit-identical Live worlds.
     idle(&mut b, 7);
-    assert!(a.reset_for_live(5, [1, 2, 0, 0, 0, 0]));
-    assert!(b.reset_for_live(5, [1, 2, 0, 0, 0, 0]));
+    assert!(a.reset_for_live(5, [1, 2, 0, 0, 0, 0, 0, 0]));
+    assert!(b.reset_for_live(5, [1, 2, 0, 0, 0, 0, 0, 0]));
     assert_eq!(a.world().world_state_hash(), b.world().world_state_hash());
     idle(&mut a, 20);
     idle(&mut b, 20);

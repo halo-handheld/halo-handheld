@@ -498,7 +498,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
                 let w = if ar.last_winner == 0 { "RED WON" } else { "BLUE WON" };
                 format_score(&mut sbuf, w, ar.last_kills[0], ar.last_kills[1])
             } else {
-                let wi = (ar.last_winner as usize).min(5);
+                let wi = (ar.last_winner as usize).min(super::MAX_ARENA_PLAYERS - 1);
                 format_arena_winner(&mut sbuf, ar.slots[wi].as_str(), ar.last_kills[wi])
             };
             draw(Text(30, 70, Gold, line));
@@ -508,9 +508,10 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
         } else {
             draw(Text(30, 70, Muted, "WAITING FOR 2+ PLAYERS"));
         }
-        let slots_shown = (ar.max_players as usize).clamp(2, 6);
+        let slots_shown = (ar.max_players as usize).clamp(2, super::MAX_ARENA_PLAYERS);
+        let (y0, step, emb_off): (i16, i16, i16) = if slots_shown > 6 { (82, 11, 4) } else { (86, 14, 5) };
         for row in 0..slots_shown {
-            let y = 86 + (row as i16) * 14;
+            let y = y0 + (row as i16) * step;
             if row < ar.count as usize {
                 let prof = ar.slots[row];
                 let mut tbuf = [0u8; 32];
@@ -522,7 +523,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
                 );
                 let is_me = row == ar.local_seat as usize;
                 let emb = if is_me { local_emblem } else { 0 };
-                draw(Emblem(34, y + 5, emb, prof.ffa_color));
+                draw(Emblem(34, y + emb_off, emb, prof.ffa_color));
                 draw(Text(45, y, if is_me { Selected } else { Label }, name));
                 let (st, ink) = if warmup && ar.is_ready(row) {
                     ("WARMUP", Gold)
@@ -732,7 +733,7 @@ fn carnage(menu: &MenuState, room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
         let prefix = if st.winner == 0 { "RED WINS" } else { "BLUE WINS" };
         format_score(&mut bbuf, prefix, red, blue)
     } else {
-        let wi = (st.winner as usize).min(5);
+        let wi = (st.winner as usize).min(super::MAX_ARENA_PLAYERS - 1);
         let name = roster_opt
             .as_ref()
             .map_or("PLAYER", |ar| ar.slots[wi].as_str());
@@ -750,14 +751,15 @@ fn carnage(menu: &MenuState, room: &Lobby, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Text(408, 84, Ink::Header, "+/-"));
 
     let order = st.sorted_seats();
-    let n = (st.count as usize).min(6);
+    let n = (st.count as usize).min(super::MAX_ARENA_PLAYERS);
     let my_seat = roster_opt.as_ref().map(|ar| ar.local_seat as usize);
+    let (y0, step, focus_bot): (i16, i16, i16) = if n > 6 { (98, 14, 11) } else { (104, 17, 14) };
     let mut nbuf = [0u8; 15];
     for (rank, &seat) in order[..n].iter().enumerate() {
-        let y = 104 + (rank as i16) * 17;
+        let y = y0 + (rank as i16) * step;
         let is_me = my_seat == Some(seat);
         if is_me {
-            draw(Focus(26, y - 2, 454, y + 14));
+            draw(Focus(26, y - 2, 454, y + focus_bot));
         }
         let rk = [b'1' + rank as u8];
         draw(Text(28, y, if is_me { Gold } else { Muted }, core::str::from_utf8(&rk).unwrap_or("")));
@@ -1196,9 +1198,9 @@ mod arena_tests {
             count: 2,
             winner: 1,
             team_mask: 0,
-            kills: [8, 15, 0, 0, 0, 0],
-            deaths: [15, 8, 0, 0, 0, 0],
-            accolades: [crate::lobby::ACCOLADE_ASSASSIN, crate::lobby::ACCOLADE_MVP, 0, 0, 0, 0],
+            kills: [8, 15, 0, 0, 0, 0, 0, 0],
+            deaths: [15, 8, 0, 0, 0, 0, 0, 0],
+            accolades: [crate::lobby::ACCOLADE_ASSASSIN, crate::lobby::ACCOLADE_MVP, 0, 0, 0, 0, 0, 0],
         };
         room.set_carnage(stats);
         assert_eq!(&stats.sorted_seats()[..2], &[1, 0]);
@@ -1245,9 +1247,9 @@ mod arena_tests {
             count: 2,
             winner: 0,
             team_mask: 0,
-            kills: [15, 3, 0, 0, 0, 0],
-            deaths: [3, 15, 0, 0, 0, 0],
-            accolades: [crate::lobby::ACCOLADE_MVP, 0, 0, 0, 0, 0],
+            kills: [15, 3, 0, 0, 0, 0, 0, 0],
+            deaths: [3, 15, 0, 0, 0, 0, 0, 0],
+            accolades: [crate::lobby::ACCOLADE_MVP, 0, 0, 0, 0, 0, 0, 0],
         });
         let vs = MapVoteState {
             options: [Map::BloodGulch as u8, Map::HangEmHigh as u8, Map::ChillOut as u8],
@@ -1432,5 +1434,78 @@ mod arena_tests {
         adhoc.network = Some(ad_disp);
         assert!(has_exact(&adhoc, "CONTACTING HOST"));
         assert!(has_exact(&adhoc, "WAITING FOR HOST REPLY"));
+    }
+
+    #[test]
+    fn eight_player_lobby_and_carnage_fit_within_panel_bounds() {
+        use crate::lobby::{CarnageStats, ACCOLADE_MVP};
+        use pack_format::campaign::PlayerProfile;
+        use pack_format::InputTick;
+
+        let mut menu = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+        let mut disp = Display::new(Seat::Guest, true);
+        disp.dedicated = true;
+        disp.page = NetPage::Room;
+        menu.network = Some(disp);
+
+        let mut ar = ArenaRoster::EMPTY;
+        ar.count = 8;
+        ar.max_players = 8;
+        ar.local_seat = 7;
+        ar.ready_mask = 0b1111_1111;
+        ar.team_mask = 0b1111_0000;
+        for i in 0..8 {
+            let nm = [b'P', b'L', b'R', b'1' + i as u8];
+            ar.slots[i] = PlayerProfile::from_bytes(&nm, i as u8);
+        }
+        let mut room = Lobby::new();
+        room.set_guest_present(true);
+        room.set_arena_roster(Some(ar));
+        let c = Controller::new(Seat::Guest, InputTick::default());
+        menu.room = Some((room, c));
+
+        // 1. Lobby roster: all 8 player rows stay inside Panel(20, 66, 290, 176).
+        let mut seen_lobby_players = 0usize;
+        let mut max_lobby_y = 0i16;
+        draw_frontend(&menu, |cmd| {
+            if let Draw::Text(x, y, _, s) = cmd {
+                if x == 45 && s.contains("PLR") {
+                    seen_lobby_players += 1;
+                    max_lobby_y = max_lobby_y.max(y);
+                }
+            }
+        });
+        assert_eq!(seen_lobby_players, 8, "all 8 players must render in lobby roster");
+        assert!(max_lobby_y <= 166, "8th lobby row y={max_lobby_y} overflows panel bottom 176");
+
+        // 2. Post-Game Carnage Report: all 8 ranked rows stay inside Panel(20, 78, 460, 212).
+        let stats = CarnageStats {
+            round_seq: 1,
+            count: 8,
+            winner: 0,
+            team_mask: 0b1111_0000,
+            kills: [12, 10, 9, 8, 7, 6, 5, 4],
+            deaths: [2, 3, 4, 5, 6, 7, 8, 9],
+            accolades: [ACCOLADE_MVP, 0, 0, 0, 0, 0, 0, 0],
+        };
+        if let Some((ref mut r, _)) = menu.room {
+            r.set_carnage(stats);
+        }
+        menu.update_lobby(InputTick::default());
+        assert_eq!(menu.room.as_ref().unwrap().1.page(), Page::Carnage);
+        let mut seen_carnage_players = 0usize;
+        let mut max_carnage_focus_bot = 0i16;
+        draw_frontend(&menu, |cmd| match cmd {
+            Draw::Column(48, y, _, _, s) if s.contains("PLR") => {
+                seen_carnage_players += 1;
+                assert!(y <= 200, "carnage row y={y} overflows panel bottom 212");
+            }
+            Draw::Focus(26, _, 454, bot) => {
+                max_carnage_focus_bot = max_carnage_focus_bot.max(bot);
+            }
+            _ => {}
+        });
+        assert_eq!(seen_carnage_players, 8, "all 8 players must render in carnage report");
+        assert!(max_carnage_focus_bot <= 210, "8th carnage focus bottom={max_carnage_focus_bot} overflows panel 212");
     }
 }

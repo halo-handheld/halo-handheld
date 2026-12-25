@@ -24,8 +24,11 @@ use objective::ObjectiveState;
 const PLAYER: usize = 89;
 pub const REMOTE_PLAYER_BYTES: usize = 48;
 const BASE: usize = 5 + 2 * PLAYER;
-const ARENA_HEADER: usize = 24;
-pub const MAX_BYTES: usize = 1200;
+const ARENA_EVENT_OFF: usize = 8 + MAX_PLAYERS * 2;
+const ARENA_HEADER: usize = ARENA_EVENT_OFF + 4;
+const ARENA_COUNTDOWN_LEN: usize = 4 + MAX_PLAYERS;
+const ARENA_RESULT_ACK_LEN: usize = 2 + MAX_PLAYERS * 4;
+pub const MAX_BYTES: usize = 1344;
 const _: () = assert!(HEADER + BASE + pickups::MAX_BYTES + projectiles::MAX_BYTES + 15 <= MAX_BYTES);
 const _: () = assert!(
     HEADER
@@ -806,7 +809,9 @@ impl Packet {
                 if !(2..=MAX_PLAYERS as u8).contains(&player_count) || local_seat >= player_count {
                     return None;
                 }
-                if (active_mask >> player_count) != 0 || (team_mask >> player_count) != 0 {
+                if ((active_mask as u16) >> player_count) != 0
+                    || ((team_mask as u16) >> player_count) != 0
+                {
                     return None;
                 }
                 if starts[..player_count as usize].iter().any(|&s| s as usize >= pack_format::slayer::MAX_STARTS) {
@@ -816,8 +821,8 @@ impl Packet {
                 data[1] = player_count;
                 data[2] = active_mask;
                 data[3] = team_mask;
-                data[4..4 + MAX_PLAYERS].copy_from_slice(&starts);
-                (7, 4 + MAX_PLAYERS)
+                data[4..ARENA_COUNTDOWN_LEN].copy_from_slice(&starts);
+                (7, ARENA_COUNTDOWN_LEN)
             }
             Body::ArenaSnapshot {
                 accepted, local_seat, player_count, active_mask, team_mask, bot_mask,
@@ -826,16 +831,16 @@ impl Packet {
                 if !(2..=MAX_PLAYERS as u8).contains(&player_count) || local_seat >= player_count {
                     return None;
                 }
-                if (active_mask >> player_count) != 0
-                    || (team_mask >> player_count) != 0
-                    || (bot_mask >> player_count) != 0
+                if ((active_mask as u16) >> player_count) != 0
+                    || ((team_mask as u16) >> player_count) != 0
+                    || ((bot_mask as u16) >> player_count) != 0
                     || !event.valid()
                 {
                     return None;
                 }
                 data[0] = (accepted.is_some() as u8)
                     | ((local_seat & 7) << 1)
-                    | ((player_count & 7) << 4);
+                    | ((player_count & 0x0F) << 4);
                 data[1] = active_mask;
                 data[2] = team_mask;
                 data[3] = bot_mask;
@@ -844,10 +849,10 @@ impl Packet {
                     let off = 8 + i * 2;
                     data[off..off + 2].copy_from_slice(&ms.to_le_bytes());
                 }
-                data[20] = event.seq;
-                data[21] = event.kind;
-                data[22] = event.seat;
-                data[23] = 0;
+                data[ARENA_EVENT_OFF] = event.seq;
+                data[ARENA_EVENT_OFF + 1] = event.kind;
+                data[ARENA_EVENT_OFF + 2] = event.seat;
+                data[ARENA_EVENT_OFF + 3] = 0;
                 local.write(&mut data[ARENA_HEADER..ARENA_HEADER + PLAYER]);
                 let mut offset = ARENA_HEADER + PLAYER;
                 for seat in 0..player_count as usize {
@@ -1001,40 +1006,40 @@ impl Packet {
                 RoundResult::from_totals(ticket, tick, kills, deaths)?;
                 Body::ResultAck { kills, deaths }
             }
-            (Seat::Guest, 7, 10) if tick < COUNTDOWN_TICKS => {
+            (Seat::Guest, 7, ARENA_COUNTDOWN_LEN) if tick < COUNTDOWN_TICKS => {
                 let local_seat = data[0];
                 let player_count = data[1];
                 let active_mask = data[2];
                 let team_mask = data[3];
                 if !(2..=MAX_PLAYERS as u8).contains(&player_count)
                     || local_seat >= player_count
-                    || (active_mask >> player_count) != 0
-                    || (team_mask >> player_count) != 0
+                    || ((active_mask as u16) >> player_count) != 0
+                    || ((team_mask as u16) >> player_count) != 0
                 {
                     return None;
                 }
                 let mut starts = [0u8; MAX_PLAYERS];
-                starts.copy_from_slice(&data[4..10]);
+                starts.copy_from_slice(&data[4..ARENA_COUNTDOWN_LEN]);
                 if starts[..player_count as usize].iter().any(|&s| s as usize >= pack_format::slayer::MAX_STARTS) {
                     return None;
                 }
                 Body::ArenaCountdown { local_seat, player_count, active_mask, team_mask, starts }
             }
             (Seat::Guest, 8, n) if n >= ARENA_HEADER + PLAYER + REMOTE_PLAYER_BYTES + 12 => {
-                if data[0] & 0x80 != 0 || data[23] != 0 {
+                if data[ARENA_EVENT_OFF + 3] != 0 {
                     return None;
                 }
                 let has_acc = data[0] & 1;
                 let local_seat = (data[0] >> 1) & 7;
-                let player_count = (data[0] >> 4) & 7;
+                let player_count = data[0] >> 4;
                 let active_mask = data[1];
                 let team_mask = data[2];
                 let bot_mask = data[3];
                 if !(2..=MAX_PLAYERS as u8).contains(&player_count)
                     || local_seat >= player_count
-                    || (active_mask >> player_count) != 0
-                    || (team_mask >> player_count) != 0
-                    || (bot_mask >> player_count) != 0
+                    || ((active_mask as u16) >> player_count) != 0
+                    || ((team_mask as u16) >> player_count) != 0
+                    || ((bot_mask as u16) >> player_count) != 0
                 {
                     return None;
                 }
@@ -1049,9 +1054,9 @@ impl Packet {
                     pings[i] = u16::from_le_bytes([data[off], data[off + 1]]);
                 }
                 let event = ArenaEvent {
-                    seq: data[20],
-                    kind: data[21],
-                    seat: data[22],
+                    seq: data[ARENA_EVENT_OFF],
+                    kind: data[ARENA_EVENT_OFF + 1],
+                    seat: data[ARENA_EVENT_OFF + 2],
                 };
                 if !event.valid() {
                     return None;
@@ -1082,7 +1087,7 @@ impl Packet {
                     pings, event, local, remotes, pickups, projectiles, vehicles, objective, effects,
                 }
             }
-            (Seat::Host, 9, 26) => {
+            (Seat::Host, 9, ARENA_RESULT_ACK_LEN) => {
                 let player_count = data[0];
                 let winner = data[1];
                 if !(2..=MAX_PLAYERS as u8).contains(&player_count) || winner >= MAX_PLAYERS as u8 {
@@ -1123,8 +1128,9 @@ mod warmup_tests {
     }
 
     #[test]
-    fn warmup_wire_is_revision_20() {
-        assert_eq!(SIMULATION_REVISION, 20);
+    fn arena_8p_wire_is_revision_21() {
+        assert_eq!(SIMULATION_REVISION, 21);
+        assert_eq!(MAX_PLAYERS, 8);
     }
 
     #[test]

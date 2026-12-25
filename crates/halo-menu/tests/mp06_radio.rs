@@ -266,7 +266,7 @@ mod sys {
             mac.cast::<[u8; 6]>().write(source.mac);
             *port = source.port;
             let capacity = len.cast::<i32>().read();
-            assert_eq!(capacity, 1200);
+            assert_eq!(capacity, halo_net::transport::RECEIVE_CAP as i32);
             len.cast::<i32>().write(d.reported_len.take().unwrap_or(bytes.len() as i32));
             if bytes.len() > capacity as usize { return 0x80400706u32 as i32; }
             ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), bytes.len());

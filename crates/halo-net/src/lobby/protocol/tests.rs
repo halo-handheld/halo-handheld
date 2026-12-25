@@ -259,16 +259,16 @@ fn guest_sequence_wrap_does_not_reapply_previous_readiness() {
 #[test]
 fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
     let mut roster = ArenaRoster::EMPTY;
-    roster.count = 6;
-    roster.max_players = 6;
-    roster.local_seat = 2;
-    roster.ready_mask = 0b10_1101;
-    roster.team_mask = 0b11_1000;
+    roster.count = 8;
+    roster.max_players = 8;
+    roster.local_seat = 7;
+    roster.ready_mask = 0b1110_1101;
+    roster.team_mask = 0b1111_0000;
     roster.last_winner = 1;
-    roster.last_kills = [12, 15, 9, 7, 4, 2];
+    roster.last_kills = [12, 15, 9, 7, 4, 2, 6, 3];
     roster.countdown_secs = 5;
     roster.in_progress = true;
-    for i in 0..6 {
+    for i in 0..8 {
         let label = [b'P', b'1' + i as u8];
         roster.slots[i] = PlayerProfile::from_bytes(&label, i as u8).with_helmet((i as u8 + 5) % 11)
             .with_armor(pack_format::campaign::Armor { left: i as u8, right: 8, chest: 9, secondary: 1, detail: 8 });
@@ -288,16 +288,17 @@ fn arena_roster_message_roundtrips_and_rejects_invalid_masks() {
     let mut buf = [0u8; MAX_PACKET];
     let wire = pkt.encode(&mut buf).unwrap();
     let len = wire.len();
-    assert_eq!(len, 24 + 157);
+    assert_eq!(len, HEADER + ROSTER_LEN);
     assert_eq!(Packet::decode(wire), Ok(pkt));
     for n in 0..len {
         assert_eq!(Packet::decode(&wire[..n]), Err(Error::Length));
     }
     let mut bad = buf;
+    bad[24 + 6] = 6; // count=6
     bad[24 + 9] = 0x40; // ready bit out of bounds for count=6
     assert_eq!(Packet::decode(&bad[..len]), Err(Error::Fields));
     let mut bad_seat = buf;
-    bad_seat[24 + 8] = 6; // local_seat >= count
+    bad_seat[24 + 8] = 8; // local_seat >= count (8)
     assert_eq!(Packet::decode(&bad_seat[..len]), Err(Error::Fields));
 }
 
@@ -513,14 +514,14 @@ fn service_tags_ride_hello_hello_locked_state_and_roster_at_exact_offsets() {
     assert_eq!(&wire[HEADER + 28..HEADER + 50], &guest.to_wire_tagged());
     assert_eq!(Packet::decode(wire), Ok(state));
 
-    // Roster: seats at 12 + 22*i, last_kills at 144..156, countdown byte at 156, payload 157.
+    // Roster: seats at 12 + 22*i, last_kills at 188..204, countdown byte at 204, payload 205.
     let mut roster = ArenaRoster::EMPTY;
-    roster.count = 6;
-    roster.max_players = 6;
+    roster.count = 8;
+    roster.max_players = 8;
     roster.local_seat = 1;
-    roster.last_kills = [1, 2, 3, 4, 5, 6];
+    roster.last_kills = [1, 2, 3, 4, 5, 6, 7, 8];
     roster.countdown_secs = 9;
-    for i in 0..6 {
+    for i in 0..8 {
         let tag = [b'A' + i as u8, b'0' + i as u8];
         roster.slots[i] = PlayerProfile::from_bytes(&[b'P', b'1' + i as u8], i as u8).with_service_tag(&tag);
     }
@@ -530,16 +531,16 @@ fn service_tags_ride_hello_hello_locked_state_and_roster_at_exact_offsets() {
         ..hello()
     };
     let wire = pkt.encode(&mut buf).unwrap();
-    assert_eq!(wire.len(), HEADER + 157);
+    assert_eq!(wire.len(), HEADER + ROSTER_LEN);
     assert!(wire.len() <= MAX_PACKET);
-    for i in 0..6 {
+    for i in 0..8 {
         let off = HEADER + 12 + i * 22;
         assert_eq!(&wire[off..off + 22], &roster.slots[i].to_wire_tagged());
     }
-    assert_eq!(u16::from_le_bytes([wire[HEADER + 144], wire[HEADER + 145]]), 1);
-    assert_eq!(wire[HEADER + 156], 9);
+    assert_eq!(u16::from_le_bytes([wire[HEADER + ROSTER_KILLS], wire[HEADER + ROSTER_KILLS + 1]]), 1);
+    assert_eq!(wire[HEADER + ROSTER_COUNTDOWN], 9);
     let Ok(Packet { message: Message::Roster { roster: back, .. }, .. }) = Packet::decode(wire) else { panic!() };
-    assert_eq!(back.slots[4].service_tag_str(), "E4");
+    assert_eq!(back.slots[7].service_tag_str(), "H7");
 
     // Corrupt service-tag bytes (lowercase / control / non-ASCII) are rejected, never sanitized.
     let mut bad = pkt.encode(&mut buf).unwrap().to_vec();
@@ -567,8 +568,8 @@ fn roster_warmup_bit6_keeps_151_bytes_and_rejects_countdown_over_60() {
     };
     let mut buf = [0u8; MAX_PACKET];
     let wire = mk(roster).encode(&mut buf).unwrap().to_vec();
-    assert_eq!(wire.len(), HEADER + 157, "roster length fits 22-byte profiles");
-    assert_eq!(wire[HEADER + 156], 0x80 | 0x40 | 25);
+    assert_eq!(wire.len(), HEADER + ROSTER_LEN, "roster length fits 8x 22-byte profiles");
+    assert_eq!(wire[HEADER + ROSTER_COUNTDOWN], 0x80 | 0x40 | 25);
     let Ok(Packet { message: Message::Roster { roster: back, .. }, .. }) = Packet::decode(&wire) else { panic!() };
     assert!(back.warmup && back.in_progress);
     assert_eq!(back.countdown_secs, 25);
@@ -585,7 +586,7 @@ fn roster_warmup_bit6_keeps_151_bytes_and_rejects_countdown_over_60() {
     for secs in 61..=63u8 {
         for flags in [0u8, 0x40, 0x80, 0xC0] {
             let mut bad = wire.clone();
-            bad[HEADER + 156] = flags | secs;
+            bad[HEADER + ROSTER_COUNTDOWN] = flags | secs;
             assert_eq!(Packet::decode(&bad), Err(Error::Fields), "secs={secs} flags={flags:#x}");
         }
     }

@@ -752,7 +752,7 @@ impl<'a> Duel<'a> {
         world.script_vm.mission_id = rules.map as u8;
         world.configure_mp_teleporters(rules.map as u8);
         world.player_index = local_seat;
-        let default_colors: [u8; MAX_PLAYERS] = [0, 1, 2, 3, 4, 5];
+        let default_colors: [u8; MAX_PLAYERS] = core::array::from_fn(|i| i as u8);
         world.mp_config = MpMatchConfig {
             mode: rules.mode, variant: rules.variant, score_limit: rules.score_limit,
             team1_bots: 0, team2_bots: 0,

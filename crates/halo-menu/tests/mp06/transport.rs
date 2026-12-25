@@ -158,7 +158,7 @@ fn mp06b_oversized_datagram_cannot_pin_receive_queue() {
     let _guard = setup();
     let mut link = host();
     let mut room = Lobby::new();
-    queue(REMOTE, vec![0; 1201]);
+    queue(REMOTE, vec![0; halo_net::transport::RECEIVE_CAP + 1]);
     link.tick(&mut room, 0, false).unwrap();
     assert_eq!(calls(), ["state", "recv", "-PDP", "PDP"]);
     quiet();
