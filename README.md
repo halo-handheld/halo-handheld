@@ -1,4 +1,4 @@
-# Halo Handheld (PSP Port Engine)
+# Halo Handheld (PSP)
 
 A native Rust game engine and dedicated multiplayer server targeting the Sony PlayStation Portable (PSP-2000/3000/Go, 64 MB RAM mode), written from scratch to run **Halo: Combat Evolved** map data natively on PSP hardware.
 
