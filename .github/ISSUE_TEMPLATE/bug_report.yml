@@ -1,0 +1,75 @@
+name: Bug Report
+description: Report a gameplay, crash, installation, or multiplayer bug on PSP or PPSSPP
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include as much detail as possible (never upload `.map`, `.iso`, or `.hpak` game files).
+  - type: dropdown
+    id: platform
+    attributes:
+      label: PSP Model / Emulator
+      options:
+        - PSP-1000
+        - PSP-2000
+        - PSP-3000
+        - PSP Go
+        - PS Vita (Adrenaline)
+        - PPSSPP (macOS)
+        - PPSSPP (Windows)
+        - PPSSPP (Linux / Android)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: cfw
+    attributes:
+      label: CFW / Emulator Version & Network
+      description: e.g., ARK-4 rev X (WPA2 enabled) or PPSSPP 1.18.x
+      placeholder: "ARK-4 (WPA2 ON) / PPSSPP 1.18"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Game Version
+      description: Shown in the bottom-right corner of the Main Menu
+      placeholder: "BETA 1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: error_code
+    attributes:
+      label: Error Code (if shown)
+      description: Any in-game error code (`E1xx`–`E4xx`, see `ERROR_CODES.txt`) or leave blank if none
+      placeholder: "e.g., E204, E403, or None"
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - Dedicated Server (Online)
+        - Ad Hoc (Local Wireless)
+        - Local Practice (Bots)
+        - Installer / Pack Cooking
+        - Menu / Customization / Settings
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What Happened & Steps to Reproduce
+      description: Describe what you expected vs. what happened, plus the map name if relevant.
+      placeholder: |
+        1. Joined Blood Gulch on US-East...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: trace
+    attributes:
+      label: Logs / `mp_trace.txt` (Optional)
+      description: Paste relevant lines from `PSP/GAME/HALO/mp_trace.txt` or `perf/boot_trace.txt` if this is a networking, loading, or crash issue.
+      render: text

@@ -1,25 +1,62 @@
-# How to Setup Halo Handheld (PSP & PPSSPP)
+# Halo Handheld (PSP) — Install & Build Guide
 
-> **Important Legal Note:** This project does **not** include, link to, or download any Halo game files. You must own a legal copy of the **original Xbox** version of *Halo: Combat Evolved* (**Xbox version 5** `.map` files — PC maps will not work). Everything happens privately on your own computer.
+To keep things 100% legal, **no Halo game files are included**. You must supply your own legal copy of the **original Xbox** version of *Halo: Combat Evolved* (`.iso` or **Xbox version 5** `.map` files — **PC maps will not work**). Everything happens privately on your own computer.
+
+> [!TIP]
+> **Already installed and updating?**
+> Open the **[GitHub Releases](https://github.com/halo-handheld/ce-handheld/releases)** page, grab the newest Installer zip for your OS from the latest release, and re-run it — it updates `EBOOT.PBP`, `ERROR_CODES.txt`, and `packs/` automatically while keeping your saves, callsign, armor, stats, and controls untouched.
 
 ---
 
-## Quick Start — 3 Easy Steps (No Rust / Python / `extract-xiso` / WSL2 Needed!)
+## What You Need
+- **Console or Emulator:** **PSP-2000, PSP-3000, or PSP Go** (**64 MB RAM required** — PSP-1000 will not work), or **PPSSPP** with **Settings → System → PSP Model** set to **PSP-2000/3000**.
+- **Custom Firmware (Real PSP):** **[ARK-4 / ARK-5](https://github.com/PSP-Archive/ARK-4)** recommended *(built-in WPA2 support)*.
+- **Wi-Fi (Online Multiplayer on Real PSP):** **2.4 GHz** Wi-Fi passing **Network Settings → Infrastructure Mode → Test Connection** *(PSP cannot use 5 GHz)*.
+- **Game Data:** Your own legal copy of **original Xbox *Halo: Combat Evolved*** (`.iso` or unpacked `maps/` folder — PC maps will not work).
+- **Computer:** **Windows**, **Mac (Apple Silicon — M1/M2/M3/M4)**, or **Linux** — **no Rust, Python, WSL2, or `extract-xiso` needed!**
 
-### First Time Installing
-1. **Requirements:** PSP-2000, PSP-3000, or PSP Go (**64 MB RAM**, ARK-4 + 2.4 GHz Wi-Fi) — or **PPSSPP** set to **PSP-2000/3000** — plus your own **original Xbox Halo CE `.iso` or `.map` files** (PC maps will not work).
-2. **Download the Installer zip** for your OS from the latest GitHub Release (`halo-handheld-installer-<ver>-windows-x64.zip`, `macos-arm64.zip`, or `linux-x64.zip`) and unzip it. *(Already includes the prebuilt `halo-cook` converter with built-in `.iso` extraction and `EBOOT.PBP` — no coding tools required!)*
-3. **Launch the Wizard & Install:**
-   - **Windows:** Double-click **`Setup Halo Handheld.bat`**
-   - **macOS:** Double-click **`Setup Halo Handheld.command`** *(if macOS blocks it: right-click → **Open** → **Open** once)*
-   - **Linux:** Run `./setup-gui.sh`
-   - Opens a simple browser page with a **Show Instructions** toggle right at the top. Pick your Xbox **`Halo.iso`** directly *(or unpacked `maps/` folder)*, choose your USB-connected PSP *(or a folder)*, and click **Build & Install**. *(MP needs `ui`, `a30`, `beavercreek`, `bloodgulch`, `hangemhigh`, `chillout`, `wizard`, and `damnation`.)*
-4. **If You Saved to a Folder:** Copy the generated **`HALO/`** folder into **`PSP/GAME/HALO/`** on your PSP (`ms0:/PSP/GAME/` or `ef0:/PSP/GAME/`, CategoryLite subfolders work!) or PPSSPP and launch **Halo Handheld**.
+> [!NOTE]
+> **Campaign is locked during testing — Multiplayer only** in current release builds on `main` *(single-player development continues on `campaign-dev`)*.
 
-### Updating Later
-Just download the newest **Installer zip** for your OS and re-run it — it refreshes **`EBOOT.PBP`**, **`ERROR_CODES.txt`**, and **`packs/`** automatically while keeping your saves, callsign, armor, stats, and controls intact.
+---
+
+## Easy Setup (GUI Wizard — Recommended)
+
+### Step 1: Download the Installer
+Open the **[GitHub Releases](https://github.com/halo-handheld/ce-handheld/releases)** page and grab the one installer zip for your computer from the latest release:
+- **Windows:** `halo-handheld-installer-<version>-windows-x64.zip`
+- **Mac (M1/M2/M3/M4):** `halo-handheld-installer-<version>-macos-arm64.zip`
+- **Linux:** `halo-handheld-installer-<version>-linux-x64.zip`
+
+Unzip it anywhere. *(Includes `EBOOT.PBP` and the prebuilt `halo-cook` binary with direct `.iso` extraction — no coding tools required!)*
+
+### Step 2: Run the Setup Wizard
+This opens a simple setup page in your web browser *(with a **Show Instructions** toggle right at the top)*:
+- **Windows:** Double-click **`Setup Halo Handheld.bat`**
+- **Mac:** Double-click **`Setup Halo Handheld.command`** *(if macOS blocks it: right-click → **Open** → **Open** once)*
+- **Linux:** Open a terminal in the unzipped folder and run `./setup-gui.sh`
+
+### Step 3: Select Your Game & Install
+1. Choose your original Xbox **`Halo.iso`** *(or unpacked **`maps/`** folder)*. *(Required MP maps: `ui.map`, `a30.map`, `beavercreek.map`, `bloodgulch.map`, `hangemhigh.map`, `chillout.map`, `wizard.map`, `damnation.map`.)*
+2. Connect your PSP via USB (**Settings → USB Connection**) and pick it as the target *(or pick a folder to copy later)*.
+3. Click **Build & Install** and wait about a minute until it finishes.
+
+If you saved to a folder instead of directly to your PSP, copy the entire **`HALO`** folder into **`PSP/GAME/`** (`ms0:/PSP/GAME/HALO/` on PSP-2000/3000, `ef0:/PSP/GAME/HALO/` on PSP Go, CategoryLite subfolders work automatically, or PPSSPP's `PSP/GAME/HALO/`):
+
+```text
+PSP/GAME/HALO/
+  EBOOT.PBP
+  ERROR_CODES.txt
+  packs/
+    ui/  beavercreek/  bloodgulch/  hangemhigh/  chillout/  wizard/  damnation/
+```
+
+### Step 4: Play!
+Safely eject your PSP, launch **Game → Memory Stick → Halo Handheld**, and open **Multiplayer → Server Browser**. Live servers load automatically!
 
 ### Advanced / Terminal Usage *(Optional)*
+Run these inside the unzipped installer folder (or with the standalone `halo-standalone-cook-*` binary from **[GitHub Releases](https://github.com/halo-handheld/ce-handheld/releases)**):
+
 ```bash
 ./halo-cook --wizard --no-open                   # open manually (optional: --port 8080)
 ./halo-cook --extract-iso "/path/to/Halo.iso" --out "./maps"
@@ -27,6 +64,10 @@ Just download the newest **Installer zip** for your OS and re-run it — it refr
 ./setup.sh --maps "/path/to/maps" --mode mp      # full CLI setup (uses Python)
 ```
 *(On Windows, use `halo-cook.exe` instead of `./halo-cook`.)*
+
+### Need Help?
+- Check **[docs/error-codes.md](error-codes.md)** *(also bundled as `ERROR_CODES.txt`)* or the **[Troubleshooting table](#troubleshooting-common-problems)** below.
+- Still stuck? Open a **[GitHub Issue](https://github.com/halo-handheld/ce-handheld/issues/new)** with a screenshot, your **OS**, **PSP model & CFW** *(or PPSSPP version)*, and any **error code shown on screen (`E1xx`–`E4xx`)**.
 
 ### Want to Host Your Own Dedicated Server?
 See **[docs/dedicated-server.md](dedicated-server.md#quick-start-host-your-own-dedicated-server)** for step-by-step LAN, port-forwarding, playlist, and server-browser instructions.
@@ -57,8 +98,8 @@ If you want to compile `halo-cook` or `EBOOT.PBP` yourself from source (instead 
 - **Computer:** **macOS**, **Linux**, or **Windows 10/11** (using free **WSL2 Ubuntu**), with ~2 GB free disk space and ~15–20 minutes for first-time tool setup.
 
 ### Online Multiplayer Requirements (Real PSP)
-- **Custom Firmware:** **ARK-4** — https://github.com/PSP-Archive/ARK-4
-- **WPA2 Patch Enabled:** Built directly into recent ARK-4 builds — turn **WPA2** ON in **ARK-4 CFW Settings** (or add `always, wpa2, on` to `SETTINGS.TXT` — see https://github.com/PSP-Archive/ARK-4).
+- **Custom Firmware:** **ARK-4 / ARK-5** — https://github.com/PSP-Archive/ARK-4
+- **WPA2 Patch Enabled:** Built directly into recent ARK-4 / ARK-5 builds — turn **WPA2** ON in **ARK CFW Settings** (or add `always, wpa2, on` to `SETTINGS.TXT` — see https://github.com/PSP-Archive/ARK-4).
 - **Proven 2.4 GHz Wi-Fi / Router Connectivity:** Your PSP must already connect to a **2.4 GHz** Wi-Fi network (802.11b/g compatible, WPA2-PSK AES) and pass **XMB → Settings → Network Settings → Infrastructure Mode → Test Connection**. *(PSP hardware cannot see 5 GHz Wi-Fi.)*
 
 ---
@@ -232,7 +273,7 @@ When `./setup.sh` finishes, you will have a folder at **`dist/HALO/`** containin
 
 Public servers are discovered automatically via the built-in default directory. Only create `master.txt` if you want to point at a **custom or self-hosted** directory:
 1. Save a single line (`HOST:27450` or `IP:27450`) inside `PSP/GAME/HALO/master.txt` (or pass `--master HOST:27450` to `./setup.sh`).
-2. In the game, go to **Multiplayer → Dedicated Server** and press **Triangle**.
+2. In the game, open **Multiplayer → Server Browser**.
 
 To turn discovery off completely, put `off` in `PSP/GAME/HALO/discovery.txt`.
 
@@ -248,7 +289,7 @@ To turn discovery off completely, put `off` in `PSP/GAME/HALO/discovery.txt`.
 | **"mksfo / pack-pbp not found"** | PSPDEV isn't on your `PATH`. Make sure you installed PSPDEV and added `pspdev/bin` to your `PATH`, then reopen your terminal. |
 | **Permission denied when running `./setup.sh`** | Run `chmod +x setup.sh tools/build-eboot.sh` and try `./setup.sh` again (or run `python3 tools/setup_game.py`). |
 | **Game crashes on startup or runs out of memory** | You need a **PSP-2000/3000/Go** (64 MB RAM). Original PSP-1000 is not supported. On PPSSPP, set **PSP Model** to **PSP-2000/3000**. |
-| **Server browser is empty on a real PSP** | Check that `PSP/GAME/HALO/master.txt` has the right address and that your PSP is connected to a **2.4 GHz** Wi-Fi network (original PSP hardware cannot see 5 GHz Wi-Fi). |
+| **Server browser is empty on a real PSP** | Verify your PSP passes **Network Settings → Infrastructure Mode → Test Connection** on a **2.4 GHz** Wi-Fi network (with ARK-4/ARK-5 WPA2 enabled if needed), check any on-screen error code in [docs/error-codes.md](error-codes.md), and confirm you haven't set an invalid `master.txt` or `discovery.txt`. |
 | **First build feels slow** | Totally normal! The first time Rust compiles everything, it takes a few minutes. Future builds are much faster. |
 
 ---
