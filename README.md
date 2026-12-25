@@ -48,7 +48,7 @@ To keep things 100% legal, **no Halo game files are included**. You supply your 
 > Open **[Releases](https://github.com/halo-handheld/ce-handheld/releases)**, grab the newest Installer zip for your OS from the latest release, and re-run it — it updates `EBOOT.PBP`, `ERROR_CODES.txt`, and `packs/` automatically. Your saves, callsign, armor, stats, and controls stay untouched.
 
 ### What You Need
-- **Console or Emulator:** **PSP-2000, PSP-3000, or PSP Go** (**64 MB RAM required** — original PSP-1000 has 32 MB RAM and will not work), or **PPSSPP** with **Settings → System → PSP Model** set to **PSP-2000/3000**.
+- **Console or Emulator:** **PSP-2000, PSP-3000, or PSP Go** (**64 MB RAM required** — original PSP-1000 will not work), or **PPSSPP** with **Settings → System → PSP Model** set to **PSP-2000/3000**.
 - **Custom Firmware (Real PSP):** **[ARK-4 / ARK-5](https://github.com/PSP-Archive/ARK-4)** recommended *(includes built-in WPA2 support; enable **WPA2** in ARK CFW Settings or add `always, wpa2, on` to `SETTINGS.TXT`)*.
 - **Wi-Fi (Online Multiplayer on Real PSP):** **2.4 GHz** Wi-Fi (802.11b/g compatible, WPA2-PSK AES) passing **XMB → Settings → Network Settings → Infrastructure Mode → Test Connection** *(original PSP hardware cannot see 5 GHz Wi-Fi)*.
 - **Game Data:** Your own legal copy of **original Xbox *Halo: Combat Evolved*** (`.iso` or unpacked `maps/` folder — PC maps will not work).
