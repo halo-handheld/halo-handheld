@@ -55,7 +55,7 @@ To keep things 100% legal, **no Halo game files are included**. You supply your 
 - **Computer:** **Windows**, **Mac (Apple Silicon — M1/M2/M3/M4)**, or **Linux** — **no Rust, Python, WSL2, or `extract-xiso` needed** for the prebuilt Installer.
 
 > [!NOTE]
-> **Campaign is locked during testing — Multiplayer only** in current release builds on `main` *(single-player development continues on the `campaign-dev` branch)*.
+> **Currently on Open Multiplayer Beta only - Campaign still WIP**
 
 ### Easy Setup (GUI Wizard — Recommended)
 
