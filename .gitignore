@@ -39,3 +39,17 @@ deploy/ansible/secrets.yml
 deploy/ansible/host_vars/
 deploy/*.tar
 deploy/*.tar.gz
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*vault_pass*
+credentials.json
+secrets.yml
+inventory.ini
+docs/ci-and-vps-guide.html
+docs/campaign-audit/
