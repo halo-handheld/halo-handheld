@@ -483,7 +483,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
             draw(Text(30, 70, Gold, format_countdown(&mut cdbuf, ar.countdown_secs)));
         } else if warmup {
             let mut wbuf = [0u8; 32];
-            draw(Text(30, 70, Gold, format_warmup_header(&mut wbuf, ar.count, 2)));
+            draw(Text(30, 70, Gold, format_warmup_header(&mut wbuf, ar.count, ar.max_players)));
         } else if ar.in_progress {
             draw(Text(30, 70, Selected, "MATCH IN PROGRESS - PRESS READY"));
         } else if ar.last_winner != u8::MAX {
@@ -519,8 +519,8 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
                 let emb = if is_me { local_emblem } else { 0 };
                 draw(Emblem(34, y + emb_off, emb, prof.ffa_color));
                 draw(Text(45, y, if is_me { Selected } else { Label }, name));
-                let (st, ink) = if warmup && ar.is_ready(row) {
-                    ("WARMUP", Gold)
+                let (st, ink) = if warmup && ar.in_progress && ar.is_ready(row) && !is_me {
+                    ("IN WARMUP", Gold)
                 } else if ar.is_ready(row) {
                     ("READY", Selected)
                 } else if is_me {
@@ -528,7 +528,7 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
                 } else {
                     ("WAITING", Muted)
                 };
-                draw(Text(224, y, ink, st));
+                draw(Text(if st == "IN WARMUP" { 216 } else { 224 }, y, ink, st));
             } else {
                 draw(Text(30, y, Muted, "OPEN SLOT"));
                 draw(Text(224, y, Muted, "--"));
@@ -1556,18 +1556,54 @@ mod arena_tests {
         assert!(!menu.room.as_mut().unwrap().0.take_warmup_request());
 
         // Move back Up -> READY -> press Cross -> WARMUP unlocks and is no longer Muted.
+        // Local player is still in the lobby (not in warmup), so their status must read READY.
         menu.update_lobby(pad(btn::UP));
         menu.update_lobby(pad(0));
         menu.update_lobby(pad(btn::CROSS));
         menu.update_lobby(pad(0));
         assert!(menu.room.as_ref().unwrap().0.is_ready(Seat::Guest));
+        let mut ar_ready = ar;
+        ar_ready.ready_mask = 0b01;
+        menu.room.as_mut().unwrap().0.set_arena_roster(Some(ar_ready));
         let mut warmup_ink_after = None;
+        let mut status_text: Option<&'static str> = None;
         draw_frontend(&menu, |cmd| {
-            if let Draw::Text(310, _, ink, s) = cmd {
-                if s == "WARMUP" { warmup_ink_after = Some(ink); }
+            if let Draw::Text(x, _, ink, s) = cmd {
+                if x == 310 && s == "WARMUP" { warmup_ink_after = Some(ink); }
+                if x == 216 || x == 224 {
+                    match s {
+                        "READY" => status_text = Some("READY"),
+                        "IN WARMUP" => status_text = Some("IN WARMUP"),
+                        "WARMUP" => status_text = Some("WARMUP"),
+                        _ => {}
+                    }
+                }
             }
         });
         assert_eq!(warmup_ink_after, Some(Ink::Label), "WARMUP must unlock once READY");
+        assert_eq!(status_text, Some("READY"), "readied player still in lobby must say READY");
+
+        // When another player is in an active warmup round (in_progress=true), show IN WARMUP.
+        let mut ar_live = ar;
+        ar_live.in_progress = true;
+        ar_live.ready_mask = 0b11;
+        menu.room.as_mut().unwrap().0.set_arena_roster(Some(ar_live));
+        let mut other_status: Option<&'static str> = None;
+        let mut my_status: Option<&'static str> = None;
+        draw_frontend(&menu, |cmd| {
+            if let Draw::Text(x, 86, _, s) = cmd {
+                if x == 216 || x == 224 {
+                    my_status = Some(if s == "IN WARMUP" { "IN WARMUP" } else { "READY" });
+                }
+            }
+            if let Draw::Text(x, 100, _, s) = cmd {
+                if x == 216 || x == 224 {
+                    other_status = Some(if s == "IN WARMUP" { "IN WARMUP" } else { "READY" });
+                }
+            }
+        });
+        assert_eq!(my_status, Some("READY"), "local player in lobby must stay READY");
+        assert_eq!(other_status, Some("IN WARMUP"), "remote player inside active warmup must say IN WARMUP");
 
         // Now Down -> Cross on WARMUP queues the server JoinWarmup request!
         menu.update_lobby(pad(btn::DOWN));
