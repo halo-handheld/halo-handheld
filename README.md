@@ -21,10 +21,10 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 
 ### Multiplayer Highlights
 - **6 Classic Maps:** Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, Wizard, and Damnation
-- **4 Modes + 5 Slayer Variants:** FFA Slayer, Team Slayer, Capture the Flag (retail 1P flag rig), King of the Hill (60s moving hills), plus *Classic, Shotty Snipers, Rockets, Pistols Only,* and *SWAT*
-- **Full Classic Sandbox:** All **8 retail Xbox Halo CE weapons** + all **4 MP vehicles** (8 Blood Gulch spawns: 2× Warthog, 2× Ghost, 2× Banshee, 2× M808B Scorpion)
-- **Dedicated Servers, Warmup, Bots & Ad Hoc:** Up to 6 players online (Warmup Arena, JIP, Quick Join, password-protected private lobbies, death spectating, map voting, live ping, Vote-to-Kick, auto-reconnecting discovery), offline 1v1 Ad Hoc, and Local Practice vs. AI bots
-- **Customization & Chat:** 11 helmets, left/right shoulders, 6 visors, 8 colors, 2 accents, 8 emblems, 4-char Service Tags, live 3D Spartan preview, Career Stats, MVP accolades, 10 medals, and **UTF-8 chat** (14 lobby + 6 in-match presets + custom typing)
+- **4 Modes + 5 Slayer Variants:** FFA Slayer, Team Slayer, Capture the Flag (retail 1P flag rig), King of the Hill
+- **Full Classic Sandbox:** All **8 retail Xbox Halo CE weapons** + all **4 MP vehicles**
+- **Dedicated Servers, Warmup, Bots & Ad Hoc**
+- **Customization & Chat:** Armor customization and server chat.
 
 ---
 
