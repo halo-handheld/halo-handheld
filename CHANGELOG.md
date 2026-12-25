@@ -14,13 +14,34 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ## [Unreleased]
 
 ### New features:
-- Expanded dedicated multiplayer arenas to **8 players (up to 4v4)** with compact 8-row Lobby, Scoreboard, and Post-Game Carnage Report layouts, 4-bit vehicle seat networking (`EMPTY_SEAT = 15`), 1,344 B snapshot MTU cap, and 4v4 Blood Gulch lobbies in both US and EU (`SIMULATION_REVISION = 21`, wire-breaking — requires updating `EBOOT.PBP` and servers together).
 
 ### Improvements:
-- Changed the online lobby Warmup flow to `READY` → `WARMUP`: `WARMUP` now appears as its own row below `READY` (greyed out until you ready up) and pressing `READY` keeps you in the lobby instead of immediately pulling you into Warmup (`Message::JoinWarmup`, kind 19).
-- Made Local Practice and online backfill AI bots much more aggressive against any vehicle (Warthog, Ghost, Scorpion, Banshee) controlling an active King of the Hill / Crazy King hill across all MP maps: lifted Banshee AA and CQB skips, slashed dogpile and per-tick player-shot caps, extended vehicle firing ranges/duty cycles, swapped to Rockets when available, and added ballistic-arc Plasma Grenade sticks with shorter cooldowns (wire-compatible; server-side `--bot-backfill` updates automatically when servers are upgraded).
 
 ### Bug fixes:
+
+---
+
+## [BETA 1.0.0] — 2026-12-25
+*Tag: `beta-v1.0.0` | `SIMULATION_REVISION = 21` (breaking wire/sim cut)*
+
+*First public multiplayer beta release! Thank you to all the alpha testers! Requires updating `EBOOT.PBP` and re-running the installer to refresh `packs/`.*
+
+### New features:
+- Up to 8 Players Online (4v4 Blood Gulch, 3v3/6p elsewhere): 8 dedicated US & EU lobbies (Battle Creek CTF, Blood Gulch Team Slayer, Damnation FFA, Chill Out Team) with Server Browser, Warmup Arena, Quick Join, JIP, bots, ping, and map voting.
+- Modes & Sandbox: CTF, Team Slayer, FFA, and King of the Hill (Shotty Snipers, Rockets, Pistols, SWAT) across 6 maps with all 8 CE weapons, Warthog, Ghost, Banshee, and Scorpion.
+- Customization & Social: 3D Spartan preview (11 helmets, 6 visors, 9 shoulders, 10 chests, 8 emblems, Service Tags, colors), quick chat/typing, Career Stats, medals, and death spectating.
+- Local, Ad Hoc & Hosting: PSP-to-PSP Ad Hoc, offline bot matches, and public or password-protected private servers.
+- Discord: https://discord.pocketce.win/ — Bring your own legal original Xbox Halo CE `.iso`/`.map` (no game assets; Campaign is WIP).
+
+### Improvements:
+- Warmup flow is now `READY` -> `WARMUP`: `WARMUP` sits below `READY` (greyed out until ready) so players stay in the lobby until opting in.
+- Improved bot anti-vehicle combat on King of the Hill objectives (faster targeting, Rockets priority, Plasma sticks).
+- Re-run the latest Installer zip to refresh `EBOOT.PBP`, `ERROR_CODES.txt`, and `packs/` (saves stay untouched).
+
+### Bug fixes:
+- Lobby status badges now show `READY` in the lobby and `IN WARMUP` when inside an active warmup round.
+- Warmup lobby header now shows real server capacity (`1/6`, `1/8`) instead of `1/2`.
+- Fixed 8-player (4v4) lobbies listing in the Server Browser directory.
 
 ---
 
