@@ -11,8 +11,8 @@ ssh_port: 22
 # Leave empty [] to allow TCP 22 in UFW and enforce source IP filtering in Linode Cloud Firewall.
 ssh_allowed_cidrs: []
 
-# Dedicated server UDP firewall range (covers up to 3 lobbies: 27400-27402)
-halo_udp_port_range: "27400:27402"
+# Dedicated server UDP firewall range (covers up to 4 lobbies: 27400-27403)
+halo_udp_port_range: "27400:27403"
 
 # UDP Server Discovery Directory (HDIR v1 on udp/27450)
 halo_directory_enabled: true
@@ -36,7 +36,7 @@ grafana_loki_filter_mode: "stats"
 # ── Host Paths & Build Strategy ──────────────────────────────────────────────
 halo_dir: /opt/halo
 halo_packs_dir: /opt/halo/packs
-halo_server_image: "halo-server:alpha-2.1.1"
+halo_server_image: "halo-server:beta-1.0.0"
 
 # `remote`: streams clean `git archive HEAD` (~2 MB, zero game assets) and builds on the VPS
 #           (requires NO Docker on your Mac!).
@@ -58,12 +58,12 @@ halo_lobbies:
     port: 27400
     map: beavercreek
     rotation: "beavercreek,bloodgulch,hangemhigh,chillout,wizard,damnation"
-    mode: ffa
+    mode: ctf
     max_players: 6
-    score_limit: 15
+    score_limit: 3
     countdown_secs: 5
     bot_backfill: false
-    require_version: "ALPHA:2.1.0"
+    require_version: "BETA:1.0.0"
 
   - name: halo-bloodgulch
     title: "BLOOD GULCH"
@@ -77,18 +77,32 @@ halo_lobbies:
     score_limit: 25
     countdown_secs: 5
     bot_backfill: false
-    require_version: "ALPHA:2.1.0"
+    require_version: "BETA:1.0.0"
 
-  - name: halo-hangemhigh
-    title: "HANG 'EM HIGH"
+  - name: halo-damnation
+    title: "DAMNATION"
     region: "us-east"
     enabled: true
     port: 27402
-    map: hangemhigh
-    rotation: "hangemhigh,chillout,beavercreek,bloodgulch,wizard,damnation"
+    map: damnation
+    rotation: "damnation,hangemhigh,beavercreek,bloodgulch,chillout,wizard"
     mode: ffa
     max_players: 6
     score_limit: 15
     countdown_secs: 5
     bot_backfill: false
-    require_version: "ALPHA:2.1.0"
+    require_version: "BETA:1.0.0"
+
+  - name: halo-chillout
+    title: "CHILL OUT"
+    region: "us-east"
+    enabled: true
+    port: 27403
+    map: chillout
+    rotation: "chillout,beavercreek,bloodgulch,hangemhigh,wizard,damnation"
+    mode: team
+    max_players: 6
+    score_limit: 25
+    countdown_secs: 5
+    bot_backfill: false
+    require_version: "BETA:1.0.0"

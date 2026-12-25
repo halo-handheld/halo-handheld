@@ -2041,7 +2041,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=6, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --no-warmup, --friendly-fire, --no-friendly-fire, --require-version ALPHA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery (skip public --master registration; LAN/direct Ping replies stay on)",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=8, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --no-warmup, --friendly-fire, --no-friendly-fire, --require-version BETA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery (skip public --master registration; LAN/direct Ping replies stay on)",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
