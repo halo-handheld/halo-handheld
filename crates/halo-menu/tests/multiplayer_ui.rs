@@ -628,12 +628,12 @@ fn warmup_lobby_layout_480x272_no_clipping_and_labels() {
     m.lobby_mut().unwrap().set_arena_roster(Some(ar));
     tap(&mut m, 0);
 
-    // Solo warmup: `[ n/2 PLAYERS ]` headline, per-seat WARMUP status, JOIN/WARMUP ready row.
+    // Solo warmup lobby: `[ n/max PLAYERS ]` headline, READY status (not yet in warmup), READY button visible.
     let t = assert_text_fits(&m, Some(true));
-    for want in ["WARMUP  [ 1/2 PLAYERS ]", "WARMUP", "WARMUP: NOT SCORED, 2+ START MATCH"] {
+    for want in ["WARMUP  [ 1/8 PLAYERS ]", "READY", "WARMUP: NOT SCORED, 2+ START MATCH"] {
         assert!(t.iter().any(|s| s == want), "missing {want:?} in {t:?}");
     }
-    assert!(!t.iter().any(|s| s == "READY" || s == "UNREADY"), "Ready button must be hidden: {t:?}");
+    assert!(!t.iter().any(|s| s == "IN WARMUP"), "lobby player must not show IN WARMUP before entering: {t:?}");
 
     // Two humans + live countdown keeps the warmup footer and fits.
     ar.count = 2;
