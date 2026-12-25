@@ -17,6 +17,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 - Expanded dedicated multiplayer arenas to **8 players (up to 4v4)** with compact 8-row Lobby, Scoreboard, and Post-Game Carnage Report layouts, 4-bit vehicle seat networking (`EMPTY_SEAT = 15`), 1,344 B snapshot MTU cap, and 4v4 Blood Gulch lobbies in both US and EU (`SIMULATION_REVISION = 21`, wire-breaking — requires updating `EBOOT.PBP` and servers together).
 
 ### Improvements:
+- Changed the online lobby Warmup flow to `READY` → `WARMUP`: `WARMUP` now appears as its own row below `READY` (greyed out until you ready up) and pressing `READY` keeps you in the lobby instead of immediately pulling you into Warmup (`Message::JoinWarmup`, kind 19).
 - Made Local Practice and online backfill AI bots much more aggressive against any vehicle (Warthog, Ghost, Scorpion, Banshee) controlling an active King of the Hill / Crazy King hill across all MP maps: lifted Banshee AA and CQB skips, slashed dogpile and per-tick player-shot caps, extended vehicle firing ranges/duty cycles, swapped to Rockets when available, and added ballistic-arc Plasma Grenade sticks with shorter cooldowns (wire-compatible; server-side `--bot-backfill` updates automatically when servers are upgraded).
 
 ### Bug fixes:

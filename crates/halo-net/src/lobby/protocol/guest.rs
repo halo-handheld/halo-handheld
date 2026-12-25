@@ -135,6 +135,9 @@ impl<A: Copy + Eq> Guest<A> {
                 if let Some(seat) = room.take_kick_request() {
                     return Some(self.send(now, Message::VoteKick(seat)));
                 }
+                if room.take_warmup_request() {
+                    return Some(self.send(now, Message::JoinWarmup));
+                }
                 if let Some(chat) = room.take_chat_request() {
                     return Some(self.send(now, Message::SendChat(chat)));
                 }

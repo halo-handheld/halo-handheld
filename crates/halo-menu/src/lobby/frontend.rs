@@ -50,6 +50,10 @@ impl MenuState {
                 self.set_status("KICK VOTE SENT");
                 MenuSfx::Forward
             }
+            Effect::WarmupJoined => {
+                self.set_status("ENTERING WARMUP...");
+                MenuSfx::Forward
+            }
             Effect::OpenTypeChat => {
                 self.request_text(crate::TextField::LobbyChat);
                 return;

@@ -19,7 +19,7 @@ pub enum Page {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    Ready, Team, Vote, Chat, Kick, Bots, Rules, Start, Leave,
+    Ready, Warmup, Team, Vote, Chat, Kick, Bots, Rules, Start, Leave,
     Map, Mode, Variant, Score, FriendlyFire, Count, Difficulty, Apply, Back, Stay,
 }
 
@@ -32,6 +32,7 @@ pub enum Effect {
     DraftChanged,
     RulesChanged,
     Ready(bool),
+    WarmupJoined,
     TeamSwitched,
     VoteCast,
     KickVoted,
@@ -58,6 +59,7 @@ pub struct Controller {
     network: Option<Manifest>,
     playable: bool,
     arena_mode: bool,
+    warmup_open: bool,
     team_switch: bool,
     vote_open: bool,
     vote_cursor: usize,
@@ -76,6 +78,7 @@ impl Controller {
             draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX,
             last_missing_map: None, network: None, playable: false,
             arena_mode: false,
+            warmup_open: false,
             team_switch: false,
             vote_open: false,
             vote_cursor: 0,
@@ -132,20 +135,28 @@ impl Controller {
     pub fn rows(&self) -> &'static [Row] {
         use Row::*;
         match self.page {
-            Page::Room => match (self.seat, self.arena_mode, self.team_switch, self.vote_open, self.kick_open) {
-                (Seat::Host, _, _, _, _) => &[Ready, Bots, Rules, Start, Leave],
-                (Seat::Guest, true, true, true, true) => &[Ready, Team, Vote, Chat, Kick, Leave],
-                (Seat::Guest, true, true, true, false) => &[Ready, Team, Vote, Chat, Leave],
-                (Seat::Guest, true, true, false, true) => &[Ready, Team, Chat, Kick, Leave],
-                (Seat::Guest, true, true, false, false) => &[Ready, Team, Chat, Leave],
-                (Seat::Guest, true, false, true, true) => &[Ready, Vote, Chat, Kick, Leave],
-                (Seat::Guest, true, false, true, false) => &[Ready, Vote, Chat, Leave],
-                (Seat::Guest, true, false, false, true) => &[Ready, Chat, Kick, Leave],
-                (Seat::Guest, true, false, false, false) => &[Ready, Chat, Leave],
-                (Seat::Guest, false, true, true, _) => &[Ready, Team, Vote, Rules, Leave],
-                (Seat::Guest, false, true, false, _) => &[Ready, Team, Rules, Leave],
-                (Seat::Guest, false, false, true, _) => &[Ready, Vote, Rules, Leave],
-                (Seat::Guest, false, false, false, _) => &[Ready, Rules, Leave],
+            Page::Room => match (self.seat, self.arena_mode, self.warmup_open, self.team_switch, self.vote_open, self.kick_open) {
+                (Seat::Host, _, _, _, _, _) => &[Ready, Bots, Rules, Start, Leave],
+                (Seat::Guest, true, true, true, true, true) => &[Ready, Warmup, Team, Vote, Chat, Kick, Leave],
+                (Seat::Guest, true, true, true, true, false) => &[Ready, Warmup, Team, Vote, Chat, Leave],
+                (Seat::Guest, true, true, true, false, true) => &[Ready, Warmup, Team, Chat, Kick, Leave],
+                (Seat::Guest, true, true, true, false, false) => &[Ready, Warmup, Team, Chat, Leave],
+                (Seat::Guest, true, true, false, true, true) => &[Ready, Warmup, Vote, Chat, Kick, Leave],
+                (Seat::Guest, true, true, false, true, false) => &[Ready, Warmup, Vote, Chat, Leave],
+                (Seat::Guest, true, true, false, false, true) => &[Ready, Warmup, Chat, Kick, Leave],
+                (Seat::Guest, true, true, false, false, false) => &[Ready, Warmup, Chat, Leave],
+                (Seat::Guest, true, false, true, true, true) => &[Ready, Team, Vote, Chat, Kick, Leave],
+                (Seat::Guest, true, false, true, true, false) => &[Ready, Team, Vote, Chat, Leave],
+                (Seat::Guest, true, false, true, false, true) => &[Ready, Team, Chat, Kick, Leave],
+                (Seat::Guest, true, false, true, false, false) => &[Ready, Team, Chat, Leave],
+                (Seat::Guest, true, false, false, true, true) => &[Ready, Vote, Chat, Kick, Leave],
+                (Seat::Guest, true, false, false, true, false) => &[Ready, Vote, Chat, Leave],
+                (Seat::Guest, true, false, false, false, true) => &[Ready, Chat, Kick, Leave],
+                (Seat::Guest, true, false, false, false, false) => &[Ready, Chat, Leave],
+                (Seat::Guest, false, _, true, true, _) => &[Ready, Team, Vote, Rules, Leave],
+                (Seat::Guest, false, _, true, false, _) => &[Ready, Team, Rules, Leave],
+                (Seat::Guest, false, _, false, true, _) => &[Ready, Vote, Rules, Leave],
+                (Seat::Guest, false, _, false, false, _) => &[Ready, Rules, Leave],
             },
             Page::ConfirmLeave => &[Stay, Leave],
             Page::Carnage | Page::Chat | Page::Kick => &[Back],
@@ -199,6 +210,8 @@ impl Controller {
     /// Leave. R is deliberately not a confirmation in the network lobby.
     pub fn update(&mut self, room: &mut Lobby, input: InputTick) -> Effect {
         let is_arena = room.arena_roster().is_some();
+        let warmup_active = self.seat == Seat::Guest
+            && room.arena_roster().is_some_and(|ar| ar.warmup);
         let can_switch = self.seat == Seat::Guest
             && room.rules().mode.is_team()
             && room.arena_roster().is_some_and(|ar| !ar.in_progress);
@@ -207,12 +220,14 @@ impl Controller {
         let kick_active = self.seat == Seat::Guest
             && room.arena_roster().is_some_and(|ar| ar.count >= 3 && !ar.in_progress);
         if self.arena_mode != is_arena
+            || self.warmup_open != warmup_active
             || self.team_switch != can_switch
             || self.vote_open != vote_active
             || self.kick_open != kick_active
         {
             let prev_focus = self.focused();
             self.arena_mode = is_arena;
+            self.warmup_open = warmup_active;
             self.team_switch = can_switch;
             self.vote_open = vote_active;
             self.kick_open = kick_active;
@@ -390,6 +405,14 @@ impl Controller {
                 match room.set_ready(self.seat, room.revision(), value) {
                     Ok(()) => Effect::Ready(value),
                     Err(reason) => Effect::Blocked(reason),
+                }
+            }
+            Row::Warmup if cross => {
+                if room.is_ready(self.seat) && self.warmup_open {
+                    room.request_warmup();
+                    Effect::WarmupJoined
+                } else {
+                    Effect::Blocked(Block::NotReady)
                 }
             }
             Row::Team if self.team_switch => {

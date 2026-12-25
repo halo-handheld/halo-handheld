@@ -48,12 +48,6 @@ pub fn roster_warmup(ar: &ArenaRoster) -> bool {
     ar.warmup
 }
 
-/// Warmup joiners are auto-READY by the server; trust the roster mask first.
-fn warmup_local_ready(room: &Lobby, c: &Controller) -> bool {
-    room.arena_roster()
-        .map_or_else(|| room.is_ready(c.seat()), |ar| ar.is_ready(ar.local_seat as usize))
-}
-
 /// Warmup headline for the lobby roster panel (`<= 30` chars so it never clips
 /// the 290px roster panel with either the fallback or retail font).
 pub fn format_warmup_header(buf: &mut [u8; 32], count: u8, needed: u8) -> &str {
@@ -589,15 +583,19 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
     let playable = net.is_some_and(|n| n.playable);
     draw(Panel(295, 66, 460, 176));
     let rows = c.rows();
-    let row_step: i16 = if rows.len() >= 6 { 17 } else { 20 };
-    let row_top: i16 = if rows.len() >= 6 { 70 } else { 72 };
+    let (row_top, row_step, focus_bot): (i16, i16, i16) = if rows.len() >= 7 {
+        (69, 15, 13)
+    } else if rows.len() >= 6 {
+        (70, 17, 16)
+    } else {
+        (72, 20, 16)
+    };
     for (i, row) in rows.iter().copied().enumerate() {
         let y = row_top + i as i16 * row_step;
         let label = match row {
-            Row::Ready if warmup && warmup_local_ready(room, c) => "WARMUP",
-            Row::Ready if warmup => "JOIN WARMUP",
             Row::Ready if room.is_ready(c.seat()) => "UNREADY",
             Row::Ready => "READY",
+            Row::Warmup => "WARMUP",
             Row::Team => {
                 let my_team = room
                     .arena_roster()
@@ -642,10 +640,10 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
         let disabled = (row == Row::Start && ((net.is_some() && !playable) || room.can_start(c.seat()).is_err()))
             || (row == Row::Bots && c.limits().is_some_and(|m| !m.capabilities.bots))
             || (row == Row::Ready && !room.has_guest())
-            || (row == Row::Ready && warmup && warmup_local_ready(room, c));
+            || (row == Row::Warmup && (!room.is_ready(c.seat()) || !warmup));
         let color = if c.focused() == row {
-            draw(Focus(301, y - 2, 454, y + 16));
-            Selected
+            draw(Focus(301, y - 2, 454, y + focus_bot));
+            if disabled { Muted } else { Selected }
         } else if disabled { Muted } else { Label };
         draw(Text(310, y, color, label));
     }
@@ -1507,5 +1505,74 @@ mod arena_tests {
         });
         assert_eq!(seen_carnage_players, 8, "all 8 players must render in carnage report");
         assert!(max_carnage_focus_bot <= 210, "8th carnage focus bottom={max_carnage_focus_bot} overflows panel 212");
+    }
+
+    #[test]
+    fn ready_then_warmup_keeps_both_rows_and_greys_out_warmup_until_ready() {
+        use halo_sim::controls::btn;
+        use pack_format::InputTick;
+        let pad = |buttons| InputTick { buttons, lx: 128, ly: 128, _pad: [0; 2] };
+
+        let mut menu = MenuState::new(MenuScreen::AdHocLobby, 0xFFFF, false);
+        let mut disp = Display::new(Seat::Guest, true);
+        disp.dedicated = true;
+        disp.page = NetPage::Room;
+        menu.network = Some(disp);
+
+        let mut ar = ArenaRoster::EMPTY;
+        ar.count = 2;
+        ar.max_players = 6;
+        ar.local_seat = 0;
+        ar.warmup = true;
+        let mut room = Lobby::new();
+        room.set_guest_present(true);
+        room.set_arena_roster(Some(ar));
+        let c = Controller::new(Seat::Guest, pad(0));
+        menu.room = Some((room, c));
+
+        // Initial tick updates controller flags (`warmup_open = true`).
+        menu.update_lobby(pad(0));
+        let rows = menu.room.as_ref().unwrap().1.rows();
+        assert_eq!(rows[0], Row::Ready);
+        assert_eq!(rows[1], Row::Warmup);
+
+        // Before READY: READY is shown (never replaced by JOIN WARMUP), WARMUP is Muted.
+        let mut saw_ready = false;
+        let mut warmup_ink = None;
+        draw_frontend(&menu, |cmd| {
+            if let Draw::Text(310, _, ink, s) = cmd {
+                if s == "READY" { saw_ready = true; }
+                if s == "WARMUP" { warmup_ink = Some(ink); }
+            }
+        });
+        assert!(saw_ready, "READY row must remain visible");
+        assert_eq!(warmup_ink, Some(Ink::Muted), "WARMUP must be greyed out before READY");
+
+        // Pressing Down -> Cross on WARMUP while unready does NOT queue JoinWarmup.
+        menu.update_lobby(pad(btn::DOWN));
+        menu.update_lobby(pad(0));
+        menu.update_lobby(pad(btn::CROSS));
+        menu.update_lobby(pad(0));
+        assert!(!menu.room.as_mut().unwrap().0.take_warmup_request());
+
+        // Move back Up -> READY -> press Cross -> WARMUP unlocks and is no longer Muted.
+        menu.update_lobby(pad(btn::UP));
+        menu.update_lobby(pad(0));
+        menu.update_lobby(pad(btn::CROSS));
+        menu.update_lobby(pad(0));
+        assert!(menu.room.as_ref().unwrap().0.is_ready(Seat::Guest));
+        let mut warmup_ink_after = None;
+        draw_frontend(&menu, |cmd| {
+            if let Draw::Text(310, _, ink, s) = cmd {
+                if s == "WARMUP" { warmup_ink_after = Some(ink); }
+            }
+        });
+        assert_eq!(warmup_ink_after, Some(Ink::Label), "WARMUP must unlock once READY");
+
+        // Now Down -> Cross on WARMUP queues the server JoinWarmup request!
+        menu.update_lobby(pad(btn::DOWN));
+        menu.update_lobby(pad(0));
+        menu.update_lobby(pad(btn::CROSS));
+        assert!(menu.room.as_mut().unwrap().0.take_warmup_request());
     }
 }

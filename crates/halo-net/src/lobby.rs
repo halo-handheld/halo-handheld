@@ -472,6 +472,7 @@ pub struct Lobby {
     vote_request: Option<u8>,
     team_request: Option<u8>,
     kick_request: Option<u8>,
+    warmup_request: bool,
     chat_log: [Option<LobbyChat>; LOBBY_CHAT_HISTORY],
     chat_request: Option<ChatText>,
     loading: bool,
@@ -496,6 +497,7 @@ impl Lobby {
             vote_request: None,
             team_request: None,
             kick_request: None,
+            warmup_request: false,
             chat_log: [None; LOBBY_CHAT_HISTORY],
             chat_request: None,
             loading: false, barrier: None, failure: None, result: None,
@@ -549,6 +551,14 @@ impl Lobby {
     }
     pub fn take_kick_request(&mut self) -> Option<u8> {
         self.kick_request.take()
+    }
+    pub fn request_warmup(&mut self) {
+        if !self.loading && self.ready[Seat::Guest as usize] {
+            self.warmup_request = true;
+        }
+    }
+    pub fn take_warmup_request(&mut self) -> bool {
+        core::mem::take(&mut self.warmup_request)
     }
     pub fn chat_log(&self) -> &[Option<LobbyChat>; LOBBY_CHAT_HISTORY] {
         &self.chat_log

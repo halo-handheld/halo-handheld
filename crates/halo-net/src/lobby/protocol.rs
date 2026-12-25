@@ -128,6 +128,8 @@ pub enum Message {
     Chat(LobbyChat),
     /// Guest-to-server vote-to-kick request for roster seat `0..MAX_ARENA_PLAYERS`.
     VoteKick(u8),
+    /// Guest-to-server opt-in request to enter the Warmup Arena (only valid after readying up).
+    JoinWarmup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +348,7 @@ impl Packet {
                 data[0] = seat;
                 (18, 1)
             }
+            Message::JoinWarmup => (19, 0),
         };
         out[..4].copy_from_slice(MAGIC);
         out[4] = VERSION;
@@ -528,6 +531,7 @@ impl Packet {
             }
             (18, 1) if (data[0] as usize) < MAX_ARENA_PLAYERS => Message::VoteKick(data[0]),
             (18, 1) => return Err(Error::Fields),
+            (19, 0) => Message::JoinWarmup,
             (1..=18, _) => return Err(Error::Length),
             _ => return Err(Error::Kind),
         };

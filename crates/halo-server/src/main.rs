@@ -150,6 +150,7 @@ struct Client {
     // accepted identity until this client slot is actually released.
     joined: Option<PlayerProfile>,
     team: u8,
+    wants_warmup: bool,
 }
 fn send(socket: &UdpSocket, to: SocketAddr, msg: ServerMsg<'_>) {
     let mut buf = [0; MAX_FRAME];
@@ -526,6 +527,7 @@ impl Arena {
         self.round_seats = [None; MAX_PLAYERS];
         self.roster_resends = [0; MAX_PLAYERS];
         for c in self.clients[..self.max_players].iter_mut().flatten() {
+            c.wants_warmup = false;
             c.lobby.cancel_load(c.lobby.revision());
             for seat in [Seat::Host, Seat::Guest] {
                 let _ = c.lobby.set_ready(seat, c.lobby.revision(), false);
@@ -774,6 +776,7 @@ impl Arena {
                 last_chat_ms: now.wrapping_sub(CHAT_COOLDOWN_MS),
                 joined: None,
                 team: 0,
+                wants_warmup: false,
             });
             println!("Reserved seat {}/{}", i + 1, self.max_players);
         }
@@ -1191,7 +1194,13 @@ impl Arena {
                             let req_team = c.lobby.take_team_request();
                             let req_vote = c.lobby.take_vote_request();
                             let req_kick = c.lobby.take_kick_request();
+                            let req_warmup = c.lobby.take_warmup_request();
                             let req_chat = c.lobby.take_chat_request();
+                            if !c.lobby.is_ready(Seat::Guest) {
+                                c.wants_warmup = false;
+                            } else if req_warmup && self.warmup_enabled {
+                                c.wants_warmup = true;
+                            }
                             if c.lobby.has_guest() {
                                 c.last = now;
                                 if just_joined {
@@ -1477,6 +1486,7 @@ impl Arena {
         if !in_game && !self.loading {
             let mut joined_count = 0usize;
             let mut ready_count = 0usize;
+            let mut warmup_req_count = 0usize;
             let mut all_ready = true;
             let mut any_connecting = false;
             for entry in &self.clients[..self.max_players] {
@@ -1493,17 +1503,17 @@ impl Arena {
                 joined_count += 1;
                 if c.lobby.is_ready(Seat::Guest) {
                     ready_count += 1;
+                    if c.wants_warmup {
+                        warmup_req_count += 1;
+                    }
                 } else {
                     all_ready = false;
                 }
             }
-            if self.warmup_enabled {
-                // Warmup Arena: no lobby countdown. The first ready human loads straight into an
-                // unscored, always-joinable Warmup round (the map vote still gets its 15 s first).
-                if ready_count >= 1 && self.vote.is_none() {
-                    launch_now = true;
-                    warmup_launch = true;
-                }
+            if self.warmup_enabled && warmup_req_count >= 1 && self.vote.is_none() {
+                // Opt-in Warmup Arena: only load once a player explicitly presses READY -> WARMUP.
+                launch_now = true;
+                warmup_launch = true;
             } else if joined_count >= 2 && !any_connecting && self.lobby_teams_balanced() {
                 if all_ready && ready_count == joined_count && self.vote.is_none() {
                     if self.countdown_ms == 0 {
@@ -1663,10 +1673,9 @@ impl Arena {
                     continue;
                 }
                 if !c.lobby.loading() {
-                    // Never auto-ready joiners: wait until they explicitly click JOIN WARMUP / READY.
-                    // During the Live 3-2-1 countdown latecomers are queued: they preload and
-                    // enter the moment the countdown ends.
-                    if c.lobby.is_ready(Seat::Guest) && (g.accepts_jip() || g.joins_queued()) {
+                    // Wait until joiner clicks READY (and WARMUP when entering a Warmup round).
+                    let warmup_ok = !g.is_warmup() || c.wants_warmup;
+                    if c.lobby.is_ready(Seat::Guest) && warmup_ok && (g.accepts_jip() || g.joins_queued()) {
                         let _ = c.lobby.set_ready(Seat::Host, c.lobby.revision(), true);
                         if c.admission.begin_load(&mut c.lobby, now).is_ok() {
                             if let Ok(Some((_, pkt))) = c.admission.poll(&mut c.lobby, now) {
@@ -1754,12 +1763,17 @@ impl Arena {
         }
 
         if !self.loading && launch_now && warmup_launch {
-            // Warmup launch: every ready, joined, idle client loads together (1..=max_players).
+            // Warmup launch: only clients that explicitly pressed READY -> WARMUP load into Warmup.
             let mut active = [None; MAX_PLAYERS];
             let mut count = 0usize;
             for (slot, entry) in self.clients[..self.max_players].iter_mut().enumerate() {
                 let Some(c) = entry else { continue };
-                if c.joined.is_none() || !c.lobby.has_guest() || c.lobby.loading() || !c.lobby.is_ready(Seat::Guest) {
+                if c.joined.is_none()
+                    || !c.lobby.has_guest()
+                    || c.lobby.loading()
+                    || !c.lobby.is_ready(Seat::Guest)
+                    || !c.wants_warmup
+                {
                     continue;
                 }
                 let rev = c.lobby.revision();
@@ -3702,7 +3716,13 @@ mod tests {
             let a = admit(&mut s, 11, "127.0.0.1:33101".parse().unwrap(), true);
             admit(&mut s, 12, "127.0.0.1:33102".parse().unwrap(), false);
             assert!(s.poll(3, None).is_none());
-            assert!(s.loading && s.loading_warmup, "a single ready human starts the warmup load");
+            assert!(!s.loading, "READY alone must NOT force a player into Warmup");
+            // Explicit opt-in: after READY, player selects WARMUP (Message::JoinWarmup).
+            submit(s.clients[0].as_mut().unwrap(), 4, 3, a, protocol::Message::JoinWarmup);
+            s.clients[0].as_mut().unwrap().wants_warmup =
+                s.clients[0].as_mut().unwrap().lobby.take_warmup_request();
+            assert!(s.poll(4, None).is_none());
+            assert!(s.loading && s.loading_warmup, "READY -> WARMUP starts the warmup load");
             assert_eq!(s.loading_count, 1);
             assert_eq!(s.loading_slots[0], Some(0));
             assert!(s.clients[0].as_ref().unwrap().lobby.loading());
@@ -3711,7 +3731,7 @@ mod tests {
             let progress = |s: &mut Arena, seq: u32, now: u32, stage: LoadStage| {
                 let t = get(s).ticket;
                 submit(
-                    s.clients[0].as_mut().unwrap(), seq, now, a,
+                    s.clients[0].as_mut().unwrap(), seq + 1, now, a,
                     Progress { round: t.round, digest: t.digest, stage },
                 );
             };
