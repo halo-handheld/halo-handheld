@@ -52,7 +52,7 @@ local_packs_dir: "{{ lookup('env', 'HOME') }}/.config/ppsspp/PSP/GAME/HALO/packs
 # `title` must be 1-16 printable ASCII chars (shown in the PSP Server Browser).
 halo_lobbies:
   - name: halo-beavercreek
-    title: "BATTLE CREEK"
+    title: "CTF 3V3"
     region: "us-east"
     enabled: true
     port: 27400
@@ -66,7 +66,7 @@ halo_lobbies:
     require_version: "BETA:1.0.0"
 
   - name: halo-bloodgulch
-    title: "BLOOD GULCH"
+    title: "TEAM SLAYER 4V4"
     region: "us-east"
     enabled: true
     port: 27401
@@ -80,7 +80,7 @@ halo_lobbies:
     require_version: "BETA:1.0.0"
 
   - name: halo-damnation
-    title: "DAMNATION"
+    title: "FFA SLAYER"
     region: "us-east"
     enabled: true
     port: 27402
@@ -94,7 +94,7 @@ halo_lobbies:
     require_version: "BETA:1.0.0"
 
   - name: halo-chillout
-    title: "CHILL OUT"
+    title: "TEAM SLAYER 3V3"
     region: "us-east"
     enabled: true
     port: 27403
