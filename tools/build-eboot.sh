@@ -44,8 +44,8 @@ PIC1="$ROOT/crates/halo-psp/assets/PIC1.PNG"
 
 if [[ -f "$PRX" ]]; then
   DISC_VER="$(python3 -c '
-import re, pathlib
-text = pathlib.Path("crates/halo-net/src/lobby/content.rs").read_text(encoding="utf-8")
+import re, pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 m = re.search(r"pub const GAME_VERSION:\s*GameVersion\s*=\s*GameVersion\s*\{([^}]+)\}", text)
 assert m, "GAME_VERSION not found"
 body = m.group(1)
@@ -53,7 +53,7 @@ major = int(re.search(r"major:\s*(\d+)", body).group(1))
 minor = int(re.search(r"minor:\s*(\d+)", body).group(1))
 patch = int(re.search(r"patch:\s*(\d+)", body).group(1))
 print(f"{major}.{minor}{patch}")
-')"
+' "$ROOT/crates/halo-net/src/lobby/content.rs")"
   # Match adhocctl product + stamped DISC_VERSION on every build so XMB Game Info matches GAME_VERSION.
   mksfo --bare -s TITLE="Halo Handheld" -s DISC_ID=HBMP00001 -s CATEGORY=MG \
     -s DISC_VERSION="$DISC_VER" -s PSP_SYSTEM_VER=1.00 -d BOOTABLE=1 -d PARENTAL_LEVEL=1 \

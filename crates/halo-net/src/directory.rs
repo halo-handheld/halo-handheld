@@ -177,7 +177,7 @@ impl Info {
             || !b[..16].iter().all(|c| (32..=126).contains(c))
             || b[..16].iter().all(|&c| c == 32)
             || (b[16] & 0x7F) as usize >= REGIONS.len()
-            || !(2..=6).contains(&b[19])
+            || !(2..=crate::lobby::MAX_ARENA_PLAYERS as u8).contains(&b[19])
             || b[18] > b[19]
         {
             return None;
@@ -362,7 +362,7 @@ mod tests {
             region: 0,
             map: Map::BloodGulch,
             players: 2,
-            capacity: 6,
+            capacity: 8,
             mode: pack_format::campaign::MpMode::TeamSlayer,
             variant: MpVariant::Classic,
             playing: true,
