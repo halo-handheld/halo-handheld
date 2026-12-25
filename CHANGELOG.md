@@ -12,22 +12,31 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
-*No `SIMULATION_REVISION` / wire change (still 20); input defaults, host-side AI, server and PSP robustness only.*
+
+### Bug fixes:
 
 ### New features:
 
 ### Improvements:
-- Default controls are now **Stick Moves** with D-Pad Down = Jump and D-Pad Up = Crouch (older saved Jump bindings migrate to D-Pad Down).
-- Bots now find their way to every high ledge, ramp and teleporter on Blood Gulch, Battle Creek, Hang 'Em High and Chill Out instead of walking into walls or off ledges; a new automated route audit covers all five maps (and every ladder on Battle Creek and Wizard).
-- `tools/dev.py build` now checks the `halo-psp.prx` RAM footprint (<= 4 MiB) separately from the `EBOOT.PBP` storage size (<= 5 MiB).
-- `halo-server` lobby/loading paths no longer `unwrap()` client slots, so a stale slot can't panic a 24/7 server; dead-code warnings removed.
+
+---
+
+## [ALPHA 2.1.1] — 2026-12-24
+*Tag: `alpha-v2.1.1` | `SIMULATION_REVISION = 20` (wire-compatible)*
+
+*Wire-compatible with ALPHA 2.1.0.*
+
+### New features:
+
+### Improvements:
+- Changed the default controls to Analog Stick Move with D-Pad Down to Jump and D-Pad Up to Crouch (saved controls migrate smoothly).
+- Improved bot pathfinding across Blood Gulch, Battle Creek, Hang 'Em High, and Chill Out so bots reach high ledges, ramps, and teleporters reliably without getting stuck.
+- Hardened both the PSP game and dedicated servers against rare edge-case crashes during loading and lobby transitions.
 
 ### Bug fixes:
-- `halo-server --no-discovery` no longer drops direct LAN / favorite `Ping` probes; it now only skips public `--master` registration.
-- Fixed XMB `DISC_VERSION` stamping (`2.1.0` now shows `2.10`, not `2.01`) in `tools/build-eboot.sh`.
-- PSP: replaced 6 runtime `unwrap()`s with graceful guards (an unexpected state now fails the load cleanly instead of aborting the game) and declared the `trailer-cam` feature.
-- Fixed mid-match (JIP) lobby rosters hiding other waiting joiners (each joiner previously saw only active players + themselves) and defaulting all waiting joiners to Red team instead of balanced alternating Red/Blue teams (`halo-server`).
-
+- Fixed mid-match lobbies hiding other waiting players and assigning everyone to Red team instead of balanced Red and Blue teams.
+- Fixed LAN and favorite server pings not responding when public directory listing is turned off on self-hosted servers.
+- Fixed the version number shown on the PSP home screen info menu.
 ---
 
 ## [ALPHA 2.1.0] — 2026-12-24
