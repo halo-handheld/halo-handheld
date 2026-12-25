@@ -44,10 +44,10 @@ pub struct GameVersion {
 
 /// Current stamped game version. Bump via `tools/bump_version.py` on each release cut.
 pub const GAME_VERSION: GameVersion = GameVersion {
-    phase: ReleasePhase::Alpha,
-    major: 2,
-    minor: 1,
-    patch: 1,
+    phase: ReleasePhase::Beta,
+    major: 1,
+    minor: 0,
+    patch: 0,
 };
 
 /// Minimum game version compatible with the current `SIMULATION_REVISION`.
