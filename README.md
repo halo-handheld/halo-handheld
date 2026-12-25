@@ -2,13 +2,20 @@
 
 A native Rust game engine and dedicated multiplayer server targeting the Sony PlayStation Portable (PSP-2000/3000/Go, 64 MB RAM mode), written from scratch to run **Halo: Combat Evolved** map data natively on PSP hardware.
 
-| Server Lobby & Chat | Player Profile (11 Helmets) | Chill Out — M90 Shotgun |
-| :---: | :---: | :---: |
-| ![Server Lobby & Chat](docs/screenshots/server_lobby.png) | ![Player Profile](docs/screenshots/player_profile.png) | ![Chill Out — M90 Shotgun](docs/screenshots/chillout_shotgun.png) |
+**[Download Latest Release](https://github.com/halo-handheld/halo-handheld/releases/latest)** · **[Join the Discord](https://discord.pocketce.win/)** · **[Host a Server](docs/dedicated-server.md)** · **[License (AGPL-3.0-only)](LICENSE)** · **[Security](SECURITY.md)**
 
-| Chill Out — Active Camo | Blood Gulch (MP & Vehicles) | Battle Creek (MP) |
-| :---: | :---: | :---: |
-| ![Chill Out — Active Camo](docs/screenshots/chillout_camo.png) | ![Blood Gulch](docs/screenshots/bloodgulch.png) | ![Battle Creek](docs/screenshots/battlecreek.png) |
+<table align="center">
+  <tr>
+    <td><img src="docs/screenshots/server_lobby.png" alt="Server Lobby & Chat" /></td>
+    <td><img src="docs/screenshots/player_profile.png" alt="Player Profile" /></td>
+    <td><img src="docs/screenshots/chillout_shotgun.png" alt="Chill Out — M90 Shotgun" /></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/chillout_camo.png" alt="Chill Out — Active Camo" /></td>
+    <td><img src="docs/screenshots/bloodgulch.png" alt="Blood Gulch" /></td>
+    <td><img src="docs/screenshots/battlecreek.png" alt="Battle Creek" /></td>
+  </tr>
+</table>
 
 *Native 480×272 PSP captures running on user-supplied original Xbox Halo CE map data. Single-player campaign is currently locked during multiplayer testing ([The Silent Cartographer dev screenshot](docs/screenshots/silent_cartographer.png); active development continues on the `campaign-dev` branch).*
 
@@ -28,7 +35,7 @@ A native Rust game engine and dedicated multiplayer server targeting the Sony Pl
 - **No copyrighted assets are included or distributed.** Retail `.map` files, cooked `.hpak` packs, textures, 3D models, animations, scripts, audio, music, fonts, and game data are strictly excluded from version control and releases.
 - **Bring Your Own Legal Copy:** To keep things 100% legal, you must supply your own legally obtained copy of **original Xbox *Halo: Combat Evolved*** (`.iso` or version 5 `.map` files — PC / Gearbox maps will **not** work) and convert the assets locally using the bundled Setup Wizard / `halo-cook` tool.
 - **No Affiliation / Trademark Notice:** This is an independent, non-commercial fan engineering project. It is **not** affiliated with, endorsed by, or sponsored by Microsoft Corporation, Xbox Game Studios, 343 Industries / Halo Studios, or Bungie, Inc. *Halo* and *Halo: Combat Evolved* are registered trademarks of Microsoft Corporation.
-- **Source License:** Engine and tooling source code is licensed under `AGPL-3.0-only` (see [Cargo.toml](Cargo.toml)).
+- **Source License:** Engine and tooling source code is licensed under `AGPL-3.0-only` (see [LICENSE](LICENSE) and [Cargo.toml](Cargo.toml)).
 
 ---
 
