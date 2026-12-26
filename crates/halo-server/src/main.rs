@@ -924,6 +924,12 @@ impl Arena {
             let nonce = now.wrapping_add(self.seed);
             if g.begin_live(nonce) {
                 println!("Warmup over — {humans} players go Live (epoch {}).", g.epoch());
+                println!(
+                    "[STATS] match_start map={:?} mode={:?} players={}",
+                    self.rules.map,
+                    self.rules.mode,
+                    g.player_count()
+                );
                 self.countdown_started = None;
                 self.countdown_fast = false;
                 self.warmup_active = false;

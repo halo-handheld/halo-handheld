@@ -18,6 +18,7 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ### Improvements:
 
 ### Bug fixes:
+- Fixed dedicated servers omitting `[STATS] match_start` when promoting a Warmup Arena round to a Live match (`halo-server`), so match-start metrics and regional/map breakdowns increment accurately. Wire-compatible, no `EBOOT.PBP` or `SIMULATION_REVISION` change.
 
 ---
 
