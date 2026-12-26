@@ -68,7 +68,7 @@ halo_lobbies:
   - name: halo-bloodgulch
     title: "TEAM SLAYER 4V4"
     region: "us-east"
-    enabled: true
+    enabled: false
     port: 27401
     map: bloodgulch
     rotation: "bloodgulch,hangemhigh,beavercreek,chillout,wizard,damnation"
