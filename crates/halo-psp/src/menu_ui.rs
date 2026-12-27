@@ -101,6 +101,83 @@ unsafe fn draw_screen_header(title: &str) {
     draw_text_large(tx.max(28), 16, COL_HALO_HEADER, title);
 }
 
+/// Authentic Halo orbital ring spinner (12 integer-placed segments, zero alloc, zero float math).
+/// Steps smoothly at ~15 Hz (`(frame_idx / 2) % 12`) inside one `begin_2d()`/`end_2d()` batch.
+unsafe fn draw_halo_spinner(cx: i16, cy: i16, radius: i16, frame_idx: u32) {
+    // 12-point unit circle scaled by 100 (`cos`, `sin` clockwise from 12 o'clock)
+    const RING: [(i16, i16); 12] = [
+        (0, -100),
+        (50, -87),
+        (87, -50),
+        (100, 0),
+        (87, 50),
+        (50, 87),
+        (0, 100),
+        (-50, 87),
+        (-87, 50),
+        (-100, 0),
+        (-87, -50),
+        (-50, -87),
+    ];
+    let head = ((frame_idx / 2) % 12) as i32;
+    let half_sz: i16 = if radius >= 12 { 2 } else { 1 };
+    let r = radius as i32;
+    begin_2d();
+    for (i, &(ox, oy)) in RING.iter().enumerate() {
+        let px = cx + ((ox as i32 * r) / 100) as i16;
+        let py = cy + ((oy as i32 * r) / 100) as i16;
+        // Distance behind leading head around the ring (0 = brightest head, 11 = tail)
+        let age = (head - i as i32).rem_euclid(12);
+        let col = match age {
+            0 => 0xFFFF_FFFF, // pure white leading spark
+            1 => COL_HALO_GOLD, // bright amber-gold wake
+            2 => 0xF0FF_E28A, // electric Halo cyan
+            3 => 0xD0FF_C860,
+            4 => 0xA8FF_B848,
+            5 => 0x78FF_A838,
+            6 => 0x52D8_8A2C,
+            _ => 0x36B0_6820, // subtle resting ring track
+        };
+        let extra = if age == 0 && radius >= 10 { 1 } else { 0 };
+        draw_rect(
+            px - half_sz - extra,
+            py - half_sz - extra,
+            px + half_sz + extra + 1,
+            py + half_sz + extra + 1,
+            col,
+        );
+    }
+    // Subtle pulsing center pip on larger spinners
+    if radius >= 10 {
+        let pulse = ((frame_idx / 6) & 1) == 0;
+        let core_col = if pulse { 0xB8FF_E490 } else { 0x58FF_C860 };
+        draw_rect(cx - 1, cy - 1, cx + 2, cy + 2, core_col);
+    }
+    end_2d();
+}
+
+/// Minimalist Halo multi-step connection progress bar (`active` in `0..total`).
+unsafe fn draw_step_bar(x: i16, y: i16, w: i16, active: u8, total: u8, frame_idx: u32) {
+    let n = total.max(1) as i16;
+    let gap: i16 = 6;
+    let seg_w = ((w - gap * (n - 1)) / n).max(16);
+    let pulse = ((frame_idx / 5) & 1) == 0;
+    begin_2d();
+    for i in 0..n {
+        let sx = x + i * (seg_w + gap);
+        let fill = if (i as u8) < active {
+            COL_HALO_BORDER // completed: crisp Halo cyan
+        } else if (i as u8) == active {
+            if pulse { 0xFFFF_F0A8 } else { COL_HALO_GOLD } // active: gently pulsing amber-gold
+        } else {
+            0x4480_5830 // upcoming: muted cobalt track
+        };
+        draw_rect(sx, y, sx + seg_w, y + 4, 0x9020_1004);
+        draw_rect(sx + 1, y + 1, sx + seg_w - 1, y + 3, fill);
+    }
+    end_2d();
+}
+
 /// Held on screen while the single-threaded mission initialization runs.
 pub unsafe fn draw_loading(mid: u8, difficulty: Difficulty) {
     draw_halo_panel(22, 177, 458, 247);
@@ -109,6 +186,7 @@ pub unsafe fn draw_loading(mid: u8, difficulty: Difficulty) {
     draw_text_large(36, 207, COL_HALO_SEL_TEXT, title);
     let name = difficulty.name();
     draw_text_small(443 - measure_text(name, false), 185, COL_HALO_TEXT, name);
+    draw_halo_spinner(432, 222, 11, 0);
 }
 
 /// Render the active `halo-menu` screen cleanly at 480x272.
@@ -330,6 +408,8 @@ pub unsafe fn draw_menu(
                         end_2d();
                     }
                 }
+                Draw::Spinner { cx, cy, radius } => draw_halo_spinner(cx, cy, radius, frame_idx),
+                Draw::StepBar { x, y, w, active, total } => draw_step_bar(x, y, w, active, total, frame_idx),
                 Draw::ChatLine(x, y, max_w, ink, sender, body) => {
                     let sender_color = match ink {
                         Ink::Label => COL_HALO_TEXT,

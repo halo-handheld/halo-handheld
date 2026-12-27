@@ -115,6 +115,14 @@ pub fn check_layout(m: &MenuState, pack: Option<&[u8]>) {
                 }
                 return;
             }
+            Draw::Spinner { cx, cy, radius } => {
+                assert!(radius > 0 && cx - radius >= 0 && cx + radius <= 480 && cy - radius >= 0 && cy + radius <= 272);
+                return;
+            }
+            Draw::StepBar { x, y, w, active, total } => {
+                assert!(total > 0 && active < total && x >= 0 && x + w <= 480 && y >= 0 && y < 272);
+                return;
+            }
         };
         assert!(label.chars().count() <= 60);
         let (width, top, bottom) = if let Some(bytes) = pack {

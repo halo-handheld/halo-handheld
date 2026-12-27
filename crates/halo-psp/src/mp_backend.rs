@@ -1,6 +1,6 @@
 //! Console services for the shared lobby UI. Only the explicit Host and Join
 //! actions enter preflight. WLAN opens in a subsequent menu frame.
-use crate::{adhoc::Error, mp_content::{Catalog, Failure, Problem}};
+use crate::{adhoc::Error, mp_content::{Catalog, CatalogBuilder, Failure, Problem}};
 #[cfg(not(target_os = "psp"))]
 use crate::adhoc::Radio;
 use halo_menu::lobby::network::Backend;
@@ -18,11 +18,12 @@ pub struct Platform<'a> {
     scratch: &'a mut Scratch,
     sequence: u32,
     catalog: Option<Catalog>,
+    builder: Option<CatalogBuilder>,
 }
 
 impl<'a> Platform<'a> {
     pub fn new(scratch: &'a mut Scratch) -> Self {
-        Self { scratch, sequence: 0, catalog: None }
+        Self { scratch, sequence: 0, catalog: None, builder: None }
     }
 }
 
@@ -55,6 +56,13 @@ impl Backend for Platform<'_> {
     }
 
     fn prepare(&mut self) -> Result<Manifest, &'static str> {
+        // Reuse the verified map catalog across lobby joins/retries in the same boot (0 ms!).
+        if let Some(catalog) = self.catalog {
+            let manifest = catalog.manifest();
+            if manifest.available() > 0 {
+                return Ok(manifest);
+            }
+        }
         let catalog = Catalog::prepare(&mut self.scratch.0);
         let manifest = catalog.manifest();
         self.catalog = Some(catalog);
@@ -62,6 +70,28 @@ impl Backend for Platform<'_> {
             return Err(self.map_problem(Map::BattleCreek).unwrap_or("E109: NO COMPATIBLE MAPS"));
         }
         Ok(manifest)
+    }
+
+    fn prepare_step(&mut self) -> Result<Option<Manifest>, &'static str> {
+        // Instant 0 ms join after the first map verification in this session!
+        if let Some(catalog) = self.catalog {
+            let manifest = catalog.manifest();
+            if manifest.available() > 0 {
+                self.builder = None;
+                return Ok(Some(manifest));
+            }
+        }
+        let builder = self.builder.get_or_insert_with(CatalogBuilder::new);
+        let Some(catalog) = builder.step(&mut self.scratch.0) else {
+            return Ok(None);
+        };
+        self.builder = None;
+        let manifest = catalog.manifest();
+        self.catalog = Some(catalog);
+        if manifest.available() == 0 {
+            return Err(self.map_problem(Map::BattleCreek).unwrap_or("E109: NO COMPATIBLE MAPS"));
+        }
+        Ok(Some(manifest))
     }
 
     fn map_problem(&self, map: Map) -> Option<&'static str> {

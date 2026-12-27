@@ -16,9 +16,16 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ### New features:
 
 ### Improvements:
+- Changed the online lobby warmup/ready flow so `WARMUP` is now a separate row gated behind `READY` (staying greyed out until you ready up).
+- Added an animated loading spinner and 3-step connection bar (`Network → Server → Lobby Seat`) when joining or loading into online lobbies so the screen never looks frozen.
+- Sped up lobby joins by verifying map files smoothly in the background and caching them for the rest of your session.
+- Updated public server browser names to clearly show game modes (`CTF 3V3`, `FFA SLAYER`, `TEAM SLAYER 3V3`) and streamlined both US and EU regions to those three active lobbies each.
 
 ### Bug fixes:
-- Fixed dedicated servers omitting `[STATS] match_start` when promoting a Warmup Arena round to a Live match (`halo-server`), so match-start metrics and regional/map breakdowns increment accurately. Wire-compatible, no `EBOOT.PBP` or `SIMULATION_REVISION` change.
+- Fixed the Assault Rifle charging handle shifting back while walking (and minor finger-pose shifts) so it stays properly locked in place like Halo CE.
+- Fixed online lobby status badges to accurately distinguish `READY` vs. `IN WARMUP`, and fixed the warmup header to display true server capacity instead of `1/2`.
+- Fixed dedicated servers not counting match starts when a Warmup round transitions into a live match.
+- Re-run the installer to refresh `packs/` when updating so you get the fixed Assault Rifle animations.
 
 ---
 

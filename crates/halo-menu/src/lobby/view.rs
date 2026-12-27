@@ -26,6 +26,10 @@ pub enum Draw<'a> {
     LockIcon(i16, i16),
     /// Vertical browser-style scrollbar `(x, y0, y1, offset, visible, total)` shown when `total > visible`.
     ScrollBar { x: i16, y0: i16, y1: i16, offset: u16, visible: u16, total: u16 },
+    /// Animated Halo orbital ring spinner indicating active background network/loading work.
+    Spinner { cx: i16, cy: i16, radius: i16 },
+    /// Multi-step horizontal progress indicator (`active` in `0..total`).
+    StepBar { x: i16, y: i16, w: i16, active: u8, total: u8 },
 }
 
 /// Fit a remote label using the active font's actual advances.
@@ -706,6 +710,9 @@ fn loading_screen(room: &Lobby, net: Option<&Display>, warmup: bool, draw: &mut 
     };
     draw(Text(46, 102, Selected, headline));
     draw(Text(46, 128, Label, detail));
+    if room.load_failure().is_none() {
+        draw(Spinner { cx: 284, cy: 120, radius: 11 });
+    }
     if let Some(net) = net {
         draw(Text(46, 146, Ink::Header, "ROOM"));
         draw(Text(114, 146, Gold, net.code.text()));
@@ -964,7 +971,7 @@ fn browser(_menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
         _ if net.side == Seat::Host => "HOST AD HOC",
         _ => "JOIN AD HOC",
     };
-    draw(Header(if net.dedicated { "SERVER BROWSER" } else { title }));
+    draw(Header(if net.dedicated { "JOINING LOBBY" } else { title }));
     draw(Panel(28, 44, 452, 73));
     let sub = match net.page {
         Preparing => "CHECKING MAP FILES",
@@ -1010,6 +1017,7 @@ fn browser(_menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
             draw(Text(if net.dedicated {248} else {313}, y, Gold, detail.text()));
         }
     } else {
+        let busy = !matches!(net.page, Rooms | Peers);
         let message = match net.page {
             Preparing => "READING INSTALLED MAPS",
             Rooms if net.dedicated => "NO OPEN SLOTS",
@@ -1025,9 +1033,38 @@ fn browser(_menu: &MenuState, net: &Display, draw: &mut impl FnMut(Draw<'_>)) {
             Contact | Accepting => "WAITING FOR HOST REPLY",
             _ => "PLEASE WAIT",
         };
-        draw(Text(46, 106, Label, message));
-        draw(Focus(36, 164, 444, 188));
-        draw(Text(46, 167, Selected, if rooms { "SCAN AGAIN" } else { "CANCEL" }));
+        if busy {
+            // Prominent animated Halo spinner + 3-step connection stage indicator so joining never looks frozen!
+            draw(Spinner { cx: 68, cy: 114, radius: 14 });
+            draw(Text(96, 100, Selected, message));
+            let stage_note = match net.page {
+                Preparing => "VERIFYING LOCAL PACKS",
+                Opening | Scanning(ScanProgress::JoiningNetwork | ScanProgress::Reconnecting) => "ESTABLISHING WI-FI LINK",
+                Accepting => "RESERVING YOUR LOBBY SEAT",
+                Contact | Scanning(_) if net.dedicated => "HANDSHAKING WITH DEDICATED SERVER",
+                Contact | Scanning(_) => "HANDSHAKING WITH HOST",
+                _ => "KEEPING CONNECTION ALIVE",
+            };
+            draw(Text(96, 118, Muted, stage_note));
+            let active_step: u8 = match net.page {
+                Preparing | Opening | Scanning(ScanProgress::JoiningNetwork | ScanProgress::Reconnecting) => 0,
+                Accepting => 2,
+                _ => 1,
+            };
+            draw(StepBar { x: 46, y: 140, w: 388, active: active_step, total: 3 });
+            draw(Text(46, 148, if active_step >= 1 { Ink::Header } else { Gold }, "1. NETWORK"));
+            draw(Text(
+                182,
+                148,
+                if active_step == 1 { Gold } else if active_step > 1 { Ink::Header } else { Muted },
+                if net.dedicated { "2. SERVER" } else { "2. HOST" },
+            ));
+            draw(Text(320, 148, if active_step == 2 { Gold } else { Muted }, "3. LOBBY SEAT"));
+        } else {
+            draw(Text(46, 106, Label, message));
+        }
+        draw(Focus(36, 168, 444, 192));
+        draw(Text(46, 171, Selected, if rooms { "SCAN AGAIN" } else { "CANCEL" }));
     }
     draw(Panel(28, 207, 452, 237));
     let hint = match net.page {

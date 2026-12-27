@@ -156,7 +156,12 @@ fn decode_antr_clip(
             def_pos[n] = base[n].pos;
         }
     }
-    if def_sz > 0 && def_off > 0 {
+    // Authentic Halo CE parity (`model_animations.c:overlay_animation_apply`):
+    // Overlay animations (`type == 1`) ONLY apply channels present in `frame_data`
+    // (`rfl`/`tfl`/`sfl`) on top of `overlay_base` and completely ignore `default_data`.
+    // Retail `weapons\assault rifle\fp\fp` (`first-person moving`) has stale reload-pose
+    // `default_data` for `frame ophandle` and fingers that must NOT override `first-person idle`.
+    if !(is_overlay && overlay_base.is_some()) && def_sz > 0 && def_off > 0 {
         let mut dcur = def_off;
         for n in 0..ncnt {
             if !bit_set(rfl, n) {

@@ -21,6 +21,11 @@ pub trait Backend {
     fn dedicated(&mut self, _config: halo_net::relay::RelayConfig, _now:u32)
         -> Result<Self::Adapter, &'static str> { Err("SERVER PLAY UNAVAILABLE") }
     fn prepare(&mut self) -> Result<Manifest, &'static str>;
+    /// Optional non-blocking per-frame step for content hashing so the joining spinner animates live.
+    /// Returns `Ok(None)` while still working, or `Ok(Some(manifest))` once ready.
+    fn prepare_step(&mut self) -> Result<Option<Manifest>, &'static str> {
+        self.prepare().map(Some)
+    }
     fn map_problem(&self, _map: Map) -> Option<&'static str> { None }
     fn seed(&mut self) -> u32;
     fn explain(error: <Self::Adapter as Transport>::Error) -> &'static str;
@@ -337,7 +342,10 @@ impl<B: Backend> Network<B> {
         match step {
             Step::Idle => Ok(Step::Prepare), // Display the preflight frame before card I/O.
             Step::Prepare => {
-                let mut manifest = self.backend.prepare()?;
+                let Some(mut manifest) = self.backend.prepare_step()? else {
+                    view.page = Page::Preparing;
+                    return Ok(Step::Prepare);
+                };
                 manifest.profile = menu.profile;
                 if view.dedicated {
                     manifest.capabilities = halo_net::lobby::Capabilities::ARENA;

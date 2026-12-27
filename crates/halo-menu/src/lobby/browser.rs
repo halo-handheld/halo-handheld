@@ -371,6 +371,7 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         });
     }
     if b.focus.is_none() {
+        let busy = b.notice.is_some() || b.scan.searching || b.quick_join_pending;
         let msg = b.notice.unwrap_or(if b.scan.searching {
             "SEARCHING FOR SERVERS..."
         } else if b.filter == 1 {
@@ -380,7 +381,14 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         } else {
             "NO SERVERS FOUND"
         });
-        draw(Text(30, 110, HeaderInk, msg));
+        if busy {
+            draw(Spinner { cx: 46, cy: 118, radius: 11 });
+            draw(Text(70, 111, Selected, msg));
+        } else {
+            draw(Text(30, 110, HeaderInk, msg));
+        }
+    } else if b.quick_join_pending {
+        draw(Spinner { cx: 448, cy: 56, radius: 6 });
     }
     draw(Panel(12, 190, 468, 237));
     draw(Text(24, 195, Gold, b.filter_label()));

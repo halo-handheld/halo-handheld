@@ -63,7 +63,10 @@ impl<'a> Console<'a> {
         assert!(calls().is_empty());
         self.frame(CROSS);
         assert!(self.has("CHECKING MAP FILES"));
-        self.frame(0);
+        for _ in 0..40 {
+            self.frame(0);
+            if !self.has("CHECKING MAP FILES") { break; }
+        }
         assert!(self.has("STARTING NETWORK"));
         assert!(calls().is_empty());
         self.frame(0);
@@ -193,11 +196,18 @@ fn mp06d_cancel_before_card_read_and_during_scan_then_retry_without_rereading() 
     assert_eq!(card(|c| c.reads), 0);
     assert!(calls().is_empty());
     ui.tap(CROSS);
+    for _ in 0..40 {
+        ui.frame(0);
+        if !ui.has("CHECKING MAP FILES") { break; }
+    }
     ui.frame(0);
     ui.tap(CIRCLE);
     assert!(calls().ends_with(&CLEAN[1..]));
     ui.tap(CROSS);
-    ui.frame(0);
+    for _ in 0..40 {
+        ui.frame(0);
+        if !ui.has("CHECKING MAP FILES") { break; }
+    }
     handler().fire(3, 0);
     ui.frame(0);
     assert!(ui.has("NO ROOMS FOUND"));
@@ -232,14 +242,24 @@ fn mp06d_map_failures_and_wlan_off_return_an_actionable_message() {
     ui.tap(DOWN);
     ui.tap(DOWN);
     ui.tap(CROSS);
+    for _ in 0..40 {
+        if !ui.has("CHECKING MAP FILES") { break; }
+        ui.frame(0);
+    }
     assert!(ui.has("E101: CANNOT OPEN BSP0.HPAK"));
     assert!(calls().is_empty());
     install(None);
     device(|d| d.off = true);
     ui.tap(CROSS);
+    for _ in 0..40 {
+        ui.frame(0);
+        if !ui.has("CHECKING MAP FILES") { break; }
+    }
     ui.frame(0);
     assert!(ui.has("E401: SWITCH WLAN ON AND RETRY"));
     assert!(calls().is_empty());
+    drop(ui);
+    let mut ui = Console::new(&mut scratch);
     device(|d| { d.off = false; d.state = 1; });
     card(|c| {
         c.files.remove("beavercreek/props.hpak");
@@ -248,7 +268,13 @@ fn mp06d_map_failures_and_wlan_off_return_an_actionable_message() {
         c.files.remove("wizard/props.hpak");
         c.files.remove("damnation/props.hpak");
     });
+    ui.tap(DOWN);
+    ui.tap(DOWN);
     ui.tap(CROSS);
+    for _ in 0..40 {
+        ui.frame(0);
+        if !ui.has("CHECKING MAP FILES") { break; }
+    }
     ui.frame(0);
     ui.frame(0);
     assert!(ui.has("BLOOD GULCH"));
@@ -347,6 +373,10 @@ fn mp08a_missing_start_tables_show_a_pack_error_before_wlan() {
     ui.tap(DOWN);
     ui.tap(DOWN);
     ui.tap(CROSS);
+    for _ in 0..40 {
+        if !ui.has("CHECKING MAP FILES") { break; }
+        ui.frame(0);
+    }
     assert!(ui.has("E104: UPDATE BSP0.HPAK STARTS"));
     assert!(calls().is_empty());
 }

@@ -29,16 +29,89 @@ pub struct Problem {
 
 type Digest = Result<u32, Problem>;
 
+#[derive(Clone, Copy)]
 pub struct Catalog {
     pub maps: Maps<Digest>,
+}
+
+/// Incremental per-file pack hasher so the joining Halo spinner animates smoothly at 30 fps
+/// on real PSP Memory Sticks instead of blocking for 4-6 seconds on one click.
+pub struct CatalogBuilder {
+    maps: [Option<Digest>; 6],
+    map_idx: usize,
+    file_idx: usize,
+    files: [(u32, u32); slayer::FILES.len()],
+    cur_err: Option<Problem>,
+}
+
+impl CatalogBuilder {
+    pub const fn new() -> Self {
+        Self {
+            maps: [None; 6],
+            map_idx: 0,
+            file_idx: 0,
+            files: [(0, 0); slayer::FILES.len()],
+            cur_err: None,
+        }
+    }
+
+    /// Hash one pack file and return `Some(Catalog)` once all 6 multiplayer maps finish.
+    pub fn step(&mut self, scratch: &mut [u8]) -> Option<Catalog> {
+        if self.map_idx >= Map::ALL.len() {
+            return Some(self.finish());
+        }
+        let map = Map::ALL[self.map_idx];
+        let id = map as u8;
+        if self.cur_err.is_none() {
+            let file = slayer::FILES[self.file_idx];
+            let mut buf = [0u8; 256];
+            let path = crate::build_mission_path(mission_by_id(id).code, file, &mut buf);
+            match read_pack(path, file, id, scratch) {
+                Ok(pair) => self.files[self.file_idx] = pair,
+                Err(reason) => self.cur_err = Some(Problem { file, reason }),
+            }
+        }
+        self.file_idx += 1;
+        if self.cur_err.is_some() || self.file_idx >= slayer::FILES.len() {
+            let digest = match self.cur_err.take() {
+                Some(err) => Err(err),
+                None => Ok(slayer::map_digest(id, self.files)),
+            };
+            self.maps[self.map_idx] = Some(digest);
+            self.map_idx += 1;
+            self.file_idx = 0;
+            self.files = [(0, 0); slayer::FILES.len()];
+        }
+        if self.map_idx >= Map::ALL.len() {
+            Some(self.finish())
+        } else {
+            None
+        }
+    }
+
+    fn finish(&self) -> Catalog {
+        let mut idx = 0usize;
+        let maps = Maps::from_fn(|_| {
+            let d = self.maps[idx].unwrap_or(Err(Problem {
+                file: "bsp0.hpak",
+                reason: Failure::Size,
+            }));
+            idx += 1;
+            d
+        });
+        Catalog { maps }
+    }
 }
 
 impl Catalog {
     /// Borrow existing aligned staging space during preflight. Never reuse
     /// a live map slot. A problem with one installation leaves the other usable.
     pub fn prepare(scratch: &mut [u8]) -> Self {
-        Self {
-            maps: Maps::from_fn(|map| fingerprint(map, scratch)),
+        let mut builder = CatalogBuilder::new();
+        loop {
+            if let Some(cat) = builder.step(scratch) {
+                return cat;
+            }
         }
     }
 
@@ -55,17 +128,6 @@ impl Catalog {
 
 // Hash each file once. Frame the three full-file hashes with their names,
 // lengths and map ID. Retain only the resulting compatibility digest.
-fn fingerprint(map: Map, scratch: &mut [u8]) -> Digest {
-    let id = map as u8;
-    let mut files = [(0, 0); slayer::FILES.len()];
-    let mut buf = [0u8; 256];
-    for (index, file) in slayer::FILES.into_iter().enumerate() {
-        let path = crate::build_mission_path(mission_by_id(id).code, file, &mut buf);
-        files[index] = read_pack(path, file, id, scratch)
-            .map_err(|reason| Problem { file, reason })?;
-    }
-    Ok(slayer::map_digest(id, files))
-}
 
 fn read_pack(path: &[u8], file: &str, id: u8, scratch: &mut [u8]) -> Result<(u32, u32), Failure> {
     if scratch.len() < size_of::<PropPackHeader>().max(slayer::TAIL_BYTES)
