@@ -13,6 +13,17 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ## [Unreleased]
 
+### Bug fixes:
+
+### New features:
+
+### Improvements:
+
+---
+
+## [BETA 1.0.1] — 2026-12-27
+*Tag: `beta-v1.0.1` | `SIMULATION_REVISION = 21` (wire-compatible)*
+
 ### New features:
 
 ### Improvements:
@@ -26,7 +37,6 @@ For **Discord / public announcements**, use the same 3-section template and omit
 - Fixed online lobby status badges to accurately distinguish `READY` vs. `IN WARMUP`, and fixed the warmup header to display true server capacity instead of `1/2`.
 - Fixed dedicated servers not counting match starts when a Warmup round transitions into a live match.
 - Re-run the installer to refresh `packs/` when updating so you get the fixed Assault Rifle animations.
-
 ---
 
 ## [BETA 1.0.0] — 2026-12-25
