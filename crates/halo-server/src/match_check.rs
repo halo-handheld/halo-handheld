@@ -771,6 +771,7 @@ fn live_pair() {
         max_players: 2,
         countdown_secs,
         bot_backfill: false,
+        seed_bots: 0,
         required_version: MIN_COMPAT_VERSION,
         banlist: None,
         password: None,

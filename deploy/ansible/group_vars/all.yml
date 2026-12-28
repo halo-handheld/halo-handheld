@@ -52,17 +52,18 @@ local_packs_dir: "{{ lookup('env', 'HOME') }}/.config/ppsspp/PSP/GAME/HALO/packs
 # `title` must be 1-16 printable ASCII chars (shown in the PSP Server Browser).
 halo_lobbies:
   - name: halo-beavercreek
-    title: "CTF 3V3"
+    title: "CTF 4V4"
     region: "us-east"
     enabled: true
     port: 27400
     map: beavercreek
     rotation: "beavercreek,bloodgulch,hangemhigh,chillout,wizard,damnation"
     mode: ctf
-    max_players: 6
+    max_players: 8
     score_limit: 3
     countdown_secs: 5
-    bot_backfill: false
+    bot_backfill: true
+    seed_bots: 4
     require_version: "BETA:1.0.0"
 
   - name: halo-bloodgulch
@@ -76,13 +77,14 @@ halo_lobbies:
     max_players: 8
     score_limit: 25
     countdown_secs: 5
-    bot_backfill: false
+    bot_backfill: true
+    seed_bots: 4
     require_version: "BETA:1.0.0"
 
   - name: halo-damnation
     title: "FFA SLAYER"
     region: "us-east"
-    enabled: true
+    enabled: false
     port: 27402
     map: damnation
     rotation: "damnation,hangemhigh,beavercreek,bloodgulch,chillout,wizard"
@@ -94,15 +96,16 @@ halo_lobbies:
     require_version: "BETA:1.0.0"
 
   - name: halo-chillout
-    title: "TEAM SLAYER 3V3"
+    title: "TEAM SLAYER 4V4"
     region: "us-east"
     enabled: true
     port: 27403
     map: chillout
     rotation: "chillout,beavercreek,bloodgulch,hangemhigh,wizard,damnation"
     mode: team
-    max_players: 6
+    max_players: 8
     score_limit: 25
     countdown_secs: 5
-    bot_backfill: false
+    bot_backfill: true
+    seed_bots: 4
     require_version: "BETA:1.0.0"

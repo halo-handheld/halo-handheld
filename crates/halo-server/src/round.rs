@@ -411,6 +411,95 @@ impl<'a> Round<'a> {
         };
     }
 
+    /// Seed AI Spartan bots up to `target_players` total active seats (clamped to `max_players`),
+    /// balanced across Red/Blue in team modes, with clear `[BOT]` service-tag profiles.
+    /// Existing bots are replaced 1-for-1 when real humans join via `join_in_progress`.
+    /// Returns the number of bots added.
+    pub fn seed_bots_to(
+        &mut self,
+        target_players: usize,
+        seat_profiles: &mut [pack_format::campaign::PlayerProfile; MAX_PLAYERS],
+    ) -> usize {
+        if self.result.is_some() || self.human_count() == 0 {
+            return 0;
+        }
+        let target = target_players.min(self.max_players);
+        if self.active_count() >= target {
+            return 0;
+        }
+        const BOT_NAMES: [&[u8]; MAX_PLAYERS] = [
+            b"SARGE",
+            b"GRIF",
+            b"SIMMONS",
+            b"CABOOSE",
+            b"CHURCH",
+            b"TUCKER",
+            b"DONUT",
+            b"TEX",
+        ];
+        const BOT_COLORS: [u8; MAX_PLAYERS] = [1, 4, 2, 3, 5, 6, 7, 0];
+        let mut added = 0usize;
+        let mut name_cursor = (self.start as usize) % BOT_NAMES.len();
+        while self.active_count() < target {
+            let Some(seat) = (0..self.player_count)
+                .find(|&s| (self.active_mask & (1 << s)) == 0 && self.tickets[s].is_none())
+                .or_else(|| (self.player_count < self.max_players).then_some(self.player_count))
+            else {
+                break;
+            };
+            let target_team = if self.mode.is_team() {
+                let mut red = 0usize;
+                let mut blue = 0usize;
+                for i in 0..self.player_count {
+                    if (self.active_mask & (1 << i)) == 0 {
+                        continue;
+                    }
+                    if (self.team_mask & (1 << i)) == 0 {
+                        red += 1;
+                    } else {
+                        blue += 1;
+                    }
+                }
+                if blue < red {
+                    1u8
+                } else if red < blue {
+                    0u8
+                } else {
+                    u8::from((self.team_mask & 1) == 0)
+                }
+            } else {
+                0u8
+            };
+            let bidx = name_cursor % BOT_NAMES.len();
+            name_cursor += 1;
+            let profile = pack_format::campaign::PlayerProfile::from_bytes(
+                BOT_NAMES[bidx],
+                BOT_COLORS[bidx],
+            )
+            .with_service_tag(b"BOT");
+            if !self.duel.spawn_jip_seat(seat, target_team, profile) {
+                break;
+            }
+            self.duel.set_seat_bot(seat, true);
+            self.player_count = self.duel.player_count();
+            self.active_mask = self.duel.active_mask();
+            self.team_mask = self.duel.team_mask();
+            self.bot_mask = self.duel.bot_mask();
+            self.tickets[seat] = None;
+            self.inputs[seat] = Inputs::default();
+            self.idle_ticks[seat] = 0;
+            self.afk_warned[seat] = false;
+            self.done[seat] = false;
+            self.pings[seat] = u16::MAX;
+            self.rewind[seat] = 0;
+            self.bot_nav_cache[seat] = -1;
+            self.last_input[seat] = self.duel.world().tick_count;
+            seat_profiles[seat] = profile;
+            added += 1;
+        }
+        added
+    }
+
     /// Handle a human disconnecting mid-match.
     /// - Default (`bot_backfill == false`): Halo 2/3 classic — deactivate seat, emit `LEFT`.
     /// - `--bot-backfill`: replace leaver with AI Spartan bot, emit `LEFT_BOT`.
@@ -1667,5 +1756,45 @@ mod warmup_tests {
         let start = round.start();
         send(&mut round, 0, start, 0, Body::ChatSend(chat), 2_100);
         assert!(round.take_chat().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn seed_bots_balance_solo_team_warmup_and_swap_out_on_jip() {
+        let Some((bsp, props)) = packs() else { return };
+        let mut world = World::new([0.; 3], 0.);
+        let mut rules = Rules::DUEL;
+        rules.mode = MpMode::TeamSlayer;
+        rules.score_limit = 25;
+        let mut round = warm(&mut world, &bsp, &props, 1, true, rules, 0);
+        let mut profiles = [PlayerProfile::DEFAULT; MAX_PLAYERS];
+        assert_eq!(round.human_count(), 1);
+        assert_eq!(round.bot_mask(), 0);
+
+        let added = round.seed_bots_to(4, &mut profiles);
+        assert_eq!(added, 3, "solo player + 3 seed bots = 2v2");
+        assert_eq!(round.human_count(), 1);
+        assert_eq!(round.bot_mask().count_ones(), 3);
+        assert_eq!(round.active_count(), 4);
+        for s in 0..4 {
+            if (round.bot_mask() & (1 << s)) != 0 {
+                assert_eq!(profiles[s].service_tag_str(), "BOT");
+            }
+        }
+        // Check 2v2 team balance (2 Red, 2 Blue).
+        let red = (0..round.player_count)
+            .filter(|&s| (round.active_mask & (1 << s)) != 0 && (round.team_mask & (1 << s)) == 0)
+            .count();
+        assert_eq!(red, 2);
+
+        // Humans #2, #3, #4 join and replace bots 1-for-1 down to 0 bots.
+        for seq in 2..=4u8 {
+            let t = ticket(seq as u32 + 10, rules);
+            let p = PlayerProfile::from_bytes(b"HUMAN", seq);
+            let seat = round.join_in_progress(t, p, 2_000 + seq as u32 * 50).expect("JIP replaces bot");
+            assert_eq!(round.bot_mask() & (1 << seat), 0);
+            assert_eq!(round.human_count(), seq as usize);
+            assert_eq!(round.active_count(), 4);
+        }
+        assert_eq!(round.bot_mask(), 0, "all 3 bots replaced by humans");
     }
 }

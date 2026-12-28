@@ -267,6 +267,8 @@ struct Arena {
     countdown_fast: bool,
     lobby_afk_ms: u32,
     bot_backfill: bool,
+    /// Minimum active player count seeded with AI Spartan bots (0 = disabled).
+    seed_bots: usize,
     required_version: GameVersion,
     loading: bool,
     loading_slots: [Option<usize>; MAX_PLAYERS],
@@ -469,6 +471,17 @@ impl Arena {
                 self.round_seats[r] = None;
                 let keep_going = g.drop_seat(r);
                 if keep_going {
+                    if self.seed_bots > 0 && g.is_warmup() && g.human_count() >= 1 && g.result.is_none() {
+                        let seeded = g.seed_bots_to(self.seed_bots, &mut self.seat_profiles);
+                        if seeded > 0 {
+                            println!(
+                                "Re-seeded {seeded} bot(s) ({} humans / {} active).",
+                                g.human_count(),
+                                g.active_count()
+                            );
+                            self.broadcast_live_roster(g, self.last_roster_resend_ms);
+                        }
+                    }
                     if self.bot_backfill {
                         println!(
                             "Left seat {} mid-match (replaced by bot). {} humans / {} active remain — match continues.",
@@ -1949,6 +1962,8 @@ struct ServerConfig {
     max_players: usize,
     countdown_secs: u8,
     bot_backfill: bool,
+    /// Minimum active player count seeded with AI Spartan bots (0 = disabled).
+    seed_bots: usize,
     required_version: GameVersion,
     banlist: Option<PathBuf>,
     password: Option<Vec<u8>>,
@@ -2032,6 +2047,7 @@ fn run() -> Result<(), String> {
         max_players: MAX_PLAYERS,
         countdown_secs: 5,
         bot_backfill: false,
+        seed_bots: 0,
         required_version: MIN_COMPAT_VERSION,
         banlist: None,
         password: None,
@@ -2061,7 +2077,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=8, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --no-warmup, --friendly-fire, --no-friendly-fire, --require-version BETA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery (skip public --master registration; LAN/direct Ping replies stay on)",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=8, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --seed-bots 0..=8, --no-warmup, --friendly-fire, --no-friendly-fire, --require-version BETA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery (skip public --master registration; LAN/direct Ping replies stay on)",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
@@ -2127,6 +2143,12 @@ fn run() -> Result<(), String> {
                     return Err("--countdown-secs must be between 0 and 10".into());
                 }
             }
+            "--seed-bots" => {
+                cfg.seed_bots = v.parse().map_err(|_| "Invalid seed-bots")?;
+                if cfg.seed_bots > MAX_PLAYERS {
+                    return Err(format!("--seed-bots must be between 0 and {MAX_PLAYERS}"));
+                }
+            }
             "--require-version" => {
                 cfg.required_version = parse_version(&v)?;
             }
@@ -2168,6 +2190,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         max_players,
         countdown_secs,
         bot_backfill,
+        seed_bots,
         required_version,
         banlist,
         password,
@@ -2250,6 +2273,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         countdown_fast: false,
         lobby_afk_ms: DEFAULT_LOBBY_AFK_MS,
         bot_backfill,
+        seed_bots,
         required_version,
         loading: false,
         loading_slots: [None; MAX_PLAYERS],
@@ -2285,13 +2309,14 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
     let mut ver_buf = [0u8; 20];
     let mut gver_buf = [0u8; 20];
     println!(
-        "Listening {bind} {:?} {:?} rotation={:?} max_players={max_players} first to {} countdown={}s bot_backfill={} ff={} ver={} sim={} min_ver={} digest={:08x}",
+        "Listening {bind} {:?} {:?} rotation={:?} max_players={max_players} first to {} countdown={}s bot_backfill={} seed_bots={} ff={} ver={} sim={} min_ver={} digest={:08x}",
         rules.map,
         rules.mode,
         playlist,
         rules.score_limit,
         countdown_secs,
         bot_backfill,
+        seed_bots,
         if rules.friendly_fire { "on" } else { "off" },
         GAME_VERSION.format_str(&mut gver_buf),
         simulation,
@@ -2421,6 +2446,18 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                 game.as_mut().unwrap().pads = Some(match_check::Pads::new(&cur.bsp, &cur.props));
                 first = false;
             }
+            if seed_bots > 0 {
+                let g_init = game.as_mut().unwrap();
+                let seeded = g_init.seed_bots_to(seed_bots, &mut arena.seat_profiles);
+                if seeded > 0 {
+                    println!(
+                        "Seeded {seeded} bot(s) ({} humans / {} active).",
+                        g_init.human_count(),
+                        g_init.active_count()
+                    );
+                    arena.broadcast_live_roster(g_init, now);
+                }
+            }
             if launch.warmup {
                 println!("Warmup ({:?})", cur.map);
             } else {
@@ -2431,11 +2468,24 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         let step_out = g.step(now);
         // Reconcile any seat that timed out silently inside Round::step so its client slot reopens for JIP.
         let hmask = g.human_mask();
+        let mut seat_dropped = false;
         for r in 0..g.player_count() {
             if (hmask & (1 << r)) == 0 {
                 if let Some(slot) = arena.round_seats[r].take() {
                     arena.release_client(slot);
+                    seat_dropped = true;
                 }
+            }
+        }
+        if seat_dropped && seed_bots > 0 && g.is_warmup() && g.human_count() >= 1 && g.result.is_none() {
+            let seeded = g.seed_bots_to(seed_bots, &mut arena.seat_profiles);
+            if seeded > 0 {
+                println!(
+                    "Re-seeded {seeded} bot(s) ({} humans / {} active).",
+                    g.human_count(),
+                    g.active_count()
+                );
+                arena.broadcast_live_roster(g, now);
             }
         }
         match step_out {
@@ -2659,6 +2709,7 @@ mod tests {
             countdown_fast: false,
             lobby_afk_ms: DEFAULT_LOBBY_AFK_MS,
             bot_backfill: false,
+            seed_bots: 0,
             required_version: MIN_COMPAT_VERSION,
             loading: false,
             loading_slots: [None; MAX_PLAYERS],

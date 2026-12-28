@@ -110,6 +110,10 @@ services:
 {% if lobby.bot_backfill | default(false) %}
       - "--bot-backfill"
 {% endif %}
+{% if (lobby.seed_bots | default(0)) | int > 0 %}
+      - "--seed-bots"
+      - "{{ lobby.seed_bots }}"
+{% endif %}
 {% if lobby.require_version is defined and lobby.require_version %}
       - "--require-version"
       - "{{ lobby.require_version }}"

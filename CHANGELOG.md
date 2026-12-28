@@ -13,11 +13,13 @@ For **Discord / public announcements**, use the same 3-section template and omit
 
 ## [Unreleased]
 
-### Bug fixes:
-
 ### New features:
+- Added `--seed-bots N` support to `halo-server` (and Ansible `compose.yaml.j2`) so empty/low-pop lobbies automatically seed AI Spartan bots with `[BOT]` service tags up to a balanced target (`4` = 2v2 floor), swapping bots out 1-for-1 as real humans join while reporting only real human counts to the directory.
 
 ### Improvements:
+- Consolidated public dedicated lobbies to 2 focused 4v4 lobbies per region (`CTF 4V4` and `TEAM SLAYER 4V4`) with `bot_backfill: true` and `seed_bots: 4` (keeps `require_version: BETA:1.0.0`, wire-compatible with `BETA 1.0.0` and `BETA 1.0.1`).
+
+### Bug fixes:
 
 ---
 
