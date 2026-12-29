@@ -123,6 +123,14 @@ pub struct Vehicle {
     pub prev_susp_comp: [f32; 4],
     /// Terrain elevation directly underneath this vehicle (used for hovering Ghost ground contact shadow!).
     pub ground_z: f32,
+    /// Blam! `vehicle.hover` (`0.0..=1.0`, ramping `±0.1/tick` toward grounded antigrav ratio for Ghost).
+    pub hover: f32,
+    /// Blam! `vehicle.on_ground_ticks` (consecutive ticks Ghost hull scrapes terrain for sharp-turn drift).
+    pub on_ground_ticks: u8,
+    /// Blam! `vehicle.airborne_ticks` (consecutive ticks Ghost is airborne for wheelie ledge-clearance fade).
+    pub airborne_ticks: u8,
+    /// Blam! `vehicle.turn` (`wu/tick`) for Scorpion differential tread steering (`left = speed - turn`, `right = speed + turn`).
+    pub tread_turn: f32,
     /// Original spawn transform for MP vehicle respawns (void fall / destruction / 45s abandoned).
     pub spawn_pos: [f32; 3],
     pub spawn_yaw: f32,
@@ -179,6 +187,36 @@ const WARTHOG_GROUND_K1: f32 = 0.7071;
 const WARTHOG_AIR_FRICTION: f32 = 0.0030;
 const WARTHOG_MAX_TURN_RAD: f32 = 0.5235988; // 30 deg max 4-wheel counter-steer (tapers smoothly with speed)
 const WARTHOG_TURN_RATE_TICK: f32 = 0.100; // crisp, controllable Halo CE steering on PSP analog nub
+
+/// Retail Halo CE Blam! `global_gravity` (`0.0035651792 wu/tick^2` = `3.2087 wu/s^2`, `physics.c:287`).
+const BLAM_GRAVITY_TICK: f32 = 0.0035651792;
+
+/// Retail Xbox `bloodgulch.map` `ghost_mp.vehi` / `ghost.phys` + `vehicles.c:update_alien_scout_physics` constants (30 Hz):
+const GHOST_MAX_SPEED_TICK: f32 = 0.225; // 6.75 wu/s (NO Halo-2 boost surge in CE!)
+const GHOST_MAX_ACCEL_TICK: f32 = 0.0060; // 5.40 wu/s^2 (retail 0.005 = 4.5 wu/s^2; crisp PSP feel + authentic drifty hover slide!)
+const GHOST_AIR_FRICTION: f32 = 0.0025; // retail `ghost.phys` air drag per tick
+const GHOST_YAW_ACCEL_TICK: f32 = 0.0034906587; // exact `vehicles.c:2199` (0.2 deg/tick^2)
+const GHOST_YAW_DESIRED_K: f32 = 0.0069813174; // exact `vehicles.c:2192` (2 * GHOST_YAW_ACCEL_TICK)
+const GHOST_WHEELIE_PITCH_TORQUE: f32 = -0.005817764; // exact `vehicles.c:2308` (negative around +left = nose UP!)
+const GHOST_WHEELIE_LIFT_ACCEL: f32 = 0.004; // exact `vehicles.c:2315` upward hover lift (wu/tick^2)
+const GHOST_SHARP_TURN_RAD: f32 = 0.7853982; // exact `vehicles.c:2172` (45 deg)
+
+/// Retail Xbox `b40.map` `banshee.vehi` / `banshee.phys` + `vehicles.c:update_alien_fighter_physics_new` constants (30 Hz):
+const BANSHEE_MAX_FWD_TICK: f32 = 0.220; // 6.60 wu/s (NO Halo-2 boost & NO lateral drone-strafe!)
+const BANSHEE_MAX_REV_TICK: f32 = 0.030; // 0.90 wu/s hover-stall reverse
+const BANSHEE_ACCEL_TICK: f32 = 0.008; // 7.20 wu/s^2
+const BANSHEE_DECEL_TICK: f32 = 0.016; // 14.40 wu/s^2
+const BANSHEE_BANK_ANGLE: f32 = 1.5707964; // 90 deg aerodynamic bank scale (`unknown308`)
+const BANSHEE_MAX_PITCH_RATE: f32 = 0.200; // 0.200 rad/tick (`unknown314`)
+const BANSHEE_PITCH_BIAS: f32 = 0.2617994; // +15 deg natural nose-high flight attitude (`unknown364`)
+
+/// Retail Xbox `bloodgulch.map` `scorpion_mp.vehi` / `scorpion.phys` + `vehicles.c:update_human_tank_physics` constants (30 Hz):
+const SCORPION_MAX_FWD_TICK: f32 = 0.140; // 4.20 wu/s
+const SCORPION_MAX_REV_TICK: f32 = 0.120; // 3.60 wu/s
+const SCORPION_ACCEL_TICK: f32 = 0.002; // 1.80 wu/s^2 (20-ton heavy inertia!)
+const SCORPION_DECEL_TICK: f32 = 0.006; // 5.40 wu/s^2
+const SCORPION_AIR_FRICTION: f32 = 0.001; // retail `scorpion.phys` air drag per tick
+const SCORPION_TREAD_HALF_WIDTH: f32 = 0.85; // wu from hull centerline to left/right treads
 
 struct WarthogMassPoint {
     pos: [f32; 3], // model-origin local space (X=fwd, Y=left, Z=up)
@@ -350,6 +388,10 @@ impl Vehicle {
         flipped_ticks: 0,
         prev_susp_comp: [0.0; 4],
         ground_z: 0.0,
+        hover: 1.0,
+        on_ground_ticks: 0,
+        airborne_ticks: 0,
+        tread_turn: 0.0,
         spawn_pos: [0.0; 3],
         spawn_yaw: 0.0,
         respawn_ticks: 0,
@@ -488,6 +530,149 @@ fn wrap_angle(mut a: f32) -> f32 {
     while a > PI { a -= TAU; }
     while a < -PI { a += TAU; }
     a
+}
+
+/// Exact Blam! `physics_variable_speed_update_seek` (`physics_variables.c:46-117`):
+/// seeks `speed` toward `target` (clamped to `[-neg_max, +pos_max]`) using `accel * delta` when
+/// speeding up away from zero and `decel * delta` when braking toward zero.
+#[inline]
+fn blam_speed_seek(
+    speed: &mut f32,
+    pos_max: f32,
+    neg_max: f32,
+    accel: f32,
+    decel: f32,
+    target: f32,
+    delta: f32,
+) {
+    let clamped_target = target.clamp(-neg_max, pos_max);
+    let mag = delta.abs();
+    let acc = mag * accel;
+    let dec = mag * decel;
+    if *speed < clamped_target {
+        if *speed <= -dec {
+            *speed += dec;
+        } else if *speed >= 0.0 {
+            *speed += acc;
+        } else if dec > 1e-6 {
+            *speed = (*speed / dec + 1.0) * acc;
+        } else {
+            *speed += acc;
+        }
+        *speed = (*speed).min(clamped_target).min(pos_max);
+    } else if *speed > clamped_target {
+        if *speed >= dec {
+            *speed -= dec;
+        } else if *speed <= 0.0 {
+            *speed -= acc;
+        } else if dec > 1e-6 {
+            *speed = (*speed / dec - 1.0) * acc;
+        } else {
+            *speed -= acc;
+        }
+        *speed = (*speed).max(clamped_target).max(-neg_max);
+    }
+}
+
+/// Exact Blam! `compute_acceleration` (`vehicles.c:1201-1222`):
+/// computes acceleration from current velocity `cur` toward `desired` (pre-compensating `BLAM_GRAVITY_TICK`),
+/// blending magnitude clamp between `maximum` (aligned thrust) and `minimum` (lateral turn / braking).
+#[inline]
+fn blam_compute_acceleration(
+    desired: [f32; 3],
+    cur: [f32; 3],
+    maximum: f32,
+    minimum: f32,
+) -> [f32; 3] {
+    let mut r = [
+        desired[0] - cur[0],
+        desired[1] - cur[1],
+        desired[2] - cur[2] + BLAM_GRAVITY_TICK,
+    ];
+    let r2 = dot3(r, r);
+    let d2 = dot3(desired, desired);
+    let dot = dot3(desired, r);
+    let limit = if dot > 1e-6 && r2 > 1e-12 && d2 > 1e-12 {
+        (maximum - minimum) * ((dot * dot / r2) / d2) + minimum
+    } else {
+        minimum
+    };
+    if r2 > limit * limit && r2 > 1e-12 {
+        let s = limit / sqrtf_approx(r2);
+        r = [r[0] * s, r[1] * s, r[2] * s];
+    }
+    r
+}
+
+/// Exact Blam! `pitch_vectors` (`real_math.c:2252-2269`): pitches `(forward, up)` upward by angle `rad`.
+#[inline]
+fn blam_pitch_vectors(fwd: [f32; 3], up: [f32; 3], rad: f32) -> ([f32; 3], [f32; 3]) {
+    let (sn, cs) = sim_sin_cos(rad);
+    let nf = [
+        fwd[0] * cs + up[0] * sn,
+        fwd[1] * cs + up[1] * sn,
+        fwd[2] * cs + up[2] * sn,
+    ];
+    let nu = [
+        up[0] * cs - fwd[0] * sn,
+        up[1] * cs - fwd[1] * sn,
+        up[2] * cs - fwd[2] * sn,
+    ];
+    (norm3(nf, fwd), norm3(nu, up))
+}
+
+/// Exact Blam! `yaw_vectors` (`real_math.c:2237-2250`): rotates `vec` around unit `axis` by `rad`.
+#[inline]
+fn blam_yaw_vector(vec: [f32; 3], axis: [f32; 3], rad: f32) -> [f32; 3] {
+    let (sn, cs) = sim_sin_cos(rad);
+    let c = cross3(axis, vec);
+    norm3(
+        [
+            vec[0] * cs + c[0] * sn,
+            vec[1] * cs + c[1] * sn,
+            vec[2] * cs + c[2] * sn,
+        ],
+        vec,
+    )
+}
+
+/// Extract shortest-arc `(axis, angle_rad)` rotating orthonormal basis `(cur_fwd, cur_left, cur_up)`
+/// onto `(des_fwd, des_left, des_up)` (`R_err = R_des * R_cur^T`), matching `vehicles.c:1004-1008`.
+#[inline]
+fn basis_rotation_error(
+    cur_fwd: [f32; 3],
+    cur_left: [f32; 3],
+    cur_up: [f32; 3],
+    des_fwd: [f32; 3],
+    des_left: [f32; 3],
+    des_up: [f32; 3],
+) -> ([f32; 3], f32) {
+    let r00 = des_fwd[0] * cur_fwd[0] + des_left[0] * cur_left[0] + des_up[0] * cur_up[0];
+    let r01 = des_fwd[0] * cur_fwd[1] + des_left[0] * cur_left[1] + des_up[0] * cur_up[1];
+    let r02 = des_fwd[0] * cur_fwd[2] + des_left[0] * cur_left[2] + des_up[0] * cur_up[2];
+    let r10 = des_fwd[1] * cur_fwd[0] + des_left[1] * cur_left[0] + des_up[1] * cur_up[0];
+    let r11 = des_fwd[1] * cur_fwd[1] + des_left[1] * cur_left[1] + des_up[1] * cur_up[1];
+    let r12 = des_fwd[1] * cur_fwd[2] + des_left[1] * cur_left[2] + des_up[1] * cur_up[2];
+    let r20 = des_fwd[2] * cur_fwd[0] + des_left[2] * cur_left[0] + des_up[2] * cur_up[0];
+    let r21 = des_fwd[2] * cur_fwd[1] + des_left[2] * cur_left[1] + des_up[2] * cur_up[1];
+    let r22 = des_fwd[2] * cur_fwd[2] + des_left[2] * cur_left[2] + des_up[2] * cur_up[2];
+
+    let ax = r21 - r12;
+    let ay = r02 - r20;
+    let az = r10 - r01;
+    let sin2 = sqrtf_approx(ax * ax + ay * ay + az * az);
+    let trace = r00 + r11 + r22;
+    let cos2 = (trace - 1.0).clamp(-2.0, 2.0);
+    let angle = lib_atan2(sin2, cos2);
+    if sin2 > 1e-6 {
+        let inv = 1.0 / sin2;
+        ([ax * inv, ay * inv, az * inv], angle)
+    } else if trace < 0.0 {
+        // Near 180° flip: rotate cleanly around world Z
+        ([0.0, 0.0, 1.0], angle)
+    } else {
+        ([0.0, 0.0, 1.0], 0.0)
+    }
 }
 
 impl World {
@@ -1892,20 +2077,16 @@ impl World {
             v.engine_rpm = sv.engine_rpm as f32 / 255.0;
             v.steer_angle = (sv.steer as f32 / 3.0) * WARTHOG_MAX_TURN_RAD;
             v.fire_cooldown = if sv.firing { 2 } else { 0 };
-            let ghost_boost = kind == VehicleKind::Ghost && v.seats[0] >= 0 && v.engine_rpm >= 0.90;
-            v.boost_cooldown = if ghost_boost {
-                4
+            let ghost_rpm_norm = (v.speed_wu() / (GHOST_MAX_SPEED_TICK * 30.0)).clamp(0.0, 1.0);
+            v.boost_cooldown = if kind == VehicleKind::Ghost {
+                0
             } else if prev_active && prev_kind == kind {
                 prev_boost.saturating_sub(2)
             } else {
                 0
             };
             v.drive_speed = if kind == VehicleKind::Ghost {
-                if ghost_boost {
-                    1.35
-                } else {
-                    (v.speed_wu() / 7.4).clamp(0.0, 1.0)
-                }
+                ghost_rpm_norm
             } else {
                 v.speed_wu()
             };
@@ -2771,6 +2952,18 @@ impl World {
         self.emit_sound(muzzle, 14.0, TEAM_HUMAN);
     }
 
+    /// Retail Halo CE Ghost physics (`ChupathingyCE/source/units/vehicles.c:update_alien_scout_physics`,
+    /// lines 2105-2393) + `bloodgulch.map` `ghost_mp.vehi`/`ghost.phys` tag parameters:
+    /// - NO Halo-2 boost surge (`v.boost_cooldown = 0`, retail top speed `0.225 wu/tick = 6.75 wu/s`).
+    /// - `hover` fraction (`0..=1`, ramping `±0.1/tick` toward grounded antigrav contact ratio) scales
+    ///   thrust & yaw torque so airborne Ghosts carry momentum naturally instead of steering on rails.
+    /// - Local-space acceleration clamped by `GHOST_MAX_ACCEL_TICK` (`~4.95 wu/s^2`) + `on_ground_ticks`
+    ///   sharp-turn traction reduction (`|steering| > 45 deg`) for Halo CE's signature drifty hover slide.
+    /// - Quadratic time-optimal yaw angular velocity torque (`desired_wz = sqrt(|steer| * 0.00698) * sign`,
+    ///   clamped angular accel `±0.00349 rad/tick^2`) for authentic yaw momentum.
+    /// - Authentic CE `[JUMP]` / `[CROUCH]` nose-lift wheelie (`flags bit 3`): reduces `max_speed *= 0.80`,
+    ///   pitches nose UP (`-0.005818` around `+left`), and adds upward hover lift (`+0.004 wu/tick^2`)
+    ///   plus airborne ledge-clearance push (`airborne_ticks < 30`).
     fn step_ghost(
         &mut self,
         vi: usize,
@@ -2780,76 +2973,260 @@ impl World {
         col: CollisionWorld<'_>,
     ) {
         let mut v = self.vehicles[vi];
-        let mut target_pitch = 0.0f32;
-        let mut target_roll = 0.0f32;
-        let mut boosting = false;
-        let mut accel_effort = 0.0f32;
-        if let Some(di) = human_driver {
-            // Retail Halo CE Ghost (`update_alien_scout_physics`): fast omnidirectional hover craft
-            // steering smoothly toward camera look yaw, with crisp forward acceleration & optional boost surge!
-            let want_yaw = self.bipeds[di].yaw;
-            let diff = wrap_angle(want_yaw - v.yaw);
-            if (cv.jump || cv.throw_grenade) && cv.move_forward > 0.25 && v.boost_cooldown == 0 {
-                v.boost_cooldown = 30; // 1.0s plasma boost surge (matches Banshee `[JUMP]` boost!)
-            } else if cv.crouch && cv.move_forward > 0.25 {
-                v.boost_cooldown = v.boost_cooldown.max(4);
-            }
-            boosting = v.boost_cooldown > 0 && cv.move_forward > 0.15;
-            let max_turn = if boosting { 0.072 } else { 0.125 };
-            v.yaw = wrap_angle(v.yaw + diff.clamp(-max_turn, max_turn));
-            let (sy, cy) = sim_sin_cos(v.yaw);
-            let fwd = [cy, sy];
-            let right = [sy, -cy];
-            let max_spd = if boosting { 9.8f32 } else { 7.4f32 };
-            let accel = if boosting { 26.0 * DT } else { 18.5 * DT };
-            let f_in = if boosting { 1.0 } else { cv.move_forward };
-            let r_in = if boosting { cv.move_right * 0.45 } else { cv.move_right * 0.88 };
-            let desired_vx = (fwd[0] * f_in + right[0] * r_in) * max_spd;
-            let desired_vy = (fwd[1] * f_in + right[1] * r_in) * max_spd;
-            let dvx = desired_vx - v.vel[0];
-            let dvy = desired_vy - v.vel[1];
-            let dv_len = sqrtf_approx(dvx * dvx + dvy * dvy);
-            if dv_len > accel && dv_len > 1e-4 {
-                let s = accel / dv_len;
-                v.vel[0] += dvx * s;
-                v.vel[1] += dvy * s;
-            } else {
-                v.vel[0] = desired_vx;
-                v.vel[1] = desired_vy;
-            }
-            let spd = sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
-            if spd > max_spd {
-                let s = max_spd / spd;
-                v.vel[0] *= s;
-                v.vel[1] *= s;
-            }
-            let fwd_spd = (v.vel[0] * fwd[0] + v.vel[1] * fwd[1]).max(0.0);
-            let throttle_mag = sqrtf_approx(f_in * f_in + r_in * r_in).clamp(0.0, 1.0);
-            accel_effort = if boosting {
-                1.35
-            } else {
-                ((fwd_spd / 7.4).clamp(0.0, 1.0) * 0.65 + throttle_mag * 0.45).clamp(0.0, 1.05)
-            };
-            let target_rpm = if boosting {
-                1.0
-            } else {
-                // Keep normal cruise RPM <= 0.84 so online clients cleanly distinguish boost surge (`>= 0.90`)!
-                (0.26 + (spd / 7.4).clamp(0.0, 1.0) * 0.48 + throttle_mag * 0.10).clamp(0.24, 0.84)
-            };
-            v.engine_rpm += (target_rpm - v.engine_rpm) * 0.22;
-            // Nose lifts slightly upward when accelerating/boosting (iconic Halo Ghost hover stance!)
-            // and banks smoothly into turns & lateral strafes.
-            target_pitch = if boosting {
-                0.13
-            } else {
-                (f_in * 0.085).clamp(-0.10, 0.11)
-            };
-            target_roll = (-r_in * 0.20 - diff.clamp(-0.5, 0.5) * 0.36).clamp(-0.30, 0.30);
+        v.boost_cooldown = 0; // Retail Halo CE Ghost has NO Halo-2 boost surge!
 
-            // Twin rapid-fire Ghost Plasma Cannons (paused during plasma boost)!
-            // Ghost cannons track horizontally with the hull yaw only — vertical camera look never tilts shots.
-            if cv.fire && !boosting && allow_proj_fire && v.fire_cooldown == 0 {
+        // Guard uninitialized basis (e.g. direct test setup)
+        if dot3(v.forward, v.forward) < 0.5 || dot3(v.up, v.up) < 0.5 {
+            let (sy0, cy0) = sim_sin_cos(v.yaw);
+            v.forward = [cy0, sy0, 0.0];
+            v.up = [0.0, 0.0, 1.0];
+        }
+        let left = cross3(v.up, v.forward);
+        let mut lin_vel = [v.vel[0] * DT, v.vel[1] * DT, v.vel[2] * DT]; // wu/tick
+        let mut ang_vel = v.ang_vel; // rad/tick
+
+        // Retail Halo CE `ghost.phys` antigravity levitation (`antigrav_height = 0.75`):
+        // rises visibly to `0.58 wu` (+ gentle hover bob) when piloted, settles to `0.26 wu` when parked.
+        let hover_bob = if human_driver.is_some() {
+            let (bs, _) = sim_sin_cos((self.tick_count as f32) * 0.14 + (vi as f32) * 1.7);
+            0.024 * bs
+        } else {
+            0.0
+        };
+        let target_hover_h = if human_driver.is_some() { 0.58 + hover_bob } else { 0.26 };
+
+        // Probe terrain underneath Ghost (4 antigrav points when piloted, 1 center probe when parked)
+        // to compute exact `ground_z`, terrain normal, `grounded_ratio`, and hull ground-scrape state.
+        let mut has_ground_below = false;
+        let mut ground_n = [0.0f32, 0.0, 1.0];
+        let mut grounded_ratio = 0.0f32;
+        let mut hull_scrape = false;
+        if !col.tris.is_empty() {
+            let center_probe = [v.pos[0], v.pos[1], v.pos[2] + 1.2];
+            if let Some(gh) = raycast_world(center_probe, [0.0, 0.0, -1.0], 6.0, col) {
+                v.ground_z = gh.point[2];
+                has_ground_below = true;
+                let center_clr = v.pos[2] - gh.point[2];
+                if human_driver.is_some() {
+                    let pts = [
+                        [0.55f32, 0.42f32],
+                        [0.55, -0.42],
+                        [-0.45, 0.42],
+                        [-0.45, -0.42],
+                    ];
+                    let mut grd_hits = 0u8;
+                    let mut n_sum = [0.0f32; 3];
+                    let mut n_cnt = 0u8;
+                    for &[lx, ly] in &pts {
+                        let px = v.pos[0] + v.forward[0] * lx + left[0] * ly;
+                        let py = v.pos[1] + v.forward[1] * lx + left[1] * ly;
+                        let pz = v.pos[2] + v.forward[2] * lx + left[2] * ly;
+                        if let Some(h) = raycast_world([px, py, pz + 0.85], [0.0, 0.0, -1.0], 2.6, col) {
+                            let clr = pz - h.point[2];
+                            if clr <= target_hover_h + 0.42 {
+                                grd_hits += 1;
+                            }
+                            if clr < 0.24 {
+                                hull_scrape = true;
+                            }
+                            if h.normal[2] >= 0.45 {
+                                n_sum[0] += h.normal[0];
+                                n_sum[1] += h.normal[1];
+                                n_sum[2] += h.normal[2];
+                                n_cnt += 1;
+                            }
+                        }
+                    }
+                    grounded_ratio = (grd_hits as f32) * 0.25;
+                    if n_cnt > 0 {
+                        ground_n = norm3([n_sum[0] * 0.65, n_sum[1] * 0.65, n_sum[2].max(0.8)], [0.0, 0.0, 1.0]);
+                    } else if gh.normal[2] >= 0.45 {
+                        ground_n = norm3([gh.normal[0] * 0.65, gh.normal[1] * 0.65, gh.normal[2].max(0.8)], [0.0, 0.0, 1.0]);
+                    }
+                } else {
+                    if center_clr <= target_hover_h + 0.42 {
+                        grounded_ratio = 1.0;
+                    }
+                    if center_clr < 0.20 {
+                        hull_scrape = true;
+                    }
+                    if gh.normal[2] >= 0.45 {
+                        ground_n = norm3([gh.normal[0] * 0.65, gh.normal[1] * 0.65, gh.normal[2].max(0.8)], [0.0, 0.0, 1.0]);
+                    }
+                }
+            }
+        } else {
+            has_ground_below = true;
+            v.ground_z = 0.0;
+            let clr = v.pos[2];
+            if clr <= target_hover_h + 0.42 {
+                grounded_ratio = 1.0;
+            }
+            if clr < 0.20 {
+                hull_scrape = true;
+            }
+        }
+
+        // Exact Blam! `compute_airborne_ticks` (`vehicles.c:895-927`):
+        // hull-scrape (flag bit 1) increments `on_ground_ticks`, antigrav contact (flag bit 4) clears `airborne_ticks`.
+        if hull_scrape {
+            v.airborne_ticks = 0;
+            v.on_ground_ticks = v.on_ground_ticks.saturating_add(1);
+        } else if grounded_ratio > 0.0 {
+            v.airborne_ticks = 0;
+            v.on_ground_ticks = 0;
+        } else {
+            v.airborne_ticks = v.airborne_ticks.saturating_add(1);
+            v.on_ground_ticks = 0;
+        }
+
+        let mut accel_effort = 0.0f32;
+        let mut wheelie_lift = 0.0f32;
+
+        if let Some(di) = human_driver {
+            // Exact Blam! `vehicle_update` (`vehicles.c:2482-2496`): steering angle & CE wheelie flag
+            let want_yaw = self.bipeds[di].yaw;
+            let (ws, wc) = sim_sin_cos(want_yaw);
+            let desired_facing = [wc, ws, 0.0];
+            let steer_cross = dot3(left, desired_facing);
+            let steer_dot = dot3(v.forward, desired_facing);
+            let steering = lib_atan2(steer_cross, steer_dot);
+            let wheelie = cv.jump || cv.crouch;
+
+            // Stick throttle in local frame (`+i = forward`, `+j = left = -move_right`), normalized to unit circle
+            let mut ti = cv.move_forward.clamp(-1.0, 1.0);
+            let mut tj = -cv.move_right.clamp(-1.0, 1.0);
+            let tmag2 = ti * ti + tj * tj;
+            if tmag2 > 1.0 {
+                let inv = 1.0 / sqrtf_approx(tmag2);
+                ti *= inv;
+                tj *= inv;
+            }
+            let throttle_mag = sqrtf_approx(tmag2).min(1.0);
+
+            if v.up[2] > -0.2 {
+                // 1. Local-space hover thrust (`vehicles.c:2153-2185`), scaled by `v.hover`
+                if v.hover > 0.0 {
+                    let max_speed = GHOST_MAX_SPEED_TICK * if wheelie { 0.80 } else { 1.0 };
+                    let mut max_accel = GHOST_MAX_ACCEL_TICK;
+                    if v.on_ground_ticks > 0 && steering.abs() > GHOST_SHARP_TURN_RAD {
+                        let reduction = (v.on_ground_ticks as f32 * 0.05).min(0.98);
+                        max_accel *= 1.0 - reduction;
+                    }
+                    let local_vi = dot3(lin_vel, v.forward);
+                    let local_vj = dot3(lin_vel, left);
+                    let mut acc_i = max_speed * ti - local_vi;
+                    let mut acc_j = max_speed * tj - local_vj;
+                    let amag2 = acc_i * acc_i + acc_j * acc_j;
+                    if amag2 > max_accel * max_accel && amag2 > 1e-12 {
+                        let s = max_accel / sqrtf_approx(amag2);
+                        acc_i *= s;
+                        acc_j *= s;
+                    }
+                    let w_acc = [
+                        (v.forward[0] * acc_i + left[0] * acc_j) * v.hover,
+                        (v.forward[1] * acc_i + left[1] * acc_j) * v.hover,
+                        (v.forward[2] * acc_i + left[2] * acc_j) * v.hover,
+                    ];
+                    lin_vel[0] += w_acc[0];
+                    lin_vel[1] += w_acc[1];
+                    lin_vel[2] += w_acc[2];
+
+                    // 2. Quadratic time-optimal yaw angular-velocity torque (`vehicles.c:2187-2206`)
+                    let cur_wz = dot3(v.up, ang_vel);
+                    let sign = if steering > 0.0 {
+                        1.0
+                    } else if steering < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let mut desired_wz = sqrtf_approx(steering.abs() * GHOST_YAW_DESIRED_K) * sign;
+                    if desired_wz.abs() > 1e-6 && (steering / desired_wz) < 2.0 {
+                        desired_wz = steering * 0.5;
+                    }
+                    let yaw_err = (desired_wz - cur_wz)
+                        .clamp(-GHOST_YAW_ACCEL_TICK, GHOST_YAW_ACCEL_TICK)
+                        * v.hover;
+                    ang_vel[0] += v.up[0] * yaw_err;
+                    ang_vel[1] += v.up[1] * yaw_err;
+                    ang_vel[2] += v.up[2] * yaw_err;
+                }
+
+                // 3. Airborne self-leveling pitch/roll damping + air throttle trim (`vehicles.c:2208-2294`)
+                if v.hover < 1.0 {
+                    let air_scale = 1.0 - v.hover;
+                    let f2_len = sqrtf_approx(v.forward[0] * v.forward[0] + v.forward[1] * v.forward[1]).max(1e-4);
+                    let l2_len = sqrtf_approx(left[0] * left[0] + left[1] * left[1]).max(1e-4);
+                    let fwd2 = [v.forward[0] / f2_len, v.forward[1] / f2_len];
+                    let left2 = [left[0] / l2_len, left[1] / l2_len];
+                    let (torque_a, torque_b) = if v.up[2] > 0.0 {
+                        let align_i = v.up[0] * fwd2[0] + v.up[1] * fwd2[1];
+                        let align_j = v.up[0] * left2[0] + v.up[1] * left2[1];
+                        let rate_i = ang_vel[0] * left2[0] + ang_vel[1] * left2[1];
+                        let rate_j = -(ang_vel[0] * fwd2[0] + ang_vel[1] * fwd2[1]);
+                        let level_i = -align_i - 15.0 * rate_i;
+                        let level_j = -align_j - 15.0 * rate_j;
+                        let sign_a = if ti * level_i > 0.0 { 1.0 } else if ti * level_i < 0.0 { -1.0 } else { 0.0 };
+                        let sign_b = if tj * level_j > 0.0 { 1.0 } else if tj * level_j < 0.0 { -1.0 } else { 0.0 };
+                        let ctrl_i = ti * (level_i.abs() * sign_a + 1.0).clamp(0.3, 2.5) * 0.0015514038;
+                        let ctrl_j = tj * (level_j.abs() * sign_b + 1.0).clamp(0.3, 2.5) * 0.0015514038;
+                        let level_scale = (1.0 - v.up[2]) * 0.0038785094 + 0.0022;
+                        (level_scale * level_i + ctrl_i, level_scale * level_j + ctrl_j)
+                    } else {
+                        (ti * 0.0015514038, tj * 0.0015514038)
+                    };
+                    ang_vel[0] += (left[0] * torque_a - v.forward[0] * torque_b) * air_scale;
+                    ang_vel[1] += (left[1] * torque_a - v.forward[1] * torque_b) * air_scale;
+                    ang_vel[2] += (left[2] * torque_a - v.forward[2] * torque_b) * air_scale;
+                }
+
+                // 4. Grounded antigrav pitch/roll cushion stabilization + subtle turn/strafe banking
+                if v.hover > 0.0 {
+                    let w_pitch = dot3(ang_vel, left);
+                    let w_roll = dot3(ang_vel, v.forward);
+                    let cur_pitch_rel = dot3(v.forward, ground_n);
+                    let target_pitch_rel = (ti * 0.035).clamp(-0.05, 0.05);
+                    let cur_roll_rel = -dot3(left, ground_n);
+                    let target_roll_rel = (-cv.move_right * 0.16 - steering.clamp(-0.6, 0.6) * 0.24).clamp(-0.26, 0.26);
+                    let dpitch = ((cur_pitch_rel - target_pitch_rel) * 0.032 - w_pitch * 0.24) * v.hover;
+                    let droll = ((cur_roll_rel - target_roll_rel) * 0.045 - w_roll * 0.28) * v.hover;
+                    ang_vel[0] += left[0] * dpitch + v.forward[0] * droll;
+                    ang_vel[1] += left[1] * dpitch + v.forward[1] * droll;
+                    ang_vel[2] += left[2] * dpitch + v.forward[2] * droll;
+                }
+
+                // 5. Authentic Halo CE `[JUMP]` / `[CROUCH]` nose-lift wheelie (`vehicles.c:2296-2344`)
+                if wheelie {
+                    let spd_frac = (dot3(v.forward, lin_vel) / GHOST_MAX_SPEED_TICK).clamp(0.0, 1.0);
+                    if spd_frac > 0.0 {
+                        let w_torque = spd_frac * v.hover * GHOST_WHEELIE_PITCH_TORQUE;
+                        ang_vel[0] += left[0] * w_torque;
+                        ang_vel[1] += left[1] * w_torque;
+                        ang_vel[2] += left[2] * w_torque;
+                        wheelie_lift = spd_frac * v.hover * GHOST_WHEELIE_LIFT_ACCEL;
+                    }
+                    if v.airborne_ticks > 0 {
+                        let axis = norm3(cross3(left, [0.0, 0.0, 1.0]), v.forward);
+                        let fade = (1.0 - (v.airborne_ticks as f32) / 30.0).clamp(0.0, 1.0);
+                        let air_w = (1.0 - v.hover) * fade;
+                        lin_vel[0] += axis[0] * (air_w * 0.002);
+                        lin_vel[1] += axis[1] * (air_w * 0.002);
+                        lin_vel[2] += axis[2] * (air_w * 0.002) + air_w * 0.001;
+                    }
+                }
+            }
+
+            let spd_wu = sqrtf_approx(lin_vel[0] * lin_vel[0] + lin_vel[1] * lin_vel[1]) * 30.0;
+            let spd_norm = (spd_wu / (GHOST_MAX_SPEED_TICK * 30.0)).clamp(0.0, 1.0);
+            accel_effort = (spd_norm * 0.65 + throttle_mag * 0.35).clamp(0.0, 1.0);
+            let target_rpm = (0.26 + spd_norm * 0.56 + throttle_mag * 0.10).clamp(0.24, 0.92);
+            v.engine_rpm += (target_rpm - v.engine_rpm) * 0.22;
+
+            // Twin rapid-fire Ghost Plasma Cannons (horizontal hull yaw only; usable during wheelie!)
+            if cv.fire && allow_proj_fire && v.fire_cooldown == 0 {
                 v.fire_cooldown = 5;
+                let (sy, cy) = sim_sin_cos(v.yaw);
                 let dir = [cy, sy, 0.0];
                 for side in [-0.36f32, 0.36f32] {
                     let m = v.local_to_world([0.78, -side, 0.18]);
@@ -2869,60 +3246,76 @@ impl World {
                 self.emit_sound(v.pos, 14.0, self.bipeds[di].team);
             }
         } else {
-            v.vel[0] *= 0.86;
-            v.vel[1] *= 0.86;
+            // Parked Ghost settles gently on ground cushion
+            let drag = if grounded_ratio > 0.0 { 0.86 } else { 1.0 - GHOST_AIR_FRICTION };
+            lin_vel[0] *= drag;
+            lin_vel[1] *= drag;
+            ang_vel = [ang_vel[0] * 0.80, ang_vel[1] * 0.80, ang_vel[2] * 0.80];
+            // Gently level hull toward ground normal
+            let cur_pitch_rel = dot3(v.forward, ground_n);
+            let cur_roll_rel = -dot3(left, ground_n);
+            ang_vel[0] += left[0] * (cur_pitch_rel * 0.04) + v.forward[0] * (cur_roll_rel * 0.05);
+            ang_vel[1] += left[1] * (cur_pitch_rel * 0.04) + v.forward[1] * (cur_roll_rel * 0.05);
+            ang_vel[2] += left[2] * (cur_pitch_rel * 0.04) + v.forward[2] * (cur_roll_rel * 0.05);
             v.engine_rpm = (v.engine_rpm - 0.05).max(0.0);
-            v.boost_cooldown = v.boost_cooldown.saturating_sub(1);
         }
         v.drive_speed += (accel_effort - v.drive_speed) * 0.22;
-        v.pitch += (target_pitch - v.pitch) * 0.18;
-        v.roll += (target_roll - v.roll) * 0.18;
 
-        // Reconstruct full 3D orthonormal `(forward, up)` basis from `(yaw, pitch, roll)`
-        // so both the Ghost hull & seated Spartan pitch and bank cleanly together (and sync over MP!).
-        let (sy, cy) = sim_sin_cos(v.yaw);
-        let (sp, cp) = sim_sin_cos(v.pitch);
-        let (sr, cr) = sim_sin_cos(v.roll);
-        let fwd_3d = [cy * cp, sy * cp, sp];
-        let base_left = [-sy, cy, 0.0];
-        let base_up = [-cy * sp, -sy * sp, cp];
-        let up_3d = [
-            base_up[0] * cr + base_left[0] * sr,
-            base_up[1] * cr + base_left[1] * sr,
-            base_up[2] * cr + base_left[2] * sr,
-        ];
-        v.forward = norm3(fwd_3d, [cy, sy, 0.0]);
-        v.up = norm3(up_3d, [0.0, 0.0, 1.0]);
+        // Retail `ghost.phys` air friction (`0.0025`) & safe angular velocity clamp
+        let air_keep = 1.0 - GHOST_AIR_FRICTION;
+        lin_vel[0] *= air_keep;
+        lin_vel[1] *= air_keep;
+        ang_vel = [ang_vel[0] * air_keep, ang_vel[1] * air_keep, ang_vel[2] * air_keep];
+        let av2 = dot3(ang_vel, ang_vel);
+        if av2 > 0.24 * 0.24 {
+            let s = 0.24 / sqrtf_approx(av2);
+            ang_vel = [ang_vel[0] * s, ang_vel[1] * s, ang_vel[2] * s];
+        }
 
-        // Retail Halo CE `ghost.phys` antigravity levitation (`antigrav_height = 0.75`):
-        // rises visibly to `0.58 wu` (+ gentle hover bob) when piloted, settles gently to `0.26 wu` when parked!
-        // Always track exact `v.ground_z` underneath so the dark ground shadow stays planted on the terrain!
-        let hover_bob = if human_driver.is_some() {
-            let (bs, _) = sim_sin_cos((self.tick_count as f32) * 0.14 + (vi as f32) * 1.7);
-            0.024 * bs + if boosting { 0.06 } else { 0.0 }
-        } else {
-            0.0
-        };
-        let target_hover_h = if human_driver.is_some() { 0.58 + hover_bob } else { 0.26 };
-        let probe = [v.pos[0], v.pos[1], v.pos[2] + 1.2];
-        if let Some(gh) = raycast_world(probe, [0.0, 0.0, -1.0], 6.0, col) {
-            v.ground_z = gh.point[2];
-            let want_z = gh.point[2] + target_hover_h;
+        // Integrate 3D basis via Rodrigues rotation & sync Euler angles
+        let (mut new_fwd, mut new_up) = rotate_basis_by_ang_vel(v.forward, v.up, ang_vel);
+        // Clamp extreme pitch/roll so Ghost stays upright & controllable over steep Blood Gulch dunes
+        if new_up[2] < 0.45 {
+            new_up = norm3([new_up[0], new_up[1], 0.45], [0.0, 0.0, 1.0]);
+            let d = dot3(new_fwd, new_up);
+            new_fwd = norm3(
+                [new_fwd[0] - new_up[0] * d, new_fwd[1] - new_up[1] * d, new_fwd[2] - new_up[2] * d],
+                v.forward,
+            );
+        }
+        v.forward = new_fwd;
+        v.up = new_up;
+        v.ang_vel = ang_vel;
+        let new_left = cross3(v.up, v.forward);
+        let f_xy = sqrtf_approx(v.forward[0] * v.forward[0] + v.forward[1] * v.forward[1]).max(1e-4);
+        v.yaw = lib_atan2(v.forward[1], v.forward[0]);
+        v.pitch = lib_atan2(v.forward[2], f_xy);
+        v.roll = lib_atan2(-new_left[2], v.up[2]);
+
+        // Vertical antigravity hover cushion spring (`antigrav_height = 0.75`) + wheelie lift
+        if has_ground_below {
+            let want_z = v.ground_z + target_hover_h;
             let dz = want_z - v.pos[2];
             if dz > -0.35 {
-                // Within antigrav cushion -> smooth damped hover spring
-                v.vel[2] = (v.vel[2] + dz * 26.0 * DT) * 0.78;
+                lin_vel[2] = (lin_vel[2] + dz * (26.0 * DT * DT) + wheelie_lift) * 0.78;
                 v.on_ground = dz.abs() < 0.65;
             } else {
-                // Airborne off a dune crest -> natural gravity arc until back in cushion!
-                v.vel[2] += GRAVITY * DT;
+                lin_vel[2] += GRAVITY * DT * DT + wheelie_lift;
                 v.on_ground = false;
             }
         } else {
-            v.vel[2] += GRAVITY * DT;
+            lin_vel[2] += GRAVITY * DT * DT + wheelie_lift;
             v.on_ground = false;
         }
 
+        // Update Blam! `vehicle.hover` (`vehicles.c:2356-2388`): ramps `±0.1/tick` toward grounded ratio
+        let hover_max = v.up[2].max(0.4);
+        let hover_target = (grounded_ratio * hover_max).clamp(0.0, 1.0);
+        let dh = (hover_target - v.hover).clamp(-0.1, 0.1);
+        v.hover = (v.hover + dh).clamp(0.0, 1.0);
+
+        // Convert tick velocity back to wu/s and integrate position with solid wall/floor collision
+        v.vel = [lin_vel[0] * 30.0, lin_vel[1] * 30.0, lin_vel[2] * 30.0];
         let next_pos = [
             v.pos[0] + v.vel[0] * DT,
             v.pos[1] + v.vel[1] * DT,
@@ -2939,7 +3332,7 @@ impl World {
         } else {
             v.pos = next_pos;
             v.ground_z = 0.0;
-            if v.pos[2] < target_hover_h {
+            if v.pos[2] < target_hover_h && v.vel[2] < 0.0 {
                 v.pos[2] = target_hover_h;
                 v.vel[2] = 0.0;
                 v.on_ground = true;
@@ -2981,10 +3374,17 @@ impl World {
         self.vehicles[vi] = v;
     }
 
-    /// Wave 4: Authoritative Covenant Banshee 3D flight physics (Local Practice + Online Arena):
-    /// camera-steered pitch/yaw, hover stall on reverse stick, `[JUMP]` boost surge, twin wingtip
-    /// plasma cannons (`[R]`), secondary Fuel Rod Mortar (`[L]` / `throw_grenade`), anti-ceiling
-    /// clamp, aerodynamic bank roll, and high-speed splatter.
+    /// Retail Halo CE Banshee 3D flight physics (`ChupathingyCE/source/units/vehicles.c:update_alien_fighter_physics_new`,
+    /// lines 936-1049) + `b40.map` `banshee.vehi`/`banshee.phys` tag parameters:
+    /// - NO Halo-2 boost surge (`1.42x` removed) and NO lateral drone-strafe (`move_right * 2.4` removed)!
+    /// - Forward-speed throttle seek (`v.drive_speed` seeking `+0.220 wu/tick = 6.60 wu/s` forward or
+    ///   `-0.030 wu/tick = -0.90 wu/s` hover-stall reverse via `accel=0.008`, `decel=0.016`).
+    /// - `desired_velocity = forward * speed` with `blam_compute_acceleration` clamped by `throttle * accel/decel`
+    ///   for authentic wide drifting flight arcs where momentum carries naturally through turns!
+    /// - Automatic aerodynamic banking from `cross2d(desired_fwd, vel) / max_fwd * bank_angle` (+ subtle rudder
+    ///   roll from stick X without drone-strafing), `+15 deg` retail flight `pitch_bias`, smooth 3D angular-velocity
+    ///   tracking (`max_pitch_rate = 0.200 rad/tick`), subtle gravity sag when stalled/unoccupied, and ground
+    ///   antigrav cushion (`body antigrav h=0.75`).
     fn step_banshee(
         &mut self,
         vi: usize,
@@ -2994,41 +3394,128 @@ impl World {
         col: CollisionWorld<'_>,
     ) {
         let mut v = self.vehicles[vi];
-        let mut target_roll = 0.0f32;
+        if dot3(v.forward, v.forward) < 0.5 || dot3(v.up, v.up) < 0.5 {
+            let (sy0, cy0) = sim_sin_cos(v.yaw);
+            v.forward = [cy0, sy0, 0.0];
+            v.up = [0.0, 0.0, 1.0];
+        }
+
         if let Some(di) = human_driver {
+            let mut lin_vel = [v.vel[0] * DT, v.vel[1] * DT, v.vel[2] * DT]; // wu/tick
+            let mut ang_vel = v.ang_vel; // rad/tick
+            let cur_left = cross3(v.up, v.forward);
+
+            // 1. Forward-speed throttle seek (`vehicles.c:2565-2582`):
+            //    forward -> +6.60 wu/s, neutral -> smooth slowdown/sag, back -> -0.90 wu/s hover-stall.
+            let target_speed = if cv.move_forward > 0.08 {
+                cv.move_forward.clamp(0.0, 1.0) * BANSHEE_MAX_FWD_TICK
+            } else if cv.move_forward < -0.08 {
+                cv.move_forward.clamp(-1.0, 0.0) * BANSHEE_MAX_REV_TICK
+            } else {
+                0.0
+            };
+            blam_speed_seek(
+                &mut v.drive_speed,
+                BANSHEE_MAX_FWD_TICK,
+                BANSHEE_MAX_REV_TICK,
+                BANSHEE_ACCEL_TICK,
+                BANSHEE_DECEL_TICK,
+                target_speed,
+                1.0,
+            );
+
+            // 2. Desired velocity along hull forward + Blam! `compute_acceleration` (`vehicles.c:962-974`)
+            let desired_vel = [
+                v.forward[0] * v.drive_speed,
+                v.forward[1] * v.drive_speed,
+                v.forward[2] * v.drive_speed,
+            ];
+            let throttle = if v.drive_speed >= 0.0 {
+                (v.drive_speed / BANSHEE_MAX_FWD_TICK).clamp(0.0, 1.0)
+            } else {
+                (-v.drive_speed / BANSHEE_MAX_REV_TICK).clamp(0.0, 1.0)
+            };
+            let accel = blam_compute_acceleration(
+                desired_vel,
+                lin_vel,
+                throttle * BANSHEE_ACCEL_TICK,
+                throttle * BANSHEE_DECEL_TICK,
+            );
+            lin_vel[0] += accel[0];
+            lin_vel[1] += accel[1];
+            lin_vel[2] += accel[2] - BLAM_GRAVITY_TICK;
+
+            // Ground antigrav cushion (`banshee.phys`: body antigrav height = 0.75, strength = 1.0)
+            // so low terrain skims glide smoothly without abrupt scraping!
+            let floor_height = if !col.tris.is_empty() {
+                raycast_world([v.pos[0], v.pos[1], v.pos[2] + 0.5], [0.0, 0.0, -1.0], 2.0, col)
+                    .map(|h| v.pos[2] - h.point[2])
+            } else {
+                Some(v.pos[2])
+            };
+            if let Some(h) = floor_height {
+                if h < 0.75 {
+                    let ge = (1.0 - h.max(0.0) / 0.75).clamp(0.0, 1.0);
+                    let ag = (ge * ge * BLAM_GRAVITY_TICK * 1.45 - lin_vel[2] * 0.08).max(0.0);
+                    lin_vel[2] += ag;
+                }
+            }
+
+            // Mild aerodynamic drag when stalled/coasting
+            if throttle < 0.05 {
+                lin_vel[0] *= 0.992;
+                lin_vel[1] *= 0.992;
+            }
+
+            // 3. 3D desired orientation + retail +15° pitch_bias + automatic aerodynamic banking (`vehicles.c:976-1015`)
             let want_yaw = self.bipeds[di].yaw;
-            let want_pitch = self.bipeds[di].pitch.clamp(-0.92, 0.92);
-            let ydiff = wrap_angle(want_yaw - v.yaw);
-            v.yaw = wrap_angle(v.yaw + ydiff.clamp(-0.095, 0.095));
-            v.pitch += (want_pitch - v.pitch) * 0.18;
-            target_roll = (-cv.move_right * 0.36 - ydiff.clamp(-0.6, 0.6) * 0.65).clamp(-0.48, 0.48);
-            // Sync retail `vehicle steering` (±30° dual tail rudders) through existing `steer_angle` wire field!
-            let want_rudder = (-cv.move_right * 0.65 - ydiff.clamp(-0.6, 0.6) * 0.95).clamp(-1.0, 1.0) * WARTHOG_MAX_TURN_RAD;
+            let want_pitch = self.bipeds[di].pitch.clamp(-0.85, 0.85);
+            let (ws, wc) = sim_sin_cos(want_yaw);
+            let (ps, pc) = sim_sin_cos(want_pitch);
+            let raw_fwd = [wc * pc, ws * pc, ps];
+            let raw_up = norm3(
+                [-raw_fwd[0] * raw_fwd[2], -raw_fwd[1] * raw_fwd[2], 1.0 - raw_fwd[2] * raw_fwd[2]],
+                [1.0, 0.0, 0.0],
+            );
+            // Apply retail `banshee.vehi` `+15°` flight pitch bias, clamped safely away from vertical poles
+            let eff_bias = if want_pitch > 0.65 {
+                BANSHEE_PITCH_BIAS * ((0.92 - want_pitch) / 0.27).clamp(0.0, 1.0)
+            } else {
+                BANSHEE_PITCH_BIAS
+            };
+            let (des_fwd, mut des_up) = blam_pitch_vectors(raw_fwd, raw_up, eff_bias);
+
+            // Automatic aerodynamic banking proportional to `cross2d(desired_fwd, vel) / max_fwd * bank_angle`
+            // plus subtle rudder roll from stick X (ZERO lateral drone-strafing!).
+            let slip = (des_fwd[0] * lin_vel[1] - des_fwd[1] * lin_vel[0]) / BANSHEE_MAX_FWD_TICK;
+            let bank = (slip * BANSHEE_BANK_ANGLE + cv.move_right * 0.35).clamp(-1.18, 1.18);
+            des_up = blam_yaw_vector(des_up, des_fwd, bank);
+            let des_left = norm3(cross3(des_up, des_fwd), [-ws, wc, 0.0]);
+
+            // Smooth 3D angular-velocity tracking with inertia (clamped by `max_pitch_rate = 0.200 rad/tick`)
+            let (axis, angle) = basis_rotation_error(v.forward, cur_left, v.up, des_fwd, des_left, des_up);
+            let desired_omega = angle * BANSHEE_MAX_PITCH_RATE * (1.0 / core::f32::consts::PI);
+            let des_av = [axis[0] * desired_omega, axis[1] * desired_omega, axis[2] * desired_omega];
+            ang_vel[0] += (des_av[0] - ang_vel[0]) * 0.45;
+            ang_vel[1] += (des_av[1] - ang_vel[1]) * 0.45;
+            ang_vel[2] += (des_av[2] - ang_vel[2]) * 0.45;
+            let av2 = dot3(ang_vel, ang_vel);
+            if av2 > BANSHEE_MAX_PITCH_RATE * BANSHEE_MAX_PITCH_RATE {
+                let s = BANSHEE_MAX_PITCH_RATE / sqrtf_approx(av2);
+                ang_vel = [ang_vel[0] * s, ang_vel[1] * s, ang_vel[2] * s];
+            }
+
+            let (new_fwd, new_up) = rotate_basis_by_ang_vel(v.forward, v.up, ang_vel);
+            v.forward = new_fwd;
+            v.up = new_up;
+            v.ang_vel = ang_vel;
+
+            // Sync retail ±30° dual tail rudders through existing `steer_angle` wire field
+            let want_rudder = (-slip * 0.85 - cv.move_right * 0.55).clamp(-1.0, 1.0) * WARTHOG_MAX_TURN_RAD;
             v.steer_angle += (want_rudder - v.steer_angle) * 0.28;
 
-            let (sy, cy) = sim_sin_cos(v.yaw);
-            let (sp, cp) = sim_sin_cos(v.pitch);
-            let dir = [cy * cp, sy * cp, sp];
-            let right = [sy, -cy, 0.0];
-
-            // Halo CE Banshee flight model: forward = sprint flight, neutral = steady forward cruise,
-            // reverse = hover/air-brake stall with gentle sink, jump = boost surge!
-            let boost = if cv.jump { 1.42 } else { 1.0 };
-            let thrust = if cv.move_forward < -0.15 {
-                0.55 // air-brake / stall hover
-            } else {
-                (3.4 + cv.move_forward.max(0.0) * 4.2) * boost
-            };
-            let lateral = cv.move_right * 2.4;
-            let sink_z = if cv.move_forward < -0.15 { -0.45 } else { 0.0 };
-            let want_vx = dir[0] * thrust + right[0] * lateral;
-            let want_vy = dir[1] * thrust + right[1] * lateral;
-            let want_vz = dir[2] * thrust + sink_z;
-            v.vel[0] += (want_vx - v.vel[0]) * 0.16;
-            v.vel[1] += (want_vy - v.vel[1]) * 0.16;
-            v.vel[2] += (want_vz - v.vel[2]) * 0.16;
-
             // Soft anti-ceiling clamp on Blood Gulch (keeps Banshee smoothly inside canyon skybox)
+            v.vel = [lin_vel[0] * 30.0, lin_vel[1] * 30.0, lin_vel[2] * 30.0];
             if v.pos[2] > 20.5 {
                 let over = (v.pos[2] - 20.5).clamp(0.0, 4.0);
                 v.vel[2] -= over * 1.8;
@@ -3040,32 +3527,35 @@ impl World {
             }
 
             let spd = v.speed_wu();
-            let target_rpm = (0.30 + (spd / 9.5).clamp(0.0, 1.0) * 0.70).clamp(0.28, 1.0);
+            let target_rpm = (0.28 + (spd / (BANSHEE_MAX_FWD_TICK * 30.0)).clamp(0.0, 1.0) * 0.62 + throttle * 0.10)
+                .clamp(0.28, 1.0);
             v.engine_rpm += (target_rpm - v.engine_rpm) * 0.18;
-            // Subtle pale-gold antigravity boost wisps only during active `[X]` surge (no giant pink center orbs!)
-            if cv.jump && (self.tick_count % 3) == 0 {
-                for side in [-1.035f32, 1.035f32] {
-                    let tip = v.local_to_world([-0.15, side, 0.10]);
-                    self.spawn_particle(tip, [-dir[0] * 1.4, -dir[1] * 1.4, 0.04], 0x9098_F0FF, 0.065, 5);
-                }
-            }
+
+            // Aim weapons along hull yaw & pilot aim pitch so shots land cleanly on reticle
+            let f_xy = sqrtf_approx(v.forward[0] * v.forward[0] + v.forward[1] * v.forward[1]).max(1e-4);
+            let hyaw = lib_atan2(v.forward[1], v.forward[0]);
+            let (hsy, hcy) = sim_sin_cos(hyaw);
+            let (asp, acp) = sim_sin_cos(want_pitch);
+            let aim_dir = [hcy * acp, hsy * acp, asp];
+            let aim_right = [hsy, -hcy, 0.0];
+            let _ = f_xy;
 
             // Primary Fire (`[R]`): Twin rapid-fire wingtip Plasma Cannons!
             if cv.fire && allow_proj_fire && v.fire_cooldown == 0 {
                 v.fire_cooldown = 5;
                 for side in [-0.52f32, 0.52f32] {
                     let m = [
-                        v.pos[0] + dir[0] * 1.05 + right[0] * side,
-                        v.pos[1] + dir[1] * 1.05 + right[1] * side,
-                        v.pos[2] + 0.45 + dir[2] * 1.05,
+                        v.pos[0] + aim_dir[0] * 1.05 + aim_right[0] * side,
+                        v.pos[1] + aim_dir[1] * 1.05 + aim_right[1] * side,
+                        v.pos[2] + 0.45 + aim_dir[2] * 1.05,
                     ];
-                    let bpivot = [v.pos[0] + right[0] * side, v.pos[1] + right[1] * side, v.pos[2] + 0.45];
-                    if !self.raycast_all_blocked_ignoring_vehicle(bpivot, dir, 1.08, col, Some(vi)) {
+                    let bpivot = [v.pos[0] + aim_right[0] * side, v.pos[1] + aim_right[1] * side, v.pos[2] + 0.45];
+                    if !self.raycast_all_blocked_ignoring_vehicle(bpivot, aim_dir, 1.08, col, Some(vi)) {
                         let _ = self.spawn_projectile(
                             ProjectileKind::PlasmaBolt,
                             di as u16,
                             m,
-                            [dir[0] * 15.5, dir[1] * 15.5, dir[2] * 15.5],
+                            [aim_dir[0] * 15.5, aim_dir[1] * 15.5, aim_dir[2] * 15.5],
                             45,
                         );
                     }
@@ -3079,21 +3569,21 @@ impl World {
             if cv.throw_grenade && allow_proj_fire && v.boost_cooldown == 0 {
                 v.boost_cooldown = 45; // 1.5s recharge between emerald plasma mortar bombs
                 let m = [
-                    v.pos[0] + dir[0] * 1.18,
-                    v.pos[1] + dir[1] * 1.18,
-                    v.pos[2] + 0.32 + dir[2] * 1.18,
+                    v.pos[0] + aim_dir[0] * 1.18,
+                    v.pos[1] + aim_dir[1] * 1.18,
+                    v.pos[2] + 0.32 + aim_dir[2] * 1.18,
                 ];
                 let bpivot = [v.pos[0], v.pos[1], v.pos[2] + 0.32];
-                if !self.raycast_all_blocked_ignoring_vehicle(bpivot, dir, 1.20, col, Some(vi)) {
+                if !self.raycast_all_blocked_ignoring_vehicle(bpivot, aim_dir, 1.20, col, Some(vi)) {
                     let _ = self.spawn_projectile(
                         ProjectileKind::FuelRod,
                         di as u16,
                         m,
-                        [dir[0] * 13.5, dir[1] * 13.5, dir[2] * 13.5 + 0.85],
+                        [aim_dir[0] * 13.5, aim_dir[1] * 13.5, aim_dir[2] * 13.5 + 0.85],
                         120,
                     );
                 }
-                self.spawn_particle(m, [dir[0] * 1.2, dir[1] * 1.2, 0.3], 0xFF48_FF60, 0.18, 6);
+                self.spawn_particle(m, [aim_dir[0] * 1.2, aim_dir[1] * 1.2, 0.3], 0xFF48_FF60, 0.18, 6);
                 self.audio_queue.push_3d(pack_format::SoundId::FuelRodFire, v.pos, 0.96);
                 self.emit_sound(v.pos, 22.0, self.bipeds[di].team);
             }
@@ -3112,32 +3602,40 @@ impl World {
             self.vehicles[vi] = v;
             return;
         } else {
-            // Parked Banshee settles gently onto ground
-            v.vel[0] *= 0.85;
-            v.vel[1] *= 0.85;
-            v.pitch *= 0.86;
+            // Unoccupied / parked Banshee settles gently onto ground & levels out
+            blam_speed_seek(
+                &mut v.drive_speed,
+                BANSHEE_MAX_FWD_TICK,
+                BANSHEE_MAX_REV_TICK,
+                BANSHEE_ACCEL_TICK,
+                BANSHEE_DECEL_TICK,
+                0.0,
+                1.0,
+            );
+            v.vel[0] *= 0.86;
+            v.vel[1] *= 0.86;
+            v.ang_vel = [v.ang_vel[0] * 0.78, v.ang_vel[1] * 0.78, v.ang_vel[2] * 0.78];
             v.steer_angle *= 0.80;
             v.engine_rpm = (v.engine_rpm - 0.05).max(0.0);
+            let (sy, cy) = sim_sin_cos(v.yaw);
+            v.forward = norm3(
+                [v.forward[0] + (cy - v.forward[0]) * 0.16, v.forward[1] + (sy - v.forward[1]) * 0.16, v.forward[2] * 0.84],
+                [cy, sy, 0.0],
+            );
+            v.up = norm3([v.up[0] * 0.84, v.up[1] * 0.84, v.up[2] + (1.0 - v.up[2]) * 0.16], [0.0, 0.0, 1.0]);
+            let d = dot3(v.up, v.forward);
+            v.up = norm3([v.up[0] - v.forward[0] * d, v.up[1] - v.forward[1] * d, v.up[2] - v.forward[2] * d], [0.0, 0.0, 1.0]);
             if !v.on_ground {
                 v.vel[2] += GRAVITY * DT;
             }
         }
-        v.roll += (target_roll - v.roll) * 0.16;
-        // Reconstruct orthonormal basis so `local_to_world` & `ArenaVehicle` sync exact 3D roll/pitch
-        let (sy, cy) = sim_sin_cos(v.yaw);
-        let (sp, cp) = sim_sin_cos(v.pitch);
-        let (sr, cr) = sim_sin_cos(v.roll);
-        v.forward = [cy * cp, sy * cp, sp];
-        let base_left = [-sy, cy, 0.0];
-        let base_up = [-cy * sp, -sy * sp, cp];
-        v.up = norm3(
-            [
-                base_up[0] * cr - base_left[0] * sr,
-                base_up[1] * cr - base_left[1] * sr,
-                base_up[2] * cr - base_left[2] * sr,
-            ],
-            [0.0, 0.0, 1.0],
-        );
+
+        // Sync canonical Euler `(yaw, pitch, roll)` from 3D `(forward, up)` basis
+        let v_left = cross3(v.up, v.forward);
+        let f_xy = sqrtf_approx(v.forward[0] * v.forward[0] + v.forward[1] * v.forward[1]).max(1e-4);
+        v.yaw = lib_atan2(v.forward[1], v.forward[0]);
+        v.pitch = lib_atan2(v.forward[2], f_xy);
+        v.roll = lib_atan2(-v_left[2], v.up[2]);
         v.turret_pitch = v.pitch;
 
         let next_pos = [
@@ -3156,6 +3654,8 @@ impl World {
                 v.pos[2] = 0.0;
                 v.vel[2] = 0.0;
                 v.on_ground = true;
+            } else {
+                v.on_ground = v.pos[2] < 0.12;
             }
         }
 
@@ -3193,10 +3693,15 @@ impl World {
         self.vehicles[vi] = v;
     }
 
-    /// Wave 4: Authoritative M808B Scorpion Main Battle Tank physics (Local Practice + Online Arena):
-    /// heavy tread drive, 4-corner terrain slope conforming, independent turret yaw/pitch slew,
-    /// `[R]` 90mm M512 explosive main shell (3.5s reload), `[L]` coaxial 7.62mm machine gun,
-    /// 2 side tread passenger seats, and heavy armor crush splatter.
+    /// Retail Halo CE M808B Scorpion Main Battle Tank physics (`ChupathingyCE/source/units/vehicles.c`:
+    /// `update_human_tank_physics` lines 1877-1918 & `vehicle_update` lines 2565-2618) + `bloodgulch.map`
+    /// `scorpion_mp.vehi`/`scorpion.phys` (`mass=20000`, `max_fwd=4.20 wu/s`, `max_rev=3.60 wu/s`,
+    /// `accel=1.80 wu/s^2`, `decel=5.40 wu/s^2`):
+    /// - Heavy gradual throttle seek (`v.drive_speed`) and differential tread steering (`left = speed - turn`,
+    ///   `right = speed + turn`) with heavy yaw angular inertia.
+    /// - Independent turret (`turret_yaw` / `turret_pitch`) tracks camera aim separately from heavy hull facing.
+    /// - 4-corner heavy suspension terrain conforming, `[R]` 90mm M512 shell (3.5s reload), `[L]` coaxial 7.62mm MG,
+    ///   2 side tread passenger seats, and heavy armor crush splatter.
     fn step_scorpion(
         &mut self,
         vi: usize,
@@ -3206,33 +3711,100 @@ impl World {
         col: CollisionWorld<'_>,
     ) {
         let mut v = self.vehicles[vi];
+        if dot3(v.forward, v.forward) < 0.5 || dot3(v.up, v.up) < 0.5 {
+            let (sy0, cy0) = sim_sin_cos(v.yaw);
+            v.forward = [cy0, sy0, 0.0];
+            v.up = [0.0, 0.0, 1.0];
+        }
+
+        let mut lin_vel = [v.vel[0] * DT, v.vel[1] * DT, v.vel[2] * DT]; // wu/tick
+
         if let Some(di) = human_driver {
             let want_yaw = self.bipeds[di].yaw;
             let want_pitch = self.bipeds[di].pitch.clamp(-0.24, 0.52);
 
-            // Independent turret slew: weighted Halo CE Scorpion traverse (`±0.095 rad/tick`)!
+            // 1. Independent turret slew: weighted Halo CE Scorpion traverse (`±0.095 rad/tick`)
             let tdiff = wrap_angle(want_yaw - v.turret_yaw);
             v.turret_yaw = wrap_angle(v.turret_yaw + tdiff.clamp(-0.095, 0.095));
             v.turret_pitch += (want_pitch - v.turret_pitch) * 0.22;
 
-            // Authentic Halo CE Scorpion tread steering: left/right stick pivots treads directly,
-            // and moving forward/back smoothly aligns hull toward driver's look direction.
-            let mut yaw_turn = -cv.move_right * 0.052;
-            if cv.move_forward.abs() > 0.15 && cv.move_right.abs() < 0.20 {
-                let hdiff = wrap_angle(want_yaw - v.yaw);
-                yaw_turn += hdiff.clamp(-0.042, 0.042);
-            }
-            v.yaw = wrap_angle(v.yaw + yaw_turn);
-            let (sy, cy) = sim_sin_cos(v.yaw);
-            let max_fwd = if cv.move_forward >= 0.0 { 3.25 } else { 2.10 };
-            let target_spd = cv.move_forward * max_fwd;
-            let cur_fwd = v.vel[0] * cy + v.vel[1] * sy;
-            let new_fwd = cur_fwd + (target_spd - cur_fwd) * 0.14;
-            v.vel[0] = cy * new_fwd;
-            v.vel[1] = sy * new_fwd;
+            // 2. Heavy Blam! throttle seek (`vehicles.c:2576`): `[-3.60, +4.20] wu/s` @ `accel=1.80, decel=5.40 wu/s^2`
+            let target_speed = if cv.move_forward >= 0.0 {
+                cv.move_forward.clamp(0.0, 1.0) * SCORPION_MAX_FWD_TICK
+            } else {
+                cv.move_forward.clamp(-1.0, 0.0) * SCORPION_MAX_REV_TICK
+            };
+            blam_speed_seek(
+                &mut v.drive_speed,
+                SCORPION_MAX_FWD_TICK,
+                SCORPION_MAX_REV_TICK,
+                SCORPION_ACCEL_TICK,
+                SCORPION_DECEL_TICK,
+                target_speed,
+                1.0,
+            );
 
-            let spd_norm = (new_fwd.abs() / 3.25).clamp(0.0, 1.0);
-            let target_rpm = (0.22 + spd_norm * 0.65 + yaw_turn.abs() * 3.0).clamp(0.22, 0.95);
+            // 3. Blam! differential tread turn seek (`vehicles.c:2602-2617`, `turn_rate = 2.0`):
+            //    turns hull smoothly toward camera look direction when moving, or slow neutral pivot with stick X.
+            if cv.move_right.abs() >= 0.15 {
+                let target_turn = -cv.move_right.clamp(-1.0, 1.0) * SCORPION_MAX_FWD_TICK * 0.65;
+                blam_speed_seek(
+                    &mut v.tread_turn,
+                    SCORPION_MAX_FWD_TICK,
+                    SCORPION_MAX_FWD_TICK,
+                    SCORPION_ACCEL_TICK,
+                    SCORPION_DECEL_TICK,
+                    target_turn,
+                    2.0,
+                );
+            } else if v.drive_speed.abs() <= 0.001 {
+                blam_speed_seek(
+                    &mut v.tread_turn,
+                    SCORPION_MAX_FWD_TICK,
+                    SCORPION_MAX_FWD_TICK,
+                    SCORPION_ACCEL_TICK,
+                    SCORPION_DECEL_TICK,
+                    0.0,
+                    1.0,
+                );
+            } else {
+                let steering_angle = wrap_angle(want_yaw - v.yaw);
+                let target_turn = (steering_angle * 0.63661975).clamp(-1.0, 1.0) * SCORPION_MAX_FWD_TICK;
+                blam_speed_seek(
+                    &mut v.tread_turn,
+                    SCORPION_MAX_FWD_TICK,
+                    SCORPION_MAX_FWD_TICK,
+                    SCORPION_ACCEL_TICK,
+                    SCORPION_DECEL_TICK,
+                    target_turn,
+                    2.0,
+                );
+            }
+
+            // 4. Differential tread drive (`vehicles.c:1887-1888`): `left = speed - turn`, `right = speed + turn`
+            let left_tread = v.drive_speed - v.tread_turn;
+            let right_tread = v.drive_speed + v.tread_turn;
+            let target_fwd = 0.5 * (left_tread + right_tread);
+            let target_wz = ((right_tread - left_tread) / (2.0 * SCORPION_TREAD_HALF_WIDTH)) * 0.34;
+            // Heavy 20-ton angular inertia so hull pivots smoothly and planted rather than snapping
+            v.ang_vel[2] += (target_wz - v.ang_vel[2]) * 0.16;
+            v.yaw = wrap_angle(v.yaw + v.ang_vel[2]);
+
+            let (sy, cy) = sim_sin_cos(v.yaw);
+            let cur_fwd = lin_vel[0] * cy + lin_vel[1] * sy;
+            let cur_lat = -lin_vel[0] * sy + lin_vel[1] * cy;
+            let (new_fwd, new_lat) = if v.on_ground || col.tris.is_empty() {
+                (cur_fwd + (target_fwd - cur_fwd) * 0.35, cur_lat * 0.65)
+            } else {
+                let air_keep = 1.0 - SCORPION_AIR_FRICTION;
+                (cur_fwd * air_keep, cur_lat * air_keep)
+            };
+            lin_vel[0] = cy * new_fwd - sy * new_lat;
+            lin_vel[1] = sy * new_fwd + cy * new_lat;
+
+            let spd_norm = (new_fwd.abs() / SCORPION_MAX_FWD_TICK).clamp(0.0, 1.0);
+            let turn_norm = (v.tread_turn.abs() / SCORPION_MAX_FWD_TICK).clamp(0.0, 1.0);
+            let target_rpm = (0.22 + spd_norm * 0.62 + turn_norm * 0.16).clamp(0.22, 0.96);
             v.engine_rpm += (target_rpm - v.engine_rpm) * 0.15;
 
             // Primary Fire (`[R]`): 90mm M512 Main Tank Shell (105 ticks = 3.5s Halo CE reload)!
@@ -3292,12 +3864,36 @@ impl World {
                 self.emit_sound(muzzle, 16.0, self.bipeds[di].team);
             }
         } else {
-            v.vel[0] *= 0.80;
-            v.vel[1] *= 0.80;
+            blam_speed_seek(
+                &mut v.drive_speed,
+                SCORPION_MAX_FWD_TICK,
+                SCORPION_MAX_REV_TICK,
+                SCORPION_ACCEL_TICK,
+                SCORPION_DECEL_TICK,
+                0.0,
+                1.0,
+            );
+            blam_speed_seek(
+                &mut v.tread_turn,
+                SCORPION_MAX_FWD_TICK,
+                SCORPION_MAX_FWD_TICK,
+                SCORPION_ACCEL_TICK,
+                SCORPION_DECEL_TICK,
+                0.0,
+                1.0,
+            );
+            v.ang_vel[2] *= 0.78;
+            v.yaw = wrap_angle(v.yaw + v.ang_vel[2]);
+            let drag = if v.on_ground || col.tris.is_empty() { 0.80 } else { 1.0 - SCORPION_AIR_FRICTION };
+            lin_vel[0] *= drag;
+            lin_vel[1] *= drag;
             v.engine_rpm = (v.engine_rpm - 0.05).max(0.0);
         }
 
-        // 4-corner heavy tread terrain slope conforming & solid ground clamp (never flips casually!)
+        v.vel[0] = lin_vel[0] * 30.0;
+        v.vel[1] = lin_vel[1] * 30.0;
+
+        // 4-corner heavy tread terrain slope conforming & heavy suspension damping (never flips casually!)
         let (sy, cy) = sim_sin_cos(v.yaw);
         let fwd_xy = [cy, sy, 0.0];
         let left_xy = [-sy, cy, 0.0];
@@ -3325,7 +3921,7 @@ impl World {
             let target_z = (hz[0] + hz[1] + hz[2] + hz[3]) * 0.25;
             let dz = target_z - v.pos[2];
             if dz > -0.85 {
-                v.pos[2] += dz.clamp(-0.18, 0.22);
+                v.pos[2] += dz.clamp(-0.16, 0.20);
                 v.vel[2] = 0.0;
                 v.on_ground = true;
             } else {
@@ -3336,18 +3932,19 @@ impl World {
                 [avg_n[0] * 0.55, avg_n[1] * 0.55, avg_n[2].max(0.8)],
                 [0.0, 0.0, 1.0],
             );
+            // Heavier 20-ton suspension damping (`0.11`) so hull pitch/roll settles smoothly over terrain
             v.up = norm3(
                 [
-                    v.up[0] + (target_up[0] - v.up[0]) * 0.16,
-                    v.up[1] + (target_up[1] - v.up[1]) * 0.16,
-                    v.up[2] + (target_up[2] - v.up[2]) * 0.16,
+                    v.up[0] + (target_up[0] - v.up[0]) * 0.11,
+                    v.up[1] + (target_up[1] - v.up[1]) * 0.11,
+                    v.up[2] + (target_up[2] - v.up[2]) * 0.11,
                 ],
                 [0.0, 0.0, 1.0],
             );
         } else {
             v.vel[2] += GRAVITY * DT;
             v.on_ground = false;
-            v.up = norm3([v.up[0] * 0.92, v.up[1] * 0.92, v.up[2] + 0.08], [0.0, 0.0, 1.0]);
+            v.up = norm3([v.up[0] * 0.94, v.up[1] * 0.94, v.up[2] + 0.06], [0.0, 0.0, 1.0]);
         }
         let dot_fu = dot3(fwd_xy, v.up);
         v.forward = norm3(
