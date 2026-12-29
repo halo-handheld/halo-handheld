@@ -4643,7 +4643,9 @@ impl World {
                         self.bipeds[idx].melee_cooldown = crate::FLAG_MELEE_COOLDOWN_TICKS;
                         self.audio_queue.push_3d(pack_format::SoundId::FlagMelee, my_eye, 0.90);
                     } else {
-                        self.bipeds[idx].melee_cooldown = 20;
+                        // Retail per-weapon `fp.antr` melee recovery (25-39 ticks) instead of a flat 20.
+                        self.bipeds[idx].melee_cooldown =
+                            crate::weapon_melee_cooldown_ticks(self.bipeds[idx].weapons[0].kind);
                     }
                     let dmg = if carrying_flag {
                         crate::FLAG_MELEE_DAMAGE

@@ -8809,7 +8809,8 @@ mod phase6_vehicle_tests {
         let mut fly = ControlValues::default();
         fly.move_forward = 1.0;
         fly.fire = true;
-        for _ in 0..30 {
+        // Retail Blam! Banshee spools up at `accel = 0.008 wu/tick^2` (no Halo-2 boost surge).
+        for _ in 0..55 {
             w.tick_controls(fly, &[]);
         }
         assert!(w.vehicles[bi].pos[0] > 4.0 && w.vehicles[bi].pos[2] > 1.0, "Banshee must climb & fly");
@@ -15588,7 +15589,8 @@ mod tier2_opence_parity_tests {
         cv.move_forward = 1.0;
         cv.fire = true;          // [R]: 90mm main tank shell
         cv.throw_grenade = true; // [L]: coaxial 7.62mm MG
-        for _ in 0..10 {
+        // Retail 20-ton Scorpion: `accel = 0.002 wu/tick^2` (heavy), so allow ~1 s to build speed.
+        for _ in 0..30 {
             w.step_vehicles(cv, empty_col);
         }
         let moved = ((w.vehicles[scorp_i].pos[0] - start_pos[0]).powi(2)
@@ -15624,7 +15626,8 @@ mod tier2_opence_parity_tests {
         bcv.jump = true;          // Boost surge
         bcv.fire = true;          // [R] Twin plasma cannons
         bcv.throw_grenade = true; // [L] Fuel Rod Mortar
-        for _ in 0..25 {
+        // Blam! Banshee spools up at `accel = 0.008 wu/tick^2`; `jump` is no Halo-2 boost surge any more.
+        for _ in 0..50 {
             w.step_vehicles(bcv, empty_col);
         }
         assert!(
@@ -16671,28 +16674,36 @@ mod tier2_opence_parity_tests {
             seat_local
         );
 
-        // 3. Normal forward acceleration hits brisk speed (>6.5 wu/s) and flares engine_rpm & drive_speed
+        // 3. Retail Blam! top speed is 0.225 wu/tick (6.75 wu/s) reached under 5.4 wu/s^2 acceleration
+        //    (~45 ticks from rest); no Halo-2 boost exists.
         let mut cv = ControlValues::default();
         cv.move_forward = 1.0;
-        for _ in 0..25 {
+        for _ in 0..45 {
             w.tick_controls_world(cv, col);
         }
         let normal_spd = w.vehicles[gi].speed_wu();
-        assert!(normal_spd >= 6.5, "Ghost forward acceleration must reach brisk Halo CE cruise speed (got {:.2})", normal_spd);
+        assert!(normal_spd >= 6.0 && normal_spd <= 7.0, "Ghost must cruise at retail ~6.75 wu/s (got {:.2})", normal_spd);
         assert!(w.vehicles[gi].engine_rpm >= 0.80 && w.vehicles[gi].drive_speed >= 0.75);
 
-        // 4. Holding L/Jump boost surges speed past 8.5 wu/s with nose-up pitch and live boost flare!
+        // 4. Retail CE has NO Halo-2 boost surge: grenade does nothing to speed (boost_cooldown stays 0).
+        //    `[JUMP]` / `[CROUCH]` instead raise the nose (wheelie) at ~0.80x top speed.
         cv.throw_grenade = true;
         for _ in 0..20 {
             w.tick_controls_world(cv, col);
         }
-        let boost_spd = w.vehicles[gi].speed_wu();
+        assert_eq!(w.vehicles[gi].boost_cooldown, 0, "retail Ghost has no boost");
+        assert!(w.vehicles[gi].speed_wu() <= 7.0, "no boost surge (spd={:.2})", w.vehicles[gi].speed_wu());
+        cv.throw_grenade = false;
+        cv.jump = true;
+        for _ in 0..30 {
+            w.tick_controls_world(cv, col);
+        }
+        let wheelie_spd = w.vehicles[gi].speed_wu();
         assert!(
-            boost_spd >= 8.5 && w.vehicles[gi].boost_cooldown > 0 && w.vehicles[gi].pitch > 0.06,
-            "Ghost boost must surge speed & pitch nose up (spd={:.2}, pitch={:.3}, boost_cd={})",
-            boost_spd,
-            w.vehicles[gi].pitch,
-            w.vehicles[gi].boost_cooldown
+            wheelie_spd < normal_spd * 0.92 && w.vehicles[gi].pitch > 0.08 && w.vehicles[gi].boost_cooldown == 0,
+            "CE wheelie caps speed ~0.80x and pitches the nose up (spd={:.2}, pitch={:.3})",
+            wheelie_spd,
+            w.vehicles[gi].pitch
         );
     }
 

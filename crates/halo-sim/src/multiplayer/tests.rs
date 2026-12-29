@@ -2695,7 +2695,7 @@ fn alpha200_online_vs_offline_and_singleplayer_parity_audit() {
         let snap1 = srv.arena_snapshot_body(0, Some(0), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
         client.receive(1060, play::Packet { start: 1, tick: 1, body: snap1 });
         let cg = client.world().vehicles[gvi];
-        assert!(cg.boost_cooldown > 0 && cg.drive_speed >= 1.3, "Online Ghost boost must enable boost glow/trails! cd={} drv={}", cg.boost_cooldown, cg.drive_speed);
+        assert!(cg.boost_cooldown == 0, "Retail CE Ghost has no Halo-2 boost; replica must never show boost trails! cd={}", cg.boost_cooldown);
         assert!((cg.ground_z - gz).abs() < 0.25, "Online airborne Ghost hover shadow must pin to real terrain gz={gz}, got {}", cg.ground_z);
 
         // Warthog driver entry + explosive airborne death -> client gets WarthogEnter SFX & `death_flying == true`!
@@ -3690,7 +3690,7 @@ fn online_per_weapon_melee_delayed_hit_prediction_and_no_flag_misclassification(
         srv.world.bipeds[1].health = 75.0;
 
         // Initial snapshot syncs client weapon & positions cleanly.
-        let mut wire = [0u8; 1200];
+        let mut wire = [0u8; play::MAX_BYTES];
         let b0 = srv.arena_snapshot_body(0, None, [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
         let enc0 = Packet { start: 1, tick: 0, body: b0 }.encode(ticket_srv, &mut wire).unwrap();
         client.receive(1000, Packet::decode(ticket_cli, enc0).unwrap());
