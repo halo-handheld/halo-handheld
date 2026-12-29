@@ -1,6 +1,7 @@
 //! A fixed-step host and a read-only replica. Device clocks need no shared epoch.
 //! Only Link::tick_game drives this after both load reports are confirmed.
 mod motion;
+mod vehicle_motion;
 use super::*;
 use crate::{DT, GRAVITY, PLAYER_HEIGHT_CROUCH, PLAYER_RADIUS};
 use halo_net::lobby::protocol::{newer, CONTACT_TIMEOUT_MS};
@@ -111,6 +112,12 @@ struct PredActions {
     unacked_reload: u8,
     unacked_gswitch: u8,
     unacked_swap: Option<(u8, u8)>, // (target_slot, ttl_ticks)
+    /// Local vehicle weapon fire prediction (Ghost plasma, Warthog LAAG, Banshee plasma/fuel-rod, Scorpion 90mm/MG).
+    veh_fire_cd: u8,
+    veh_unacked_shots: u8,
+    veh_unacked_ttl: u8,
+    veh_sec_cd: u8,
+    veh_unacked_sec: u8,
     last_step_ms: Option<u32>,
 }
 
@@ -123,6 +130,13 @@ impl PredActions {
         self.unacked_melee = self.unacked_melee.saturating_sub(1);
         self.unacked_reload = self.unacked_reload.saturating_sub(1);
         self.unacked_gswitch = self.unacked_gswitch.saturating_sub(1);
+        self.veh_fire_cd = self.veh_fire_cd.saturating_sub(1);
+        self.veh_unacked_ttl = self.veh_unacked_ttl.saturating_sub(1);
+        if self.veh_unacked_ttl == 0 {
+            self.veh_unacked_shots = 0;
+        }
+        self.veh_sec_cd = self.veh_sec_cd.saturating_sub(1);
+        self.veh_unacked_sec = self.veh_unacked_sec.saturating_sub(1);
         if let Some((slot, ttl)) = self.unacked_swap {
             if ttl <= 1 {
                 self.unacked_swap = None;
@@ -141,6 +155,11 @@ impl PredActions {
         self.unacked_reload = 0;
         self.unacked_gswitch = 0;
         self.unacked_swap = None;
+        self.veh_fire_cd = 0;
+        self.veh_unacked_shots = 0;
+        self.veh_unacked_ttl = 0;
+        self.veh_sec_cd = 0;
+        self.veh_unacked_sec = 0;
     }
 }
 
@@ -171,6 +190,8 @@ pub struct NetworkDuel<'a> {
     result_acked: bool,
     last_result_tx: Option<u32>,
     motions: [motion::Motion; MAX_PLAYERS],
+    veh_motions: [vehicle_motion::VehicleMotion; halo_net::play::vehicles::ARENA_VEHICLES],
+    veh_smooth: vehicle_motion::LocalVehSmooth,
     arena_mode: bool,
     arena_local_seat: usize,
     arena_player_count: usize,
@@ -182,6 +203,7 @@ pub struct NetworkDuel<'a> {
     lead_check: u32,
     lead_floor: u32,
     clean_snaps: u16,
+    late_snaps: u8,
     last_decay_tick: Option<u32>,
     excess_snaps: u8,
     shed_one: bool,
@@ -217,6 +239,8 @@ impl<'a> PreparedDuel<'a> {
             corrected: None,
             next_input: 0, pending: Movement::default(), guest_frame_open: false,
             motions: core::array::from_fn(|_| motion::Motion::default()),
+            veh_motions: core::array::from_fn(|_| vehicle_motion::VehicleMotion::default()),
+            veh_smooth: vehicle_motion::LocalVehSmooth::default(),
             arena_mode,
             arena_local_seat,
             arena_player_count,
@@ -226,7 +250,7 @@ impl<'a> PreparedDuel<'a> {
             pong_defer: 0,
             last_arena_event_seq: 0,
             lead_check: 0,
-            lead_floor: LEAD, clean_snaps: 0, last_decay_tick: None, excess_snaps: 0, shed_one: false,
+            lead_floor: LEAD, clean_snaps: 0, late_snaps: 0, last_decay_tick: None, excess_snaps: 0, shed_one: false,
             flights: projectiles::History::default(), last_effect: None, particle_frames: 0,
             pred: PredActions::default(),
             local_zoom_level: 0,
@@ -457,10 +481,21 @@ impl Driver for NetworkDuel<'_> {
                 if !projectiles.valid() || !vehicles.valid() || !objective.valid() || !self.duel.items.accepts(self.world(), &pickups, &[local]) {
                     return;
                 }
+                let prev_tick = self.world().tick_count;
+                let snap_dt_ms = if !first { now.wrapping_sub(self.contact.unwrap()) } else { 0 };
+                let prev_vehicles: [crate::vehicle::Vehicle; halo_net::play::vehicles::ARENA_VEHICLES] =
+                    core::array::from_fn(|vi| self.duel.world.vehicles[vi]);
+                let old_local_veh = if !first {
+                    if let Some((vi, crate::vehicle::SeatRole::Driver)) = self.duel.world.biped_vehicle(lseat) {
+                        self.presentation_vehicle(vi, now).map(|pv| (vi, pv.pos, pv.yaw))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if !first {
-                    let dt_ms = now.wrapping_sub(self.contact.unwrap());
-                    self.stats.snap_gap_max_ms = self.stats.snap_gap_max_ms.max(dt_ms);
-                    let prev_tick = self.world().tick_count;
+                    self.stats.snap_gap_max_ms = self.stats.snap_gap_max_ms.max(snap_dt_ms);
                     for s in 0..pcount {
                         if s == lseat || (active_mask & (1 << s)) == 0 {
                             continue;
@@ -468,7 +503,7 @@ impl Driver for NetworkDuel<'_> {
                         if let Some(r) = remotes[s] {
                             let prev = (prev_tick, self.duel.player_state_seat(s));
                             let rp = r.to_player();
-                            self.motions[s].push(prev, tick, &rp, dt_ms, true);
+                            self.motions[s].push(prev, tick, &rp, snap_dt_ms, true);
                         }
                     }
                 }
@@ -518,8 +553,50 @@ impl Driver for NetworkDuel<'_> {
                 let glass_len = self.duel.world.broken_glass_count as usize;
                 let vcol = self.duel.col.with_broken_glass(&glass[..glass_len]);
                 self.duel.items.restore(self.duel.world, &pickups);
-                self.duel.world.restore_arena_vehicles_with_col(&vehicles, vcol);
-                self.flights.restore_arena(self.duel.world, tick, &projectiles);
+                let suppress_fire_veh = if self.pred.veh_unacked_shots > 0 {
+                    vehicles.0.iter().enumerate().find_map(|(vi, opt)| {
+                        let sv = (*opt)?;
+                        let is_op = match sv.kind {
+                            halo_net::play::vehicles::KIND_WARTHOG => sv.seats[1] as usize == lseat,
+                            halo_net::play::vehicles::KIND_GHOST
+                            | halo_net::play::vehicles::KIND_BANSHEE
+                            | halo_net::play::vehicles::KIND_SCORPION => sv.seats[0] as usize == lseat,
+                            _ => false,
+                        };
+                        is_op.then_some(vi)
+                    })
+                } else {
+                    None
+                };
+                let shot_deltas = self.duel.world.restore_arena_vehicles_ex(&vehicles, vcol, suppress_fire_veh);
+                if let Some(vi) = suppress_fire_veh {
+                    self.pred.veh_unacked_shots = self.pred.veh_unacked_shots.saturating_sub(shot_deltas[vi]);
+                    if self.pred.veh_unacked_shots == 0 {
+                        self.pred.veh_unacked_ttl = 0;
+                    }
+                }
+                if !first {
+                    for vi in 0..halo_net::play::vehicles::ARENA_VEHICLES {
+                        self.veh_motions[vi].push(
+                            prev_tick,
+                            &prev_vehicles[vi],
+                            tick,
+                            &self.duel.world.vehicles[vi],
+                            snap_dt_ms,
+                            true,
+                        );
+                    }
+                } else {
+                    self.veh_motions = core::array::from_fn(|_| vehicle_motion::VehicleMotion::default());
+                    self.veh_smooth.reset();
+                }
+                self.flights.restore_arena(
+                    self.duel.world,
+                    tick,
+                    &projectiles,
+                    self.pred.veh_unacked_sec > 0,
+                    self.pred.veh_unacked_shots > 0,
+                );
                 self.restore_arena(tick, first, lseat, pcount, active_mask, team_mask, local, remotes);
                 self.duel.world.apply_wire_objective(first, objective);
                 self.sync_local_zoom();
@@ -531,6 +608,24 @@ impl Driver for NetworkDuel<'_> {
                 self.freeze_if_arena_won(now);
                 self.last_accepted = accepted;
                 self.update_guest_lead(first, tick, accepted, now);
+                // Smoothly blend any small discrepancy between our previously rendered local driven vehicle
+                // and the newly re-predicted vehicle pose after this authoritative snapshot!
+                if !first {
+                    if let Some((vi, crate::vehicle::SeatRole::Driver)) = self.duel.world.biped_vehicle(lseat) {
+                        if let Some((old_vi, old_pos, old_yaw)) = old_local_veh {
+                            if old_vi == vi {
+                                let fresh = self.predict_local_vehicle_raw(vi);
+                                self.veh_smooth.reconcile(vi, old_pos, old_yaw, fresh.pos, fresh.yaw);
+                            } else {
+                                self.veh_smooth.reset();
+                            }
+                        } else {
+                            self.veh_smooth.reset();
+                        }
+                    } else {
+                        self.veh_smooth.reset();
+                    }
+                }
             }
             _ => {}
         }
@@ -564,6 +659,7 @@ impl Driver for NetworkDuel<'_> {
             }
             self.pred.last_step_ms = Some(now);
             self.pred.tick_down();
+            self.veh_smooth.decay_tick();
             // Advance the local view and head-anchored hover nametags at 30 Hz between 15 Hz snapshots.
             let glass = self.duel.world.broken_glass;
             let glass_len = self.duel.world.broken_glass_count as usize;
@@ -747,6 +843,8 @@ impl NetworkDuel<'_> {
         self.result_acked = false;
         self.last_result_tx = None;
         self.motions = core::array::from_fn(|_| motion::Motion::default());
+        self.veh_motions = core::array::from_fn(|_| vehicle_motion::VehicleMotion::default());
+        self.veh_smooth.reset();
         self.pending_pong = None;
         self.pending_chat = None;
         self.pong_defer = 0;
@@ -754,6 +852,7 @@ impl NetworkDuel<'_> {
         self.lead_check = 0;
         self.lead_floor = LEAD;
         self.clean_snaps = 0;
+        self.late_snaps = 0;
         self.last_decay_tick = None;
         self.excess_snaps = 0;
         self.shed_one = false;
@@ -897,6 +996,86 @@ impl NetworkDuel<'_> {
         if lseat >= w.bipeds.len() || w.bipeds[lseat].health <= 0. || w.fp_weapon.unarmed {
             return;
         }
+        // 0. Zero-latency local vehicle weapon fire prediction (Ghost twin plasma, Warthog LAAG,
+        // Banshee twin plasma + Fuel Rod, Scorpion 90mm Cannon + Coaxial MG).
+        // Authoritative projectiles, damage, and `fire_seq` stay 100% server-controlled; incoming
+        // snapshots deduplicate against `veh_unacked_shots` / `veh_unacked_sec`.
+        if let Some((vi, role)) = w.biped_vehicle(lseat) {
+            let v = w.vehicles[vi];
+            match (v.kind, role) {
+                (crate::vehicle::VehicleKind::Ghost, crate::vehicle::SeatRole::Driver) => {
+                    if local.fire && self.pred.veh_fire_cd == 0 {
+                        self.pred.veh_fire_cd = 5;
+                        self.pred.veh_unacked_shots = self.pred.veh_unacked_shots.saturating_add(1);
+                        self.pred.veh_unacked_ttl = 24;
+                        self.stats.pred_shots = self.stats.pred_shots.saturating_add(1);
+                        w.audio_queue.push_2d(pack_format::SoundId::PlasmaRifleFire, 0.90);
+                        for side in [-0.36f32, 0.36f32] {
+                            let m = v.local_to_world([0.78, -side, 0.18]);
+                            w.spawn_particle(m, [0.0, 0.0, 0.12], 0xFFFF_E850, 0.06, 2);
+                        }
+                    }
+                    return;
+                }
+                (crate::vehicle::VehicleKind::Warthog, crate::vehicle::SeatRole::Gunner) => {
+                    if local.fire && self.pred.veh_fire_cd == 0 {
+                        self.pred.veh_fire_cd = 3;
+                        self.pred.veh_unacked_shots = self.pred.veh_unacked_shots.saturating_add(1);
+                        self.pred.veh_unacked_ttl = 24;
+                        self.stats.pred_shots = self.stats.pred_shots.saturating_add(1);
+                        let pivot = v.local_to_world([-0.52, 0.0, 1.04]);
+                        w.audio_queue.push_2d(pack_format::SoundId::WarthogChaingun, 0.95);
+                        w.spawn_particle(pivot, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
+                    }
+                    return;
+                }
+                (crate::vehicle::VehicleKind::Banshee, crate::vehicle::SeatRole::Driver) => {
+                    if local.fire && self.pred.veh_fire_cd == 0 {
+                        self.pred.veh_fire_cd = 5;
+                        self.pred.veh_unacked_shots = self.pred.veh_unacked_shots.saturating_add(1);
+                        self.pred.veh_unacked_ttl = 24;
+                        self.stats.pred_shots = self.stats.pred_shots.saturating_add(1);
+                        w.audio_queue.push_2d(pack_format::SoundId::PlasmaRifleFire, 0.92);
+                        for side in [-0.52f32, 0.52f32] {
+                            let m = v.local_to_world([1.05, -side, 0.45]);
+                            w.spawn_particle(m, [0.0, 0.0, 0.10], 0xFFFF_E040, 0.07, 2);
+                        }
+                    }
+                    if local.throw_grenade && self.pred.veh_sec_cd == 0 && v.boost_cooldown == 0 {
+                        self.pred.veh_sec_cd = 45;
+                        self.pred.veh_unacked_sec = 24;
+                        w.vehicles[vi].boost_cooldown = 45;
+                        w.audio_queue.push_2d(pack_format::SoundId::FuelRodFire, 0.96);
+                        let m = v.local_to_world([1.18, 0.0, 0.32]);
+                        w.spawn_particle(m, [0.0, 0.0, 0.3], 0xFF48_FF60, 0.18, 6);
+                    }
+                    return;
+                }
+                (crate::vehicle::VehicleKind::Scorpion, crate::vehicle::SeatRole::Driver) => {
+                    if local.fire && self.pred.veh_sec_cd == 0 && v.boost_cooldown == 0 {
+                        self.pred.veh_sec_cd = 105;
+                        self.pred.veh_unacked_sec = 24;
+                        w.vehicles[vi].boost_cooldown = 105;
+                        w.audio_queue.push_2d(pack_format::SoundId::ScorpionCannon, 1.0);
+                        w.hs_vm.add_explosion_shake(0.32);
+                        let pivot = v.local_to_world([-0.70, 0.0, 1.25]);
+                        w.spawn_particle(pivot, [0.0, 0.0, 0.55], 0xF058_B8FF, 0.34, 8);
+                        w.spawn_particle(pivot, [0.0, 0.0, 0.95], 0xB898_A4B0, 0.42, 16);
+                    }
+                    if local.throw_grenade && self.pred.veh_fire_cd == 0 {
+                        self.pred.veh_fire_cd = 4;
+                        self.pred.veh_unacked_shots = self.pred.veh_unacked_shots.saturating_add(1);
+                        self.pred.veh_unacked_ttl = 24;
+                        self.stats.pred_shots = self.stats.pred_shots.saturating_add(1);
+                        w.audio_queue.push_2d(pack_format::SoundId::WarthogChaingun, 0.88);
+                        let pivot = v.local_to_world([-0.70, 0.0, 1.21]);
+                        w.spawn_particle(pivot, [0.0, 0.0, 0.12], 0xE040_D0FF, 0.06, 2);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Drivers and Warthog LAAG gunners do not fire/reload/swap handheld weapons;
         // Warthog passengers and Scorpion left/right tread riders do!
         if !w.seat_allows_handheld_weapons(lseat) {
@@ -1038,9 +1217,16 @@ impl NetworkDuel<'_> {
         }
         let prev_lead = self.lead;
         if first {
-            self.lead = self.timing.lead();
+            // On mid-match JIP (`timing.count == 0 && tick > 0`), start with 1 extra tick of headroom
+            // (100 ms) so 60-100 ms ping players don't drop inputs on frame 1; low-ping links decay to 2 in ~1s.
+            self.lead = if self.dedicated && self.timing.count == 0 && tick > 0 {
+                3.clamp(LEAD, MAX_LEAD)
+            } else {
+                self.timing.lead()
+            };
             self.lead_floor = LEAD;
             self.clean_snaps = 0;
+            self.late_snaps = 0;
             self.last_decay_tick = None;
             self.excess_snaps = 0;
             self.shed_one = false;
@@ -1053,15 +1239,18 @@ impl NetworkDuel<'_> {
                 self.lead_floor = self.lead;
                 self.last_decay_tick = None;
                 self.clean_snaps = 0;
+                self.late_snaps = 0;
                 self.lead_check = tick;
             } else if accepted.is_none_or(|a| tick.wrapping_sub(a) >= 5) {
                 self.clean_snaps = 0;
+                self.late_snaps = 0;
                 self.last_decay_tick = None;
                 if tick.wrapping_sub(self.lead_check) >= MAX_LEAD + 2 {
                     self.lead = (self.lead + 3).min(MAX_LEAD);
                     self.lead_check = tick;
                 }
             } else if accepted.is_some_and(|a| tick.wrapping_sub(a) <= 1) {
+                self.late_snaps = 0;
                 self.clean_snaps = self.clean_snaps.saturating_add(1);
                 if self.clean_snaps >= 180 && self.lead_floor > LEAD {
                     self.lead_floor -= 1;
@@ -1076,7 +1265,15 @@ impl NetworkDuel<'_> {
                     self.last_decay_tick = Some(tick);
                 }
             } else {
+                // Persistent 2..=4 tick ack lag (e.g. Wi-Fi RTT rose 60-130 ms or JIP):
+                // gently step lead up by +1 after 2 consecutive late snapshots so inputs stop dropping!
                 self.clean_snaps = 0;
+                self.late_snaps = self.late_snaps.saturating_add(1);
+                if self.late_snaps >= 2 && tick.wrapping_sub(self.lead_check) >= 6 {
+                    self.lead = (self.lead + 1).min(MAX_LEAD);
+                    self.late_snaps = 0;
+                    self.lead_check = tick;
+                }
             }
         }
         if !first && self.lead > prev_lead {
@@ -2172,6 +2369,96 @@ impl NetworkDuel<'_> {
         Some(p)
     }
 
+    /// Predict the locally driven vehicle forward through unacked `self.history` inputs (no smoothing offset).
+    fn predict_local_vehicle_raw(&self, vi: usize) -> crate::vehicle::Vehicle {
+        let w = self.world();
+        let mut v = w.vehicles[vi];
+        if !v.active {
+            return v;
+        }
+        let base = w.tick_count;
+        let pending = self.next_input.wrapping_sub(base);
+        if pending == 0 || pending > self.lead + SLACK {
+            return v;
+        }
+        let lseat = self.local_seat();
+        let mut byaw = self.duel.player_seat(lseat).yaw;
+        let mut bpitch = self.duel.player_seat(lseat).pitch;
+        let col = self.duel.col.with_broken_glass(&w.broken_glass[..w.broken_glass_count as usize]);
+        for n in 0..pending {
+            let tick = base.wrapping_add(n);
+            let input = match self.history.get(tick) {
+                Some(input) => input,
+                None if self.dedicated => self.history.held_or_idle(tick),
+                None => continue,
+            };
+            let cv = ControlValues::from(input);
+            let mut dyaw = cv.look_yaw * 0.068;
+            if v.kind == crate::vehicle::VehicleKind::Warthog
+                && cv.look_yaw.abs() < 0.05
+                && cv.move_right.abs() > 0.15
+            {
+                dyaw -= cv.move_right * 0.055;
+            }
+            byaw += dyaw;
+            bpitch = (bpitch + cv.look_pitch * 0.055).clamp(-1.05, 1.05);
+            v.predict_local_step(byaw, bpitch, cv, col);
+        }
+        v
+    }
+
+    /// Render-only vehicle pose: predicts the locally driven vehicle forward at 0 ms latency
+    /// (with smooth reconciliation error decay), predicts local Warthog LAAG turret aim directly,
+    /// and smoothly interpolates/extrapolates all remote & unpiloted vehicles across 15 Hz snapshots.
+    pub fn presentation_vehicle(&self, vi: usize, now: u32) -> Option<crate::vehicle::Vehicle> {
+        if vi >= halo_net::play::vehicles::ARENA_VEHICLES {
+            return None;
+        }
+        let w = self.world();
+        let mut v = w.vehicles[vi];
+        if !v.active {
+            return None;
+        }
+        if self.ticket.seat == Seat::Host || self.phase != PlayPhase::Playing {
+            return Some(v);
+        }
+        let lseat = self.local_seat();
+        if v.seats[0] == lseat as i16 && self.duel.player_seat(lseat).health > 0.0 {
+            let mut pv = self.predict_local_vehicle_raw(vi);
+            self.veh_smooth.apply(vi, &mut pv);
+            return Some(pv);
+        }
+        if let Some(contact) = self.contact {
+            self.veh_motions[vi].render(w.tick_count, &mut v, now.wrapping_sub(contact), self.dedicated);
+        }
+        // Local Warthog LAAG gunner gets 0 ms full-precision turret yaw/pitch prediction!
+        if v.kind == crate::vehicle::VehicleKind::Warthog
+            && v.seats[1] == lseat as i16
+            && self.duel.player_seat(lseat).health > 0.0
+        {
+            let base = w.tick_count;
+            let pending = self.next_input.wrapping_sub(base);
+            if pending <= self.lead + SLACK {
+                let mut ty = self.duel.player_seat(lseat).yaw;
+                let mut tp = self.duel.player_seat(lseat).pitch;
+                for n in 0..pending {
+                    let tick = base.wrapping_add(n);
+                    let input = match self.history.get(tick) {
+                        Some(input) => input,
+                        None if self.dedicated => self.history.held_or_idle(tick),
+                        None => continue,
+                    };
+                    let cv = ControlValues::from(input);
+                    ty += cv.look_yaw * 0.068;
+                    tp = (tp + cv.look_pitch * 0.055).clamp(-1.05, 1.05);
+                }
+                v.turret_yaw = ty;
+                v.turret_pitch = tp;
+            }
+        }
+        Some(v)
+    }
+
     /// Rendering only. Predict the local seat on a copy, and smoothly interpolate
     /// every remote seat (`0..player_count`, `seat != local_seat`).
     pub fn presentation_seat(&self, seat_idx: usize, now: u32) -> Player {
@@ -2179,10 +2466,26 @@ impl NetworkDuel<'_> {
         if self.ticket.seat == Seat::Host || self.phase != PlayPhase::Playing || p.respawn.is_some() {
             return p;
         }
+        let w = self.world();
+        let in_veh = w.biped_vehicle(seat_idx);
         if seat_idx != self.local_seat() {
+            if let Some((vi, role)) = in_veh {
+                if let Some(pv) = self.presentation_vehicle(vi, now) {
+                    let seats = World::vehicle_seat_positions(&pv);
+                    p.position = seats[role as usize];
+                    p.velocity = pv.vel;
+                    if let Some(contact) = self.contact {
+                        let mut look_p = p;
+                        self.motions[seat_idx].render(w.tick_count, &mut look_p, now.wrapping_sub(contact), self.dedicated);
+                        p.yaw = look_p.yaw;
+                        p.pitch = look_p.pitch;
+                    }
+                    return p;
+                }
+            }
             if let Some(contact) = self.contact {
                 self.motions[seat_idx].render(
-                    self.world().tick_count,
+                    w.tick_count,
                     &mut p,
                     now.wrapping_sub(contact),
                     self.dedicated,
@@ -2190,7 +2493,7 @@ impl NetworkDuel<'_> {
             }
             return p;
         }
-        let base = self.world().tick_count;
+        let base = w.tick_count;
         let pending = self.next_input.wrapping_sub(base);
         if pending > self.lead + SLACK { return p; }
         let mut b = *self.duel.player_seat(seat_idx);
@@ -2198,8 +2501,6 @@ impl NetworkDuel<'_> {
         // matching the authoritative server (`zoom_level = 0`, look_scale = 0.068).
         b.zoom_level = 0;
         b.scoped = false;
-        let w = self.world();
-        let in_veh = w.biped_vehicle(seat_idx);
         let col = self.duel.col.with_broken_glass(&w.broken_glass[..w.broken_glass_count as usize]);
         for n in 0..pending {
             let tick = base.wrapping_add(n);
@@ -2234,6 +2535,13 @@ impl NetworkDuel<'_> {
             b.vel = hit.vel;
             b.on_ground = hit.on_ground;
             b.on_ladder = hit.on_ladder;
+        }
+        if let Some((vi, role)) = in_veh {
+            if let Some(pv) = self.presentation_vehicle(vi, now) {
+                let seats = World::vehicle_seat_positions(&pv);
+                b.pos = seats[role as usize];
+                b.vel = pv.vel;
+            }
         }
         Player { position: b.pos, velocity: b.vel, yaw: b.yaw, pitch: b.pitch,
             grounded: b.on_ground, ladder: b.on_ladder, crouching: b.crouching, ..p }

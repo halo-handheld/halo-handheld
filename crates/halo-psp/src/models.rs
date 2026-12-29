@@ -1875,16 +1875,22 @@ pub struct RemoteRenderPose {
     pub crouching: bool,
 }
 
-/// Render-only interpolated poses for a live Ad Hoc duel or 2..=8 player dedicated arena replica.
+/// Render-only interpolated/predicted poses for a live Ad Hoc duel or 2..=8 player dedicated arena replica.
 pub struct DuelRenderOverrides {
     pub remotes: [Option<RemoteRenderPose>; halo_net::play::MAX_PLAYERS],
     pub proj_pos: [Option<[f32; 3]>; 28],
+    pub vehicles: [Option<halo_sim::vehicle::Vehicle>; halo_net::play::vehicles::ARENA_VEHICLES],
 }
 
 impl DuelRenderOverrides {
     #[inline]
     pub fn remote(&self, biped_idx: usize) -> Option<RemoteRenderPose> {
         self.remotes.get(biped_idx).copied().flatten()
+    }
+
+    #[inline]
+    pub fn vehicle(&self, veh_idx: usize) -> Option<&halo_sim::vehicle::Vehicle> {
+        self.vehicles.get(veh_idx).and_then(Option::as_ref)
     }
 }
 
@@ -1929,10 +1935,10 @@ impl BansheeFxSlot {
 static mut BANSHEE_FX: [BansheeFxSlot; halo_sim::vehicle::MAX_VEHICLES] =
     [BansheeFxSlot::ZERO; halo_sim::vehicle::MAX_VEHICLES];
 
-unsafe fn update_banshee_fx_state(world: &World) {
+unsafe fn update_banshee_fx_state(world: &World, overrides: Option<&DuelRenderOverrides>) {
     let tick = world.tick_count;
     for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
-        let v = &world.vehicles[vi];
+        let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
         let st = &mut BANSHEE_FX[vi];
         if !v.active || v.kind != halo_sim::vehicle::VehicleKind::Banshee {
             st.initialized = false;
@@ -1955,10 +1961,10 @@ unsafe fn update_banshee_fx_state(world: &World) {
             st.count = 1;
             continue;
         }
-        if tick == st.last_tick {
+        if overrides.is_none() && tick == st.last_tick {
             continue;
         }
-        let dt_ticks = tick.wrapping_sub(st.last_tick).min(4) as f32;
+        let dt_ticks = if overrides.is_some() { 1.0 } else { tick.wrapping_sub(st.last_tick).min(4) as f32 };
         st.last_tick = tick;
         // Exact retail `banshee.antr` `stand closing` / `stand opening` (22 frames = 0.73s)
         if v.seats[0] >= 0 {
@@ -1997,6 +2003,7 @@ unsafe fn update_banshee_fx_state(world: &World) {
 /// moving canopy cockpit beacon, and continuous twin luminous wingtip contrail ribbons!
 unsafe fn draw_banshee_glows_and_trails(
     world: &World,
+    overrides: Option<&DuelRenderOverrides>,
     cam_pos: [f32; 3],
     cam_right: [f32; 3],
     cam_up: [f32; 3],
@@ -2004,7 +2011,7 @@ unsafe fn draw_banshee_glows_and_trails(
 ) -> u32 {
     let mut any_banshee = false;
     for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
-        let v = &world.vehicles[vi];
+        let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
         if v.active && v.kind == halo_sim::vehicle::VehicleKind::Banshee {
             any_banshee = true;
             break;
@@ -2050,7 +2057,7 @@ unsafe fn draw_banshee_glows_and_trails(
     let pulse = 0.88 + 0.12 * psp_math::sin_cos_approx(world.tick_count as f32 * 0.42).0;
 
     for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
-        let v = &world.vehicles[vi];
+        let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
         if !v.active || v.kind != halo_sim::vehicle::VehicleKind::Banshee {
             continue;
         }
@@ -2282,16 +2289,16 @@ impl GhostFxSlot {
 static mut GHOST_FX: [GhostFxSlot; halo_sim::vehicle::MAX_VEHICLES] =
     [GhostFxSlot::ZERO; halo_sim::vehicle::MAX_VEHICLES];
 
-unsafe fn update_ghost_fx_state(world: &World) {
+unsafe fn update_ghost_fx_state(world: &World, overrides: Option<&DuelRenderOverrides>) {
     let tick = world.tick_count;
     for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
-        let v = &world.vehicles[vi];
+        let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
         let st = &mut GHOST_FX[vi];
         if !v.active || v.kind != halo_sim::vehicle::VehicleKind::Ghost {
             st.count = 0;
             continue;
         }
-        if st.last_tick == tick {
+        if overrides.is_none() && st.last_tick == tick {
             continue;
         }
         st.last_tick = tick;
@@ -2329,6 +2336,7 @@ unsafe fn update_ghost_fx_state(world: &World) {
 /// dynamic rear/side acceleration thruster flares, and translucent cyan-blue boost plasma streaks!
 unsafe fn draw_ghost_glows_and_trails(
     world: &World,
+    overrides: Option<&DuelRenderOverrides>,
     cam_pos: [f32; 3],
     cam_right: [f32; 3],
     cam_up: [f32; 3],
@@ -2336,7 +2344,7 @@ unsafe fn draw_ghost_glows_and_trails(
 ) -> u32 {
     let mut any_ghost = false;
     for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
-        let v = &world.vehicles[vi];
+        let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
         if v.active && v.kind == halo_sim::vehicle::VehicleKind::Ghost {
             any_ghost = true;
             break;
@@ -2382,7 +2390,7 @@ unsafe fn draw_ghost_glows_and_trails(
     let pulse = 0.88 + 0.12 * psp_math::sin_cos_approx(world.tick_count as f32 * 0.48).0;
 
     for vi in 0..halo_sim::vehicle::MAX_VEHICLES {
-        let v = &world.vehicles[vi];
+        let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
         if !v.active || v.kind != halo_sim::vehicle::VehicleKind::Ghost {
             continue;
         }
@@ -3613,10 +3621,11 @@ impl SharedAssets {
         let ball_m = self.find_model(ModelId::Oddball);
 
         // 0. Phase 6 + Wave 4: Draw active vehicles (Warthog, Ghost, Banshee, Scorpion, Dropships) + blob shadows!
-        update_banshee_fx_state(world);
-        update_ghost_fx_state(world);
+        update_banshee_fx_state(world, overrides);
+        update_ghost_fx_state(world, overrides);
         let mut veh_env_used = false;
-        for (vi, v) in world.vehicles.iter().enumerate() {
+        for vi in 0..world.vehicles.len() {
+            let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
             if !v.active {
                 continue;
             }
@@ -4300,8 +4309,17 @@ impl SharedAssets {
                     0.0
                 };
                 let seated_info = world.biped_vehicle(i);
+                let bpos = if let Some((vi, seat)) = seated_info {
+                    if let Some(ov) = overrides.and_then(|o| o.vehicle(vi)) {
+                        halo_sim::World::vehicle_seat_positions(ov)[seat as usize]
+                    } else {
+                        bpos
+                    }
+                } else {
+                    bpos
+                };
                 let (draw_z, draw_yaw) = if let Some((vi, seat)) = seated_info {
-                    let v = &world.vehicles[vi];
+                    let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
                     match seat {
                         halo_sim::vehicle::SeatRole::Gunner => (bpos[2] - 0.12, v.turret_yaw),
                         halo_sim::vehicle::SeatRole::Driver => {
@@ -4319,7 +4337,7 @@ impl SharedAssets {
 
                 // Exact VFPU `Mat4`: Warthog, Scorpion, Banshee & Ghost riders inherit full 3D `(forward, left, up)` hull roll/pitch!
                 let mut mw = if let Some((vi, seat)) = seated_info {
-                    let v = &world.vehicles[vi];
+                    let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
                     if matches!(
                         v.kind,
                         halo_sim::vehicle::VehicleKind::Warthog
@@ -5268,7 +5286,7 @@ impl SharedAssets {
                                 const UPPER_NODES: [usize; 11] = [6, 7, 9, 10, 12, 13, 14, 15, 16, 17, 18];
                                 if has_cyborg_seat_pose {
                                     if let Some((vi, seat)) = seated_info {
-                                        let v = &world.vehicles[vi];
+                                        let v = overrides.and_then(|o| o.vehicle(vi)).unwrap_or(&world.vehicles[vi]);
                                         match (v.kind, seat) {
                                             (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Driver) => {
                                                 // Turn steering arms + slight torso lean into Warthog turns!
@@ -6575,8 +6593,8 @@ impl SharedAssets {
         }
 
         // 2e. Banshee & Ghost thruster glows, antigravity hover lights, and acceleration/wingtip trails!
-        tris += draw_banshee_glows_and_trails(world, cam_pos, cam_right, cam_up, fog_abgr);
-        tris += draw_ghost_glows_and_trails(world, cam_pos, cam_right, cam_up, fog_abgr);
+        tris += draw_banshee_glows_and_trails(world, overrides, cam_pos, cam_right, cam_up, fog_abgr);
+        tris += draw_ghost_glows_and_trails(world, overrides, cam_pos, cam_right, cam_up, fog_abgr);
 
         // 3. Step 3.10 + V7: Particles (velocity-stretched ricochet spark streaks, soft glow puffs + rocket/needle aura!)
         let mut p_cnt = 0usize;

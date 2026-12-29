@@ -2287,8 +2287,8 @@ impl<'a> Duel<'a> {
         let col = self.col.with_broken_glass(&glass[..w.broken_glass_count as usize]);
         let cvs: [ControlValues; MAX_PLAYERS] = core::array::from_fn(|i| ControlValues::from(inputs[i]));
         let veh_consumed = if arena && w.mp_winner < 0 {
-            let allow_vproj = projectiles::has_vehicle_projectile_capacity(w, arena);
-            w.step_mp_arena_vehicles(&cvs, active_mask, n, allow_vproj, col)
+            let proj_cap = Some(halo_net::play::projectiles::ARENA_SLOTS);
+            w.step_mp_arena_vehicles(&cvs, active_mask, n, proj_cap, col)
         } else {
             [false; MAX_PLAYERS]
         };

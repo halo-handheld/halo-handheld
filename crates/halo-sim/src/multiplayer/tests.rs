@@ -2903,7 +2903,7 @@ fn alpha200_online_mp_vs_bot_mp_deep_parity() {
         remaining: 42,
     });
     sw_sc.audio_queue.clear_tick();
-    flights.restore_arena(&mut sw_sc, 2, &mg_proj);
+    flights.restore_arena(&mut sw_sc, 2, &mg_proj, false, false);
     assert!(sw_sc.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::WarthogChaingun));
     assert!(!sw_sc.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::ScorpionCannon));
     assert_eq!(sw_sc.vehicles[sc_i].boost_cooldown, 0, "Coaxial MG must never stomp Scorpion 90mm reload bar!");
@@ -2917,7 +2917,7 @@ fn alpha200_online_mp_vs_bot_mp_deep_parity() {
         remaining: 240,
     });
     sw_sc.audio_queue.clear_tick();
-    flights.restore_arena(&mut sw_sc, 4, &cannon_proj);
+    flights.restore_arena(&mut sw_sc, 4, &cannon_proj, false, false);
     assert!(sw_sc.audio_queue.slice().iter().any(|e| e.sound_id == SoundId::ScorpionCannon));
     assert_eq!(sw_sc.vehicles[sc_i].boost_cooldown, 105, "90mm Cannon must set 3.5s client reload bar!");
 
@@ -3750,4 +3750,263 @@ fn online_per_weapon_melee_delayed_hit_prediction_and_no_flag_misclassification(
             audio_ids
         );
     }
+}
+
+#[test]
+fn online_ghost_sustained_fire_audio_never_drops_or_double_plays() {
+    use crate::vehicle::VehicleKind;
+    use halo_net::play::{self, Driver, MAX_PLAYERS};
+
+    let tris = floor();
+    let col = CollisionWorld::from_flat(&tris);
+    let starts = [
+        SlayerStart { position: [-10.0, 0.0, 0.0], facing: 0.0 },
+        SlayerStart { position: [12.0, 0.0, 0.0], facing: core::f32::consts::PI },
+    ];
+    let rules = Rules::DUEL;
+    let mut sw = World::new([0.0; 3], 0.0);
+    let mut srv = Duel::start_rows_inner(&mut sw, rules, 2, 0, 0b10, true, starts.into_iter(), col).unwrap();
+    let mut cw0 = World::new([0.0; 3], 0.0);
+    let cd0 = Duel::start_rows_inner(&mut cw0, rules, 2, 0, 0b10, true, starts.into_iter(), col).unwrap();
+    let mut cw1 = World::new([0.0; 3], 0.0);
+    let cd1 = Duel::start_rows_inner(&mut cw1, rules, 2, 1, 0b10, true, starts.into_iter(), col).unwrap();
+
+    // Spawn a Ghost in slot 0 and seat player 0 as driver.
+    srv.world.vehicles[0] = crate::vehicle::Vehicle {
+        active: true,
+        kind: VehicleKind::Ghost,
+        pos: [0.0, 0.0, 0.56],
+        forward: [1.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        seats: [0, -1, -1],
+        health: VehicleKind::Ghost.max_health(),
+        hover: 1.0,
+        ..crate::vehicle::Vehicle::EMPTY
+    };
+    srv.world.bipeds[0].pos = [0.0, 0.0, 0.56];
+    srv.world.bipeds[0].yaw = 0.0;
+    srv.world.bipeds[1].pos = [12.0, 0.0, 0.0];
+
+    let ticket_srv = LoadTicket { session: 71, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Host, rules };
+    let ticket_cli = LoadTicket { session: 71, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Guest, rules };
+    let mut cli0 = PreparedDuel { duel: cd0, ticket: ticket_cli }.into_network();
+    cli0.enable_dedicated_starts();
+    let mut cli1 = PreparedDuel { duel: cd1, ticket: ticket_cli }.into_network();
+    cli1.enable_dedicated_starts();
+    let mut wire = [0u8; play::MAX_BYTES];
+
+    // Initial snapshot syncs both clients into Playing.
+    for (seat, cli) in [(0usize, &mut cli0), (1usize, &mut cli1)] {
+        let body = srv.arena_snapshot_body(seat, None, [30; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+        let enc = Packet { start: 1, tick: 0, body }.encode(ticket_srv, &mut wire).unwrap();
+        cli.receive(1000, Packet::decode(ticket_cli, enc).unwrap());
+    }
+
+    let mut history = ShotHistory::default();
+    let mut local_fire_ticks = std::vec::Vec::new();
+    let mut remote_fire_count = 0usize;
+    let mut srv_shots = 0u32;
+    let mut prev_seq = srv.world.vehicles[0].fire_seq;
+
+    for t in 0..60u32 {
+        let now = 1033 + t * 33;
+        // Real `Link::tick_game` order: receive any arrived 15 Hz server snapshot BEFORE stepping local frame!
+        if t > 0 && t % 2 == 0 {
+            let b0 = srv.arena_snapshot_body(0, Some(t - 1), [30; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+            let e0 = Packet { start: 1, tick: t, body: b0 }.encode(ticket_srv, &mut wire).unwrap();
+            cli0.receive(now - 5, Packet::decode(ticket_cli, e0).unwrap());
+
+            let b1 = srv.arena_snapshot_body(1, Some(t - 1), [30; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+            let e1 = Packet { start: 1, tick: t, body: b1 }.encode(ticket_srv, &mut wire).unwrap();
+            cli1.receive(now - 5, Packet::decode(ticket_cli, e1).unwrap());
+        }
+
+        let mv_fire = Movement { fire: true, ..Movement::default() };
+        let _ = cli0.step(now, mv_fire);
+        let _ = cli1.step(now, Movement::default());
+
+        let n0 = cli0
+            .world()
+            .audio_queue
+            .slice()
+            .iter()
+            .filter(|e| e.sound_id == pack_format::SoundId::PlasmaRifleFire)
+            .count();
+        assert!(n0 <= 1, "tick {t}: local Ghost fire must never double-play in one frame (got {n0})");
+        if n0 == 1 {
+            local_fire_ticks.push(t);
+        }
+        let n1 = cli1
+            .world()
+            .audio_queue
+            .slice()
+            .iter()
+            .filter(|e| e.sound_id == pack_format::SoundId::PlasmaRifleFire)
+            .count();
+        remote_fire_count += n1;
+
+        let mut inputs = [Movement::default(); MAX_PLAYERS];
+        inputs[0] = mv_fire;
+        srv.advance_arena_with_history(t, &inputs, 0b11, &mut history, [0; MAX_PLAYERS]).unwrap();
+        let cur_seq = srv.world.vehicles[0].fire_seq;
+        let dseq = cur_seq.wrapping_sub(prev_seq) & 15;
+        srv_shots += dseq as u32;
+        prev_seq = cur_seq;
+    }
+
+    assert_eq!(srv_shots, 12, "server Ghost must fire all 12 bursts in 60 ticks without ARENA_SLOTS jamming!");
+    assert_eq!(local_fire_ticks.len(), 12, "local Ghost must play exactly 12 PlasmaRifleFire sounds in 60 ticks! Got {:?}", local_fire_ticks);
+    for w in local_fire_ticks.windows(2) {
+        assert_eq!(w[1] - w[0], 5, "local Ghost fire audio cadence must stay exact 5 ticks! Got {:?}", local_fire_ticks);
+    }
+    assert!(
+        remote_fire_count >= 10,
+        "remote observer must hear sustained Ghost fire across snapshots (not just shot #1)! Got {remote_fire_count}"
+    );
+}
+
+#[test]
+fn online_vehicle_prediction_and_remote_interpolation_smooth() {
+    use crate::vehicle::VehicleKind;
+    use halo_net::play::{self, Driver, MAX_PLAYERS};
+
+    let tris = floor();
+    let col = CollisionWorld::from_flat(&tris);
+    let starts = [
+        SlayerStart { position: [-10.0, 0.0, 0.0], facing: 0.0 },
+        SlayerStart { position: [12.0, 0.0, 0.0], facing: core::f32::consts::PI },
+    ];
+    let rules = Rules::DUEL;
+    let mut sw = World::new([0.0; 3], 0.0);
+    let mut srv = Duel::start_rows_inner(&mut sw, rules, 2, 0, 0b10, true, starts.into_iter(), col).unwrap();
+    let mut cw0 = World::new([0.0; 3], 0.0);
+    let cd0 = Duel::start_rows_inner(&mut cw0, rules, 2, 0, 0b10, true, starts.into_iter(), col).unwrap();
+    let mut cw1 = World::new([0.0; 3], 0.0);
+    let cd1 = Duel::start_rows_inner(&mut cw1, rules, 2, 1, 0b10, true, starts.into_iter(), col).unwrap();
+
+    srv.world.vehicles[0] = crate::vehicle::Vehicle {
+        active: true,
+        kind: VehicleKind::Ghost,
+        pos: [0.0, 0.0, 0.56],
+        forward: [1.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+        seats: [0, -1, -1],
+        health: VehicleKind::Ghost.max_health(),
+        hover: 1.0,
+        ..crate::vehicle::Vehicle::EMPTY
+    };
+    srv.world.bipeds[0].pos = [0.0, 0.0, 0.56];
+    srv.world.bipeds[0].yaw = 0.0;
+
+    let ticket_srv = LoadTicket { session: 72, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Host, rules };
+    let ticket_cli = LoadTicket { session: 72, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Guest, rules };
+    let mut cli0 = PreparedDuel { duel: cd0, ticket: ticket_cli }.into_network();
+    cli0.enable_dedicated_starts();
+    let mut cli1 = PreparedDuel { duel: cd1, ticket: ticket_cli }.into_network();
+    cli1.enable_dedicated_starts();
+    let mut wire = [0u8; play::MAX_BYTES];
+
+    for (seat, cli) in [(0usize, &mut cli0), (1usize, &mut cli1)] {
+        let body = srv.arena_snapshot_body(seat, None, [30; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+        let enc = Packet { start: 1, tick: 0, body }.encode(ticket_srv, &mut wire).unwrap();
+        cli.receive(1000, Packet::decode(ticket_cli, enc).unwrap());
+    }
+
+    // 1. Local driver presses forward BEFORE any new snapshot arrives -> presentation_vehicle predicts immediately!
+    let drive = Movement { forward: 127, ..Movement::default() };
+    let _ = cli0.step(1033, drive);
+    let _ = cli0.step(1066, drive);
+    let pred_v = cli0.presentation_vehicle(0, 1066).unwrap();
+    assert!(
+        pred_v.pos[0] > 0.015,
+        "local Ghost driver must predict forward immediately before server snapshot arrives (got x={})",
+        pred_v.pos[0]
+    );
+    let pred_seat = cli0.presentation_seat(0, 1066);
+    let exp_seat = World::vehicle_seat_positions(&pred_v)[0];
+    assert!(
+        (pred_seat.position[0] - exp_seat[0]).abs() < 1e-4,
+        "local seated Spartan must stay locked to predicted vehicle seat!"
+    );
+
+    // 2. Advance server 8 ticks and deliver 15 Hz snapshots to remote client 1 -> verify smooth mid-snapshot interpolation!
+    let mut history = ShotHistory::default();
+    let mut prev_x = 0.0f32;
+    for t in 0..8u32 {
+        let mut inputs = [Movement::default(); MAX_PLAYERS];
+        inputs[0] = drive;
+        srv.advance_arena_with_history(t, &inputs, 0b11, &mut history, [0; MAX_PLAYERS]).unwrap();
+        if (t + 1) % 2 == 0 {
+            let snap_ms = 1000 + (t + 1) * 33;
+            let b1 = srv.arena_snapshot_body(1, Some(t), [30; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+            let e1 = Packet { start: 1, tick: t + 1, body: b1 }.encode(ticket_srv, &mut wire).unwrap();
+            cli1.receive(snap_ms, Packet::decode(ticket_cli, e1).unwrap());
+            if t >= 5 {
+                let start_x = cli1.presentation_vehicle(0, snap_ms).unwrap().pos[0];
+                let mid_x = cli1.presentation_vehicle(0, snap_ms + 33).unwrap().pos[0];
+                let end_x = cli1.world().vehicles[0].pos[0];
+                assert!(
+                    mid_x > start_x && mid_x < end_x + 0.01,
+                    "remote Ghost must interpolate smoothly between 15 Hz snapshots (start={start_x}, mid={mid_x}, end={end_x})"
+                );
+                let rseat = cli1.presentation_seat(0, snap_ms + 33);
+                let rveh = cli1.presentation_vehicle(0, snap_ms + 33).unwrap();
+                let rexp = World::vehicle_seat_positions(&rveh)[0];
+                assert!(
+                    (rseat.position[0] - rexp[0]).abs() < 1e-4,
+                    "remote Ghost rider must stay locked to interpolated vehicle seat!"
+                );
+                assert!(mid_x > prev_x, "remote Ghost position must advance monotonically!");
+                prev_x = mid_x;
+            }
+        }
+    }
+}
+
+#[test]
+fn online_guest_lead_adapts_to_moderate_ack_lag() {
+    use halo_net::play::{self, Driver, MAX_PLAYERS};
+
+    let tris = floor();
+    let col = CollisionWorld::from_flat(&tris);
+    let starts = [
+        SlayerStart { position: [-10.0, 0.0, 0.0], facing: 0.0 },
+        SlayerStart { position: [12.0, 0.0, 0.0], facing: core::f32::consts::PI },
+    ];
+    let rules = Rules::DUEL;
+    let mut sw = World::new([0.0; 3], 0.0);
+    let mut srv = Duel::start_rows_inner(&mut sw, rules, 2, 0, 0b10, true, starts.into_iter(), col).unwrap();
+    let mut cw = World::new([0.0; 3], 0.0);
+    let cd = Duel::start_rows_inner(&mut cw, rules, 2, 0, 0b10, true, starts.into_iter(), col).unwrap();
+
+    let ticket_srv = LoadTicket { session: 73, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Host, rules };
+    let ticket_cli = LoadTicket { session: 73, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Guest, rules };
+    let mut cli = PreparedDuel { duel: cd, ticket: ticket_cli }.into_network();
+    cli.enable_dedicated_starts();
+    let mut wire = [0u8; play::MAX_BYTES];
+
+    // Snapshot 0 starts at lead=2.
+    let b0 = srv.arena_snapshot_body(0, None, [95; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+    let e0 = Packet { start: 1, tick: 0, body: b0 }.encode(ticket_srv, &mut wire).unwrap();
+    cli.receive(1000, Packet::decode(ticket_cli, e0).unwrap());
+    let lead0 = cli.net_stats().lead_last;
+
+    // Simulate persistent 3-tick ack lag (previously stuck in the 2..=4 dead-zone!).
+    let mut history = ShotHistory::default();
+    let inputs = [Movement::default(); MAX_PLAYERS];
+    for t in 0..14u32 {
+        srv.advance_arena_with_history(t, &inputs, 0b11, &mut history, [0; MAX_PLAYERS]).unwrap();
+        if (t + 1) % 2 == 0 {
+            let tick = t + 1;
+            let accepted = tick.checked_sub(3);
+            let body = srv.arena_snapshot_body(0, accepted, [95; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+            let enc = Packet { start: 1, tick, body }.encode(ticket_srv, &mut wire).unwrap();
+            cli.receive(1000 + tick * 33, Packet::decode(ticket_cli, enc).unwrap());
+        }
+    }
+    assert!(
+        cli.net_stats().lead_last > lead0,
+        "client lead must adapt upward from {lead0} when ack_lag stays in 2..=4 ticks (got {})",
+        cli.net_stats().lead_last
+    );
 }

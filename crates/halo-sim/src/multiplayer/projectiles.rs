@@ -34,13 +34,6 @@ pub(super) fn has_grenade_capacity_for(w: &World, arena: bool) -> bool {
     w.projectiles[..pool].iter().filter(|p| p.active && p.fuse_ticks != 0).count() < slots
 }
 
-/// Reserve at least 2 slots so Ghost twin plasma cannons or Warthog LAAG bursts never overflow wire slots.
-pub(super) fn has_vehicle_projectile_capacity(w: &World, arena: bool) -> bool {
-    let (slots, pool) = if arena { (ARENA_SLOTS, ARENA_POOL) } else { (SLOTS, POOL) };
-    let used = w.projectiles[..pool].iter().filter(|p| p.active && p.fuse_ticks != 0).count();
-    used + 2 <= slots
-}
-
 pub(super) fn finish_tick_for(w: &mut World, arena: bool) {
     let (slots, pool) = if arena { (ARENA_SLOTS, ARENA_POOL) } else { (SLOTS, POOL) };
     let (stable, temporary) = w.projectiles[..pool].split_at_mut(slots);
@@ -144,7 +137,14 @@ impl History {
         }
     }
 
-    pub(super) fn restore_arena(&mut self, w: &mut World, tick: u32, flights: &ArenaProjectiles) {
+    pub(super) fn restore_arena(
+        &mut self,
+        w: &mut World,
+        tick: u32,
+        flights: &ArenaProjectiles,
+        suppress_local_veh_sec: bool,
+        suppress_local_veh_mg: bool,
+    ) {
         let adjacent = tick.wrapping_sub(w.tick_count) == 2;
         for i in 0..SLOTS {
             self.0[i] = None;
@@ -178,14 +178,18 @@ impl History {
                 active: true, kind, owner_biped: owner, pos: f.position, vel: f.velocity,
                 fuse_ticks: f.remaining, ..Projectile::EMPTY
             };
-            // Sync Banshee Fuel Rod + Scorpion 90mm Cannon vs Coaxial 7.62mm MG audio/FX/reload bars on online clients.
+            // Sync Banshee Fuel Rod + Scorpion 90mm Cannon audio/FX/reload bars on online clients.
+            // (Scorpion Coaxial MG is driven cleanly from `ArenaVehicle::fire_seq` + local prediction!)
             if !is_existing {
                 let owner_idx = owner as usize;
+                let is_local = owner_idx == w.player_index;
                 if kind == ProjectileKind::FuelRod && f.remaining >= 110 {
-                    if owner_idx == w.player_index {
-                        w.audio_queue.push_2d(pack_format::SoundId::FuelRodFire, 0.96);
-                    } else {
-                        w.audio_queue.push_3d(pack_format::SoundId::FuelRodFire, f.position, 0.96);
+                    if !(is_local && suppress_local_veh_sec) {
+                        if is_local {
+                            w.audio_queue.push_2d(pack_format::SoundId::FuelRodFire, 0.96);
+                        } else {
+                            w.audio_queue.push_3d(pack_format::SoundId::FuelRodFire, f.position, 0.96);
+                        }
                     }
                     if owner_idx < crate::MAX_BIPEDS {
                         if let Some((vi, crate::vehicle::SeatRole::Driver)) = w.biped_vehicle(owner_idx) {
@@ -199,17 +203,23 @@ impl History {
                         if w.vehicles[vi].kind == crate::vehicle::VehicleKind::Scorpion {
                             if kind == ProjectileKind::Rocket && f.remaining >= 225 {
                                 w.vehicles[vi].boost_cooldown = 105; // 3.5s Halo CE 90mm cannon reload
-                                if owner_idx == w.player_index {
-                                    w.audio_queue.push_2d(pack_format::SoundId::ScorpionCannon, 1.0);
-                                    w.hs_vm.add_explosion_shake(0.32);
-                                } else {
-                                    w.audio_queue.push_3d(pack_format::SoundId::ScorpionCannon, f.position, 0.98);
+                                if !(is_local && suppress_local_veh_sec) {
+                                    if is_local {
+                                        w.audio_queue.push_2d(pack_format::SoundId::ScorpionCannon, 1.0);
+                                        w.hs_vm.add_explosion_shake(0.32);
+                                    } else {
+                                        w.audio_queue.push_3d(pack_format::SoundId::ScorpionCannon, f.position, 0.98);
+                                    }
+                                    w.spawn_particle(f.position, [0.0, 0.0, 0.55], 0xF058_B8FF, 0.34, 8);
+                                    w.spawn_particle(f.position, [0.0, 0.0, 0.95], 0xB898_A4B0, 0.42, 16);
                                 }
-                                w.spawn_particle(f.position, [0.0, 0.0, 0.55], 0xF058_B8FF, 0.34, 8);
-                                w.spawn_particle(f.position, [0.0, 0.0, 0.95], 0xB898_A4B0, 0.42, 16);
-                            } else if kind == ProjectileKind::Bullet && f.remaining >= 36 {
-                                // Coaxial 7.62mm MG: crisp chaingun burst without resetting 90mm cannon reload!
-                                if owner_idx == w.player_index {
+                            } else if kind == ProjectileKind::Bullet
+                                && f.remaining >= 36
+                                && w.vehicles[vi].fire_seq == 0
+                                && !(is_local && suppress_local_veh_mg)
+                            {
+                                // Legacy fallback only when `fire_seq == 0` (old tests without `fire_seq`)
+                                if is_local {
                                     w.audio_queue.push_2d(pack_format::SoundId::WarthogChaingun, 0.88);
                                 } else {
                                     w.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, f.position, 0.88);

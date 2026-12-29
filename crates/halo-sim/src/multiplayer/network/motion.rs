@@ -48,10 +48,15 @@ impl Motion {
     ) {
         let (old_tick, old) = previous;
         let gap = tick.wrapping_sub(old_tick);
+        let max_step = if dedicated {
+            ((gap.max(2) as f32) * 0.75).clamp(1.2, 3.5)
+        } else {
+            1.0
+        };
         if old.respawn.is_some()
             || next.respawn.is_some()
             || old.deaths != next.deaths
-            || (0..3).any(|k| (old.position[k] - next.position[k]).abs() >= 1.)
+            || (0..3).any(|k| (old.position[k] - next.position[k]).abs() >= max_step)
             || (dedicated && gap > 6)
         {
             *self = Self::default();

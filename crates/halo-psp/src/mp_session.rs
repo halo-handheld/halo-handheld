@@ -312,7 +312,11 @@ impl DuelSession {
                 *slot = Some(p.pos);
             }
         }
-        let overrides = DuelRenderOverrides { remotes, proj_pos };
+        let mut vehicles = [None; halo_net::play::vehicles::ARENA_VEHICLES];
+        for (vi, slot) in vehicles.iter_mut().enumerate() {
+            *slot = duel.presentation_vehicle(vi, now_ms);
+        }
+        let overrides = DuelRenderOverrides { remotes, proj_pos, vehicles };
         (local_player, Some(overrides))
     }
 }

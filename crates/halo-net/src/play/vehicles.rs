@@ -27,6 +27,10 @@ pub struct ArenaVehicle {
     pub engine_rpm: u8,
     pub firing: bool,
     pub steer: i8,
+    /// Monotonic 4-bit (`0..16`) vehicle weapon shot counter packed in unused `meta` bits `19..22`.
+    /// Lets online clients play exact per-shot Ghost / Banshee / Warthog LAAG / Scorpion MG audio
+    /// even during continuous sustained fire at 15 Hz snapshots (zero extra wire bytes!).
+    pub fire_seq: u8,
 }
 
 impl Default for ArenaVehicle {
@@ -44,6 +48,7 @@ impl Default for ArenaVehicle {
             engine_rpm: 0,
             firing: false,
             steer: 0,
+            fire_seq: 0,
         }
     }
 }
@@ -75,6 +80,7 @@ impl ArenaVehicle {
             && (-1.6..=1.6).contains(&self.turret_pitch)
             && self.seats.iter().all(|&s| valid_seat(s))
             && (-3..=3).contains(&self.steer)
+            && self.fire_seq < 16
     }
 
     fn write(&self, dst: &mut [u8]) {
@@ -99,7 +105,8 @@ impl ArenaVehicle {
             | ((self.kind as u32 & 3) << 12)
             | (((self.up[2] < 0.0) as u32) << 14)
             | ((self.firing as u32) << 15)
-            | ((steer_q & 7) << 16);
+            | ((steer_q & 7) << 16)
+            | ((self.fire_seq as u32 & 15) << 19);
         let mb = meta.to_le_bytes();
         dst[24..27].copy_from_slice(&mb[..3]);
         dst[27] = self.health;
@@ -153,6 +160,7 @@ impl ArenaVehicle {
             engine_rpm: src[28],
             firing: (meta & (1 << 15)) != 0,
             steer: steer_raw - 3,
+            fire_seq: ((meta >> 19) & 15) as u8,
         };
         v.valid().then_some(v)
     }

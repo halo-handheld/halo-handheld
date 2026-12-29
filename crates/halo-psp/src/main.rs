@@ -3777,7 +3777,10 @@ unsafe fn psp_main_inner() {
             }
             dcam
         } else if let Some((vi, _seat)) = player_in_veh {
-            let v = &world.vehicles[vi];
+            let v = duel_overrides
+                .as_ref()
+                .and_then(|o| o.vehicle(vi))
+                .unwrap_or(&world.vehicles[vi]);
             let vspd = psp_math::sqrtf_approx(v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1]);
             let (chase_dist, chase_up) = match v.model_id() {
                 7 => (4.2f32, 1.35f32),  // Banshee 3D aerial chase cam

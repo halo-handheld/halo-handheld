@@ -418,6 +418,7 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
             engine_rpm: 180,
             firing: i == 0,
             steer: -2,
+            fire_seq: (i as u8 * 3) & 15,
         });
     }
     let snap = Packet {

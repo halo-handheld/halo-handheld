@@ -136,6 +136,9 @@ pub struct Vehicle {
     pub spawn_yaw: f32,
     pub respawn_ticks: u16,
     pub abandoned_ticks: u16,
+    /// Monotonic 4-bit (`0..16`) primary rapid-fire weapon shot counter synced over `ArenaVehicle`
+    /// so online clients never miss or drop sustained Ghost / Banshee / Warthog LAAG / Scorpion MG SFX.
+    pub fire_seq: u8,
 }
 
 /// Retail Blood Gulch MP vehicle placements: all 8 vehicles placed strictly on exact retail Xbox
@@ -396,6 +399,7 @@ impl Vehicle {
         spawn_yaw: 0.0,
         respawn_ticks: 0,
         abandoned_ticks: 0,
+        fire_seq: 0,
     };
 
     /// Right-handed local `+Y` (`left = up x forward`) for 3D rigid-body vehicles.
@@ -520,6 +524,349 @@ impl Vehicle {
 
     pub fn speed_wu(&self) -> f32 {
         sqrtf_approx(self.vel[0] * self.vel[0] + self.vel[1] * self.vel[1] + self.vel[2] * self.vel[2])
+    }
+
+    /// Lightweight, zero-side-effect client-side local driver prediction step (at most 2 raycasts/tick)
+    /// used by `NetworkDuel::presentation_vehicle` so driving a Ghost, Warthog, Banshee, or Scorpion
+    /// online feels 0 ms responsive and 30 FPS smooth instead of stalling on 15 Hz snapshots.
+    pub fn predict_local_step(
+        &mut self,
+        want_yaw: f32,
+        want_pitch: f32,
+        cv: ControlValues,
+        col: CollisionWorld<'_>,
+    ) {
+        if !self.active {
+            return;
+        }
+        if dot3(self.forward, self.forward) < 0.5 || dot3(self.up, self.up) < 0.5 {
+            let (sy0, cy0) = sim_sin_cos(self.yaw);
+            self.forward = [cy0, sy0, 0.0];
+            self.up = [0.0, 0.0, 1.0];
+        }
+        let col_world = col.without_props();
+        match self.kind {
+            VehicleKind::Ghost => {
+                let left = self.left();
+                let mut lin_vel = [self.vel[0] * DT, self.vel[1] * DT, self.vel[2] * DT];
+                let (ws, wc) = sim_sin_cos(want_yaw);
+                let desired_facing = [wc, ws, 0.0];
+                let steering = lib_atan2(dot3(left, desired_facing), dot3(self.forward, desired_facing));
+                let wheelie = cv.jump || cv.crouch;
+
+                let mut ti = cv.move_forward.clamp(-1.0, 1.0);
+                let mut tj = -cv.move_right.clamp(-1.0, 1.0);
+                let tmag2 = ti * ti + tj * tj;
+                if tmag2 > 1.0 {
+                    let inv = 1.0 / sqrtf_approx(tmag2);
+                    ti *= inv;
+                    tj *= inv;
+                }
+                let max_speed = GHOST_MAX_SPEED_TICK * if wheelie { 0.80 } else { 1.0 };
+                let local_vi = dot3(lin_vel, self.forward);
+                let local_vj = dot3(lin_vel, left);
+                let mut acc_i = max_speed * ti - local_vi;
+                let mut acc_j = max_speed * tj - local_vj;
+                let amag2 = acc_i * acc_i + acc_j * acc_j;
+                if amag2 > GHOST_MAX_ACCEL_TICK * GHOST_MAX_ACCEL_TICK && amag2 > 1e-12 {
+                    let s = GHOST_MAX_ACCEL_TICK / sqrtf_approx(amag2);
+                    acc_i *= s;
+                    acc_j *= s;
+                }
+                let air_keep = 1.0 - GHOST_AIR_FRICTION;
+                lin_vel[0] = (lin_vel[0] + self.forward[0] * acc_i + left[0] * acc_j) * air_keep;
+                lin_vel[1] = (lin_vel[1] + self.forward[1] * acc_i + left[1] * acc_j) * air_keep;
+
+                // Quadratic yaw steering matching `step_ghost`
+                let sign = if steering > 0.0 { 1.0 } else if steering < 0.0 { -1.0 } else { 0.0 };
+                let mut desired_wz = sqrtf_approx(steering.abs() * GHOST_YAW_DESIRED_K) * sign;
+                if desired_wz.abs() > 1e-6 && (steering / desired_wz) < 2.0 {
+                    desired_wz = steering * 0.5;
+                }
+                let wz = (self.ang_vel[2] + (desired_wz - self.ang_vel[2]).clamp(-GHOST_YAW_ACCEL_TICK, GHOST_YAW_ACCEL_TICK)) * air_keep;
+                self.ang_vel[2] = wz;
+                self.yaw = wrap_angle(self.yaw + wz);
+
+                // Horizontal move with single swept wall guard
+                let mut dx = lin_vel[0];
+                let mut dy = lin_vel[1];
+                let step_xy = sqrtf_approx(dx * dx + dy * dy);
+                if step_xy > 1e-4 && !col_world.tris.is_empty() {
+                    let dir = [dx / step_xy, dy / step_xy, 0.0];
+                    if let Some(wh) = raycast_world([self.pos[0], self.pos[1], self.pos[2] + 0.42], dir, step_xy + 0.85, col_world) {
+                        if wh.normal[2].abs() < 0.55 {
+                            let vn = dx * wh.normal[0] + dy * wh.normal[1];
+                            if vn < 0.0 {
+                                dx -= wh.normal[0] * vn;
+                                dy -= wh.normal[1] * vn;
+                                lin_vel[0] = dx;
+                                lin_vel[1] = dy;
+                            }
+                        }
+                    }
+                }
+                self.pos[0] += dx;
+                self.pos[1] += dy;
+
+                // Single downward hover-height probe so Ghost tracks Blood Gulch hills smoothly
+                let target_h = if wheelie { 0.72 } else { 0.56 };
+                if !col_world.tris.is_empty() {
+                    if let Some(gh) = raycast_world([self.pos[0], self.pos[1], self.pos[2] + 0.85], [0.0, 0.0, -1.0], 3.2, col_world) {
+                        self.ground_z = gh.point[2];
+                        let want_z = gh.point[2] + target_h;
+                        let dz = want_z - self.pos[2];
+                        if dz.abs() < 1.2 {
+                            self.pos[2] += dz * 0.42;
+                            lin_vel[2] = dz * 0.42;
+                        } else {
+                            lin_vel[2] -= BLAM_GRAVITY_TICK;
+                            self.pos[2] += lin_vel[2];
+                        }
+                        if gh.normal[2] >= 0.45 {
+                            let target_up = norm3([gh.normal[0] * 0.65, gh.normal[1] * 0.65, gh.normal[2].max(0.8)], [0.0, 0.0, 1.0]);
+                            self.up = norm3(
+                                [
+                                    self.up[0] + (target_up[0] - self.up[0]) * 0.25,
+                                    self.up[1] + (target_up[1] - self.up[1]) * 0.25,
+                                    self.up[2] + (target_up[2] - self.up[2]) * 0.25,
+                                ],
+                                [0.0, 0.0, 1.0],
+                            );
+                        }
+                    } else {
+                        lin_vel[2] -= BLAM_GRAVITY_TICK;
+                        self.pos[2] += lin_vel[2];
+                    }
+                } else {
+                    self.pos[2] += lin_vel[2];
+                }
+                self.vel = [lin_vel[0] * 30.0, lin_vel[1] * 30.0, lin_vel[2] * 30.0];
+                let (sy, cy) = sim_sin_cos(self.yaw);
+                let raw_fwd = [cy, sy, 0.0];
+                let dfu = dot3(raw_fwd, self.up);
+                self.forward = norm3(
+                    [raw_fwd[0] - self.up[0] * dfu, raw_fwd[1] - self.up[1] * dfu, raw_fwd[2] - self.up[2] * dfu],
+                    [cy, sy, 0.0],
+                );
+                let f_xy = sqrtf_approx(self.forward[0] * self.forward[0] + self.forward[1] * self.forward[1]).max(1e-4);
+                let nl = self.left();
+                self.pitch = lib_atan2(self.forward[2], f_xy);
+                self.roll = lib_atan2(-nl[2], self.up[2]);
+            }
+            VehicleKind::Banshee => {
+                let mut lin_vel = [self.vel[0] * DT, self.vel[1] * DT, self.vel[2] * DT];
+                let mut spd_tick = dot3(lin_vel, self.forward);
+                let want_spd = if cv.move_forward >= 0.0 {
+                    cv.move_forward * BANSHEE_MAX_FWD_TICK
+                } else {
+                    cv.move_forward * BANSHEE_MAX_REV_TICK
+                };
+                blam_speed_seek(
+                    &mut spd_tick,
+                    BANSHEE_MAX_FWD_TICK,
+                    BANSHEE_MAX_REV_TICK,
+                    BANSHEE_ACCEL_TICK,
+                    BANSHEE_DECEL_TICK,
+                    want_spd,
+                    1.0,
+                );
+                let dyaw = wrap_angle(want_yaw - self.yaw).clamp(-0.14, 0.14);
+                self.yaw = wrap_angle(self.yaw + dyaw);
+                let dpitch = (want_pitch.clamp(-0.95, 0.95) - self.pitch).clamp(-BANSHEE_MAX_PITCH_RATE, BANSHEE_MAX_PITCH_RATE);
+                self.pitch = (self.pitch + dpitch).clamp(-0.95, 0.95);
+                let (sy, cy) = sim_sin_cos(self.yaw);
+                let (sp, cp) = sim_sin_cos(self.pitch);
+                let fwd = [cy * cp, sy * cp, sp];
+                let desired = [fwd[0] * spd_tick, fwd[1] * spd_tick, fwd[2] * spd_tick];
+                let blend = 0.24f32;
+                lin_vel[0] += (desired[0] - lin_vel[0]) * blend;
+                lin_vel[1] += (desired[1] - lin_vel[1]) * blend;
+                lin_vel[2] += (desired[2] - lin_vel[2]) * blend;
+                let step_len = sqrtf_approx(lin_vel[0] * lin_vel[0] + lin_vel[1] * lin_vel[1] + lin_vel[2] * lin_vel[2]);
+                if step_len > 1e-4 && !col_world.tris.is_empty() {
+                    let dir = [lin_vel[0] / step_len, lin_vel[1] / step_len, lin_vel[2] / step_len];
+                    if let Some(h) = raycast_world([self.pos[0], self.pos[1], self.pos[2] + 0.55], dir, step_len + 1.0, col_world) {
+                        let vn = dot3(lin_vel, h.normal);
+                        if vn < 0.0 {
+                            lin_vel[0] -= h.normal[0] * vn;
+                            lin_vel[1] -= h.normal[1] * vn;
+                            lin_vel[2] -= h.normal[2] * vn;
+                        }
+                    }
+                }
+                self.pos[0] += lin_vel[0];
+                self.pos[1] += lin_vel[1];
+                self.pos[2] += lin_vel[2];
+                self.vel = [lin_vel[0] * 30.0, lin_vel[1] * 30.0, lin_vel[2] * 30.0];
+                self.forward = fwd;
+                let raw_up = [-cy * sp, -sy * sp, cp];
+                self.up = norm3(raw_up, [0.0, 0.0, 1.0]);
+                self.turret_pitch = self.pitch;
+            }
+            VehicleKind::Scorpion => {
+                // Independent turret tracks aim immediately (0 ms turret latency!)
+                let dty = wrap_angle(want_yaw - self.turret_yaw).clamp(-0.095, 0.095);
+                self.turret_yaw = wrap_angle(self.turret_yaw + dty);
+                let dtp = (want_pitch.clamp(-0.24, 0.52) - self.turret_pitch).clamp(-0.045, 0.045);
+                self.turret_pitch = (self.turret_pitch + dtp).clamp(-0.24, 0.52);
+
+                let mut lin_vel = [self.vel[0] * DT, self.vel[1] * DT, self.vel[2] * DT];
+                let mut cur_fwd = dot3(lin_vel, self.forward);
+                let throttle = cv.move_forward.clamp(-1.0, 1.0);
+                let want_spd = if throttle >= 0.0 {
+                    throttle * SCORPION_MAX_FWD_TICK
+                } else {
+                    throttle * SCORPION_MAX_REV_TICK
+                };
+                blam_speed_seek(
+                    &mut cur_fwd,
+                    SCORPION_MAX_FWD_TICK,
+                    SCORPION_MAX_REV_TICK,
+                    SCORPION_ACCEL_TICK,
+                    SCORPION_DECEL_TICK,
+                    want_spd,
+                    1.0,
+                );
+                let steer_err = wrap_angle(want_yaw - self.yaw);
+                let turn_in = if cv.move_right.abs() > 0.12 {
+                    -cv.move_right.clamp(-1.0, 1.0)
+                } else if throttle.abs() > 0.10 {
+                    (steer_err * 1.4).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let wz = (turn_in * 0.036).clamp(-0.036, 0.036);
+                self.yaw = wrap_angle(self.yaw + wz);
+                let (sy, cy) = sim_sin_cos(self.yaw);
+                let dx = cy * cur_fwd;
+                let dy = sy * cur_fwd;
+                let step_xy = sqrtf_approx(dx * dx + dy * dy);
+                let (mut mdx, mut mdy) = (dx, dy);
+                if step_xy > 1e-4 && !col_world.tris.is_empty() {
+                    let dir = [dx / step_xy, dy / step_xy, 0.0];
+                    if let Some(wh) = raycast_world([self.pos[0], self.pos[1], self.pos[2] + 0.65], dir, step_xy + 1.45, col_world) {
+                        if wh.normal[2].abs() < 0.55 {
+                            let vn = mdx * wh.normal[0] + mdy * wh.normal[1];
+                            if vn < 0.0 {
+                                mdx -= wh.normal[0] * vn;
+                                mdy -= wh.normal[1] * vn;
+                            }
+                        }
+                    }
+                }
+                self.pos[0] += mdx;
+                self.pos[1] += mdy;
+                if !col_world.tris.is_empty() {
+                    if let Some(gh) = raycast_world([self.pos[0], self.pos[1], self.pos[2] + 1.1], [0.0, 0.0, -1.0], 2.5, col_world) {
+                        let dz = gh.point[2] - self.pos[2];
+                        if dz.abs() < 0.9 {
+                            self.pos[2] += dz * 0.5;
+                            lin_vel[2] = dz * 0.5;
+                        }
+                    }
+                }
+                self.vel = [mdx * 30.0, mdy * 30.0, lin_vel[2] * 30.0];
+                let raw_fwd = [cy, sy, 0.0];
+                let dfu = dot3(raw_fwd, self.up);
+                self.forward = norm3(
+                    [raw_fwd[0] - self.up[0] * dfu, raw_fwd[1] - self.up[1] * dfu, raw_fwd[2] - self.up[2] * dfu],
+                    [cy, sy, 0.0],
+                );
+                let f_xy = sqrtf_approx(self.forward[0] * self.forward[0] + self.forward[1] * self.forward[1]).max(1e-4);
+                let nl = self.left();
+                self.pitch = lib_atan2(self.forward[2], f_xy);
+                self.roll = lib_atan2(-nl[2], self.up[2]);
+            }
+            VehicleKind::Warthog => {
+                // Lightweight kinematic Warthog driver prediction (2 raycasts/tick instead of 15-point rigid body)
+                if self.is_flipped() {
+                    return;
+                }
+                let throttle = cv.move_forward.clamp(-1.0, 1.0);
+                let handbrake = cv.jump || cv.crouch;
+                let steer_err = wrap_angle(want_yaw - self.yaw);
+                let want_steer = (steer_err * 0.85).clamp(-WARTHOG_MAX_TURN_RAD, WARTHOG_MAX_TURN_RAD);
+                let dsteer = (want_steer - self.steer_angle).clamp(-WARTHOG_TURN_RATE_TICK, WARTHOG_TURN_RATE_TICK);
+                self.steer_angle = (self.steer_angle + dsteer).clamp(-WARTHOG_MAX_TURN_RAD, WARTHOG_MAX_TURN_RAD);
+
+                let fwd_speed = dot3(self.vel, self.forward);
+                let left = self.left();
+                let lat_speed = dot3(self.vel, left);
+                let max_fwd = 9.2f32;
+                let max_rev = 4.6f32;
+                let mut new_fwd = if handbrake {
+                    fwd_speed * 0.88
+                } else if throttle.abs() > 0.05 {
+                    let target = if throttle > 0.0 { throttle * max_fwd } else { throttle * max_rev };
+                    let accel = if (target - fwd_speed).abs() > 0.0 && target * fwd_speed < 0.0 { 0.42 } else { 0.24 };
+                    fwd_speed + (target - fwd_speed).clamp(-accel, accel)
+                } else {
+                    fwd_speed * 0.94
+                };
+                let new_lat = lat_speed * if handbrake { 0.92 } else { 0.78 };
+                // 4-wheel counter-steering yaw rate proportional to forward speed
+                let yaw_sign = if new_fwd >= -0.05 { 1.0 } else { -1.0 };
+                let speed_fac = (new_fwd.abs() / 3.0).clamp(0.0, 1.0);
+                let dyaw = self.steer_angle * 0.145 * speed_fac * yaw_sign;
+                self.yaw = wrap_angle(self.yaw + dyaw);
+                let (sy, cy) = sim_sin_cos(self.yaw);
+                let raw_fwd = [cy, sy, 0.0];
+                let dfu = dot3(raw_fwd, self.up);
+                self.forward = norm3(
+                    [raw_fwd[0] - self.up[0] * dfu, raw_fwd[1] - self.up[1] * dfu, raw_fwd[2] - self.up[2] * dfu],
+                    [cy, sy, 0.0],
+                );
+                let nl = self.left();
+                let mut vx = self.forward[0] * new_fwd + nl[0] * new_lat;
+                let mut vy = self.forward[1] * new_fwd + nl[1] * new_lat;
+                let mut vz = self.vel[2];
+                let dx = vx * DT;
+                let dy = vy * DT;
+                let step_xy = sqrtf_approx(dx * dx + dy * dy);
+                if step_xy > 1e-4 && !col_world.tris.is_empty() {
+                    let dir = [dx / step_xy, dy / step_xy, 0.0];
+                    if let Some(wh) = raycast_world([self.pos[0], self.pos[1], self.pos[2] + 0.55], dir, step_xy + 1.05, col_world) {
+                        if wh.normal[2].abs() < 0.55 {
+                            let vn = vx * wh.normal[0] + vy * wh.normal[1];
+                            if vn < 0.0 {
+                                vx -= wh.normal[0] * vn;
+                                vy -= wh.normal[1] * vn;
+                                new_fwd *= 0.7;
+                            }
+                        }
+                    }
+                }
+                let _ = new_fwd;
+                self.pos[0] += vx * DT;
+                self.pos[1] += vy * DT;
+                if !col_world.tris.is_empty() {
+                    if let Some(gh) = raycast_world([self.pos[0], self.pos[1], self.pos[2] + 0.95], [0.0, 0.0, -1.0], 1.65, col_world) {
+                        let target_z = gh.point[2] + 0.14;
+                        let dz = target_z - self.pos[2];
+                        if dz >= -0.45 && dz <= 0.85 {
+                            self.pos[2] += dz * 0.55;
+                            vz = (dz * 0.55) * 30.0;
+                            self.on_ground = true;
+                        } else {
+                            vz += GRAVITY * DT;
+                            self.pos[2] += vz * DT;
+                            self.on_ground = false;
+                        }
+                    } else {
+                        vz += GRAVITY * DT;
+                        self.pos[2] += vz * DT;
+                        self.on_ground = false;
+                    }
+                } else {
+                    self.pos[2] += vz * DT;
+                }
+                self.vel = [vx, vy, vz];
+                let f_xy = sqrtf_approx(self.forward[0] * self.forward[0] + self.forward[1] * self.forward[1]).max(1e-4);
+                self.pitch = lib_atan2(self.forward[2], f_xy);
+                self.roll = lib_atan2(-nl[2], self.up[2]);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1732,15 +2079,15 @@ impl World {
                 }
                 VehicleKind::Banshee => {
                     let hdrv = player_driving.then_some(pi);
-                    self.step_banshee(vi, hdrv, cv, true, col);
+                    self.step_banshee(vi, hdrv, cv, None, col);
                 }
                 VehicleKind::Ghost => {
                     let hdrv = player_driving.then_some(pi);
-                    self.step_ghost(vi, hdrv, cv, true, col);
+                    self.step_ghost(vi, hdrv, cv, None, col);
                 }
                 VehicleKind::Scorpion => {
                     let hdrv = player_driving.then_some(pi);
-                    self.step_scorpion(vi, hdrv, cv, true, col);
+                    self.step_scorpion(vi, hdrv, cv, None, col);
                 }
                 VehicleKind::Pelican | VehicleKind::CovenantDropship => {
                     self.step_dropship(vi);
@@ -1766,6 +2113,42 @@ impl World {
         }
     }
 
+    /// Ensure room for `needed` vehicle projectiles inside a networked slot cap (`ARENA_SLOTS = 12`
+    /// or 1v1 `SLOTS = 28`). When rapid-fire Ghost/Banshee/Warthog bursts saturate the wire slots,
+    /// cleanly recycle the oldest in-flight `PlasmaBolt` or `Bullet` (smallest `fuse_ticks`, never
+    /// evicting rockets, fuel rods, grenades, or needles!) so sustained vehicle fire NEVER jams.
+    fn ensure_vehicle_proj_capacity(&mut self, proj_slot_cap: Option<usize>, needed: usize) -> bool {
+        let Some(slots) = proj_slot_cap else {
+            return true;
+        };
+        let slots = slots.min(crate::MAX_PROJECTILES);
+        let pool = (slots + halo_net::play::MAX_PLAYERS).min(crate::MAX_PROJECTILES);
+        let mut used = self.projectiles[..pool]
+            .iter()
+            .filter(|p| p.active && p.fuse_ticks != 0)
+            .count();
+        while used + needed > slots {
+            let mut oldest: Option<(usize, u16)> = None;
+            for (idx, p) in self.projectiles[..slots].iter().enumerate() {
+                if !p.active || p.fuse_ticks == 0 {
+                    continue;
+                }
+                if !matches!(p.kind, ProjectileKind::PlasmaBolt | ProjectileKind::Bullet) {
+                    continue;
+                }
+                if oldest.is_none_or(|(_, best_f)| p.fuse_ticks < best_f) {
+                    oldest = Some((idx, p.fuse_ticks));
+                }
+            }
+            let Some((evict_idx, _)) = oldest else {
+                return false;
+            };
+            self.projectiles[evict_idx] = crate::Projectile::EMPTY;
+            used -= 1;
+        }
+        true
+    }
+
     /// Authoritative multi-player arena vehicle step (Blood Gulch Warthogs & Ghosts):
     /// handles per-seat `[X]` enter/exit/flip & seat-switch, driver steering, LAAG gunner aim/fire,
     /// roadkill splatters, and vehicle respawns (void/destroyed 20s, abandoned 45s).
@@ -1775,7 +2158,7 @@ impl World {
         inputs: &[ControlValues; halo_net::play::MAX_PLAYERS],
         active_mask: u8,
         player_count: usize,
-        allow_proj_fire: bool,
+        proj_slot_cap: Option<usize>,
         col: CollisionWorld<'_>,
     ) -> [bool; halo_net::play::MAX_PLAYERS] {
         use halo_net::play::vehicles::ARENA_VEHICLES;
@@ -1924,19 +2307,22 @@ impl World {
                         let tp = self.bipeds[gi].pitch;
                         self.vehicles[vi].turret_yaw = ty;
                         self.vehicles[vi].turret_pitch = tp;
-                        if inputs[gi].fire && allow_proj_fire && self.vehicles[vi].fire_cooldown == 0 {
+                        if inputs[gi].fire
+                            && self.vehicles[vi].fire_cooldown == 0
+                            && self.ensure_vehicle_proj_capacity(proj_slot_cap, 1)
+                        {
                             self.fire_warthog_chaingun(vi, gi, ty, tp, col);
                         }
                     }
                 }
                 VehicleKind::Ghost => {
-                    self.step_ghost(vi, driver_seat, driver_cv, allow_proj_fire, col);
+                    self.step_ghost(vi, driver_seat, driver_cv, proj_slot_cap, col);
                 }
                 VehicleKind::Banshee => {
-                    self.step_banshee(vi, driver_seat, driver_cv, allow_proj_fire, col);
+                    self.step_banshee(vi, driver_seat, driver_cv, proj_slot_cap, col);
                 }
                 VehicleKind::Scorpion => {
-                    self.step_scorpion(vi, driver_seat, driver_cv, allow_proj_fire, col);
+                    self.step_scorpion(vi, driver_seat, driver_cv, proj_slot_cap, col);
                 }
                 _ => {}
             }
@@ -1999,6 +2385,7 @@ impl World {
                 engine_rpm: (v.engine_rpm * 255.0).clamp(0.0, 255.0) as u8,
                 firing,
                 steer,
+                fire_seq: v.fire_seq & 15,
             });
         }
         out
@@ -2017,15 +2404,29 @@ impl World {
         snap: &halo_net::play::vehicles::ArenaVehicles,
         col: CollisionWorld<'_>,
     ) {
+        let _ = self.restore_arena_vehicles_ex(snap, col, None);
+    }
+
+    /// Extended `ArenaVehicles` snapshot restore returning per-vehicle `fire_seq` shot deltas.
+    /// `suppress_fire_veh`: optional vehicle index whose primary rapid-fire sound is already being
+    /// predicted locally at zero latency on the client (avoids double-playing shots!).
+    pub fn restore_arena_vehicles_ex(
+        &mut self,
+        snap: &halo_net::play::vehicles::ArenaVehicles,
+        col: CollisionWorld<'_>,
+        suppress_fire_veh: Option<usize>,
+    ) -> [u8; halo_net::play::vehicles::ARENA_VEHICLES] {
         use halo_net::play::vehicles::{
             ARENA_VEHICLES, EMPTY_SEAT, KIND_BANSHEE, KIND_GHOST, KIND_SCORPION,
         };
+        let mut shot_deltas = [0u8; ARENA_VEHICLES];
         for i in 0..ARENA_VEHICLES {
             let prev_active = self.vehicles[i].active;
             let prev_kind = self.vehicles[i].kind;
             let prev_pos = self.vehicles[i].com_world();
             let prev_drv = if prev_active { self.vehicles[i].seats[0] } else { -1 };
             let prev_firing = prev_active && self.vehicles[i].fire_cooldown > 0;
+            let prev_fire_seq = if prev_active { self.vehicles[i].fire_seq } else { 0 };
             let prev_boost = if prev_active { self.vehicles[i].boost_cooldown } else { 0 };
             let Some(sv) = snap.0[i] else {
                 if prev_active && prev_kind.is_destructible() && prev_pos[2] > -10.0 {
@@ -2077,6 +2478,7 @@ impl World {
             v.engine_rpm = sv.engine_rpm as f32 / 255.0;
             v.steer_angle = (sv.steer as f32 / 3.0) * WARTHOG_MAX_TURN_RAD;
             v.fire_cooldown = if sv.firing { 2 } else { 0 };
+            v.fire_seq = sv.fire_seq & 15;
             let ghost_rpm_norm = (v.speed_wu() / (GHOST_MAX_SPEED_TICK * 30.0)).clamp(0.0, 1.0);
             v.boost_cooldown = if kind == VehicleKind::Ghost {
                 0
@@ -2112,16 +2514,45 @@ impl World {
                 }
             }
 
-            if sv.firing && !prev_firing {
+            let same_veh = prev_active && prev_kind == kind;
+            let seq_delta = if same_veh {
+                sv.fire_seq.wrapping_sub(prev_fire_seq) & 15
+            } else {
+                0
+            };
+            let legacy_edge = sv.firing && !prev_firing && sv.fire_seq == 0 && prev_fire_seq == 0;
+            let fired_now = seq_delta > 0 || legacy_edge;
+            shot_deltas[i] = if seq_delta > 0 { seq_delta } else if legacy_edge { 1 } else { 0 };
+            let vcopy = *v;
+            if fired_now && suppress_fire_veh != Some(i) {
                 match kind {
                     VehicleKind::Warthog => {
-                        let pivot = v.local_to_world([-0.52, 0.0, 0.85]);
+                        let pivot = vcopy.local_to_world([-0.52, 0.0, 0.85]);
                         self.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, pivot, 0.90);
                         self.spawn_particle(pivot, [0.0, 0.0, 0.15], 0xE040_D0FF, 0.055, 2);
                     }
                     VehicleKind::Scorpion => {
-                        // Scorpion 90mm Cannon vs Coaxial 7.62mm MG SFX/reload bar are disambiguated
-                        // cleanly from newly spawned `Rocket` vs `Bullet` projectiles in `projectiles::restore_arena`.
+                        if seq_delta > 0 {
+                            // Coaxial 7.62mm MG triggered directly from authoritative `fire_seq` (works even if bullet
+                            // hits a wall before the next 15 Hz projectile snapshot!). 90mm Cannon stays in `projectiles::restore_arena`.
+                            let pivot = vcopy.local_to_world([-0.70, 0.0, 1.21]);
+                            self.audio_queue.push_3d(pack_format::SoundId::WarthogChaingun, pivot, 0.88);
+                            self.spawn_particle(pivot, [0.0, 0.0, 0.12], 0xE040_D0FF, 0.06, 2);
+                        }
+                    }
+                    VehicleKind::Ghost => {
+                        self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, sv.pos, 0.90);
+                        for side in [-0.36f32, 0.36f32] {
+                            let m = vcopy.local_to_world([0.78, -side, 0.18]);
+                            self.spawn_particle(m, [0.0, 0.0, 0.12], 0xFFFF_E850, 0.06, 2);
+                        }
+                    }
+                    VehicleKind::Banshee => {
+                        self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, sv.pos, 0.92);
+                        for side in [-0.52f32, 0.52f32] {
+                            let m = vcopy.local_to_world([1.05, -side, 0.45]);
+                            self.spawn_particle(m, [0.0, 0.0, 0.10], 0xFFFF_E040, 0.07, 2);
+                        }
                     }
                     _ => {
                         self.audio_queue.push_3d(pack_format::SoundId::PlasmaRifleFire, sv.pos, 0.85);
@@ -2149,6 +2580,7 @@ impl World {
                 }
             }
         }
+        shot_deltas
     }
 
     /// OpenCE 15-mass-point rigid-body Warthog simulation (`physics.c` + `vehicles.c` + retail `warthog.phys`):
@@ -2938,6 +3370,7 @@ impl World {
 
     fn fire_warthog_chaingun(&mut self, vi: usize, shooter_idx: usize, ty: f32, tp: f32, col: CollisionWorld<'_>) {
         self.vehicles[vi].fire_cooldown = 3; // 600 rpm continuous LAAG bursts
+        self.vehicles[vi].fire_seq = self.vehicles[vi].fire_seq.wrapping_add(1) & 15;
         let (sy, cy) = sim_sin_cos(ty);
         let (sp, cp) = sim_sin_cos(tp);
         let dir = [cy * cp, sy * cp, sp];
@@ -2969,7 +3402,7 @@ impl World {
         vi: usize,
         human_driver: Option<usize>,
         cv: ControlValues,
-        allow_proj_fire: bool,
+        proj_slot_cap: Option<usize>,
         col: CollisionWorld<'_>,
     ) {
         let mut v = self.vehicles[vi];
@@ -3232,8 +3665,9 @@ impl World {
             v.engine_rpm += (target_rpm - v.engine_rpm) * 0.22;
 
             // Twin rapid-fire Ghost Plasma Cannons (horizontal hull yaw only; usable during wheelie!)
-            if cv.fire && allow_proj_fire && v.fire_cooldown == 0 {
+            if cv.fire && v.fire_cooldown == 0 && self.ensure_vehicle_proj_capacity(proj_slot_cap, 2) {
                 v.fire_cooldown = 5;
+                v.fire_seq = v.fire_seq.wrapping_add(1) & 15;
                 let (sy, cy) = sim_sin_cos(v.yaw);
                 let dir = [cy, sy, 0.0];
                 for side in [-0.36f32, 0.36f32] {
@@ -3401,7 +3835,7 @@ impl World {
         vi: usize,
         human_driver: Option<usize>,
         cv: ControlValues,
-        allow_proj_fire: bool,
+        proj_slot_cap: Option<usize>,
         col: CollisionWorld<'_>,
     ) {
         let mut v = self.vehicles[vi];
@@ -3552,8 +3986,9 @@ impl World {
             let _ = f_xy;
 
             // Primary Fire (`[R]`): Twin rapid-fire wingtip Plasma Cannons!
-            if cv.fire && allow_proj_fire && v.fire_cooldown == 0 {
+            if cv.fire && v.fire_cooldown == 0 && self.ensure_vehicle_proj_capacity(proj_slot_cap, 2) {
                 v.fire_cooldown = 5;
+                v.fire_seq = v.fire_seq.wrapping_add(1) & 15;
                 for side in [-0.52f32, 0.52f32] {
                     let m = [
                         v.pos[0] + aim_dir[0] * 1.05 + aim_right[0] * side,
@@ -3577,7 +4012,7 @@ impl World {
             }
 
             // Secondary Fire (`[L]` / `throw_grenade`): Authentic Halo CE Banshee Fuel Rod Cannon!
-            if cv.throw_grenade && allow_proj_fire && v.boost_cooldown == 0 {
+            if cv.throw_grenade && v.boost_cooldown == 0 && self.ensure_vehicle_proj_capacity(proj_slot_cap, 1) {
                 v.boost_cooldown = 45; // 1.5s recharge between emerald plasma mortar bombs
                 let m = [
                     v.pos[0] + aim_dir[0] * 1.18,
@@ -3718,7 +4153,7 @@ impl World {
         vi: usize,
         human_driver: Option<usize>,
         cv: ControlValues,
-        allow_proj_fire: bool,
+        proj_slot_cap: Option<usize>,
         col: CollisionWorld<'_>,
     ) {
         let mut v = self.vehicles[vi];
@@ -3819,7 +4254,7 @@ impl World {
             v.engine_rpm += (target_rpm - v.engine_rpm) * 0.15;
 
             // Primary Fire (`[R]`): 90mm M512 Main Tank Shell (105 ticks = 3.5s Halo CE reload)!
-            if cv.fire && allow_proj_fire && v.boost_cooldown == 0 {
+            if cv.fire && v.boost_cooldown == 0 && self.ensure_vehicle_proj_capacity(proj_slot_cap, 1) {
                 v.boost_cooldown = 105;
                 let (tsy, tcy) = sim_sin_cos(v.turret_yaw);
                 let (tsp, tcp) = sim_sin_cos(v.turret_pitch);
@@ -3849,8 +4284,9 @@ impl World {
             }
 
             // Secondary Fire (`[L]` / `throw_grenade`): Coaxial 7.62mm Machine Gun (usable while reloading!)
-            if cv.throw_grenade && allow_proj_fire && v.fire_cooldown == 0 {
+            if cv.throw_grenade && v.fire_cooldown == 0 && self.ensure_vehicle_proj_capacity(proj_slot_cap, 1) {
                 v.fire_cooldown = 4;
+                v.fire_seq = v.fire_seq.wrapping_add(1) & 15;
                 let (tsy, tcy) = sim_sin_cos(v.turret_yaw);
                 let (tsp, tcp) = sim_sin_cos(v.turret_pitch);
                 let dir = [tcy * tcp, tsy * tcp, tsp];
