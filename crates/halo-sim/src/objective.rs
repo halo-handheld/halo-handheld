@@ -12,7 +12,7 @@ use halo_net::play::objective::{
 use halo_net::play::MAX_PLAYERS;
 use pack_format::campaign::{
     MpMode, BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, CHILL_OUT_MISSION_ID,
-    DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID, WIZARD_MISSION_ID,
+    DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID, SIDEWINDER_MISSION_ID, WIZARD_MISSION_ID,
 };
 use pack_format::SoundId;
 
@@ -20,6 +20,8 @@ use pack_format::SoundId;
 pub const CTF_DROP_RESET_TICKS: u16 = 900;
 /// 60 seconds (`1800` ticks @ 30 Hz) before the active King of the Hill zone rotates.
 pub const KOTH_HILL_MOVE_TICKS: u16 = 1800;
+/// 40 seconds (`1200` ticks @ 30 Hz) before an untouched dropped Oddball skull resets (`game_engine_oddball.c`).
+pub const ODDBALL_DROP_RESET_TICKS: u16 = 1200;
 
 /// Objective HUD banner event IDs (`0` = none).
 pub const OBJ_BANNER_NONE: u8 = 0;
@@ -37,6 +39,13 @@ pub const OBJ_BANNER_HILL_MOVED: u8 = 11;
 pub const OBJ_BANNER_YOU_HAVE_BLUE_FLAG: u8 = 12;
 pub const OBJ_BANNER_YOU_HAVE_RED_FLAG: u8 = 13;
 pub const OBJ_BANNER_FLAG_MUST_BE_AT_BASE: u8 = 14;
+pub const OBJ_BANNER_PLAY_BALL: u8 = 15;
+pub const OBJ_BANNER_YOU_HAVE_BALL: u8 = 16;
+pub const OBJ_BANNER_BALL_TAKEN: u8 = 17;
+pub const OBJ_BANNER_BALL_DROPPED: u8 = 18;
+pub const OBJ_BANNER_BALL_RESET: u8 = 19;
+pub const OBJ_BANNER_RED_HAS_BALL: u8 = 20;
+pub const OBJ_BANNER_BLUE_HAS_BALL: u8 = 21;
 
 pub const fn objective_banner_text(id: u8) -> &'static str {
     match id {
@@ -54,6 +63,13 @@ pub const fn objective_banner_text(id: u8) -> &'static str {
         OBJ_BANNER_YOU_HAVE_BLUE_FLAG => "YOU HAVE THE BLUE FLAG!",
         OBJ_BANNER_YOU_HAVE_RED_FLAG => "YOU HAVE THE RED FLAG!",
         OBJ_BANNER_FLAG_MUST_BE_AT_BASE => "YOUR FLAG MUST BE AT BASE TO SCORE!",
+        OBJ_BANNER_PLAY_BALL => "PLAY BALL!",
+        OBJ_BANNER_YOU_HAVE_BALL => "YOU HAVE THE ODDBALL!",
+        OBJ_BANNER_BALL_TAKEN => "ODDBALL TAKEN!",
+        OBJ_BANNER_BALL_DROPPED => "ODDBALL DROPPED",
+        OBJ_BANNER_BALL_RESET => "ODDBALL RESET!",
+        OBJ_BANNER_RED_HAS_BALL => "RED TEAM HAS THE BALL!",
+        OBJ_BANNER_BLUE_HAS_BALL => "BLUE TEAM HAS THE BALL!",
         _ => "",
     }
 }
@@ -67,7 +83,76 @@ pub const fn ctf_flag_bases(mission_id: u8) -> [[f32; 3]; 2] {
         CHILL_OUT_MISSION_ID => [[7.49, -4.49, 2.50], [-7.51, 9.75, 0.10]],
         WIZARD_MISSION_ID => [[-9.25, 9.33, -2.60], [9.18, -9.18, -2.60]],
         DAMNATION_MISSION_ID => [[9.69, -13.34, 6.80], [-12.18, 14.98, -0.20]],
+        SIDEWINDER_MISSION_ID => [[-32.04, -42.07, -3.70], [30.35, -46.11, -3.70]],
         _ => [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+    }
+}
+
+/// Exact retail Xbox `scnr.netgame_flags` (`type=2`) Oddball skull spawn locations across all 7 MP maps.
+pub const fn oddball_spawns(mission_id: u8) -> &'static [[f32; 3]] {
+    const BG: [[f32; 3]; 6] = [
+        [47.04, -111.40, 1.57],
+        [73.37, -103.29, 4.09],
+        [92.86, -118.51, 3.32],
+        [62.60, -167.85, 4.06],
+        [45.31, -151.12, 4.17],
+        [40.16, -86.58, 0.18],
+    ];
+    const BC: [[f32; 3]; 6] = [
+        [19.76, 13.75, -0.22],
+        [7.51, 13.89, -0.22],
+        [15.32, 5.17, 3.55],
+        [14.10, 21.03, 2.86],
+        [-1.07, 13.79, 0.84],
+        [29.06, 13.80, 0.84],
+    ];
+    const HH: [[f32; 3]; 5] = [
+        [20.99, -0.95, -4.46],
+        [12.92, -2.51, -7.95],
+        [28.02, -2.48, -7.95],
+        [24.65, 11.65, -7.01],
+        [20.63, -19.32, -7.01],
+    ];
+    const CO: [[f32; 3]; 6] = [
+        [7.58, -0.49, 2.38],
+        [3.10, -0.50, 2.38],
+        [-7.56, 5.09, 0.50],
+        [-4.38, 8.28, 0.50],
+        [5.03, 12.18, 1.95],
+        [8.21, 9.31, 1.00],
+    ];
+    const WZ: [[f32; 3]; 5] = [
+        [1.03, -0.09, -2.30],
+        [-5.26, 5.29, -4.50],
+        [-5.22, -5.26, -4.50],
+        [5.25, -5.21, -4.50],
+        [5.17, 5.18, -4.50],
+    ];
+    const DM: [[f32; 3]; 6] = [
+        [-9.87, 1.44, -0.20],
+        [3.86, 2.71, 3.40],
+        [-5.71, 12.58, 3.40],
+        [-10.48, -5.91, 3.01],
+        [-1.99, -7.31, 3.40],
+        [6.09, -0.07, 3.40],
+    ];
+    const SW: [[f32; 3]; 6] = [
+        [-0.60, -5.89, 0.16],
+        [4.89, -42.82, -3.84],
+        [-6.53, -42.81, -3.84],
+        [38.81, 30.44, 0.16],
+        [-40.66, 32.21, 0.16],
+        [1.86, 54.62, -2.80],
+    ];
+    match mission_id {
+        BLOOD_GULCH_MISSION_ID => &BG,
+        BATTLE_CREEK_MISSION_ID => &BC,
+        HANG_EM_HIGH_MISSION_ID => &HH,
+        CHILL_OUT_MISSION_ID => &CO,
+        WIZARD_MISSION_ID => &WZ,
+        DAMNATION_MISSION_ID => &DM,
+        SIDEWINDER_MISSION_ID => &SW,
+        _ => &BG,
     }
 }
 
@@ -555,6 +640,79 @@ pub const fn koth_hills(mission_id: u8) -> &'static [KothHill] {
             ],
         },
     ];
+    const SW: [KothHill; 6] = [
+        // [0] Retail Hill[0]: Center Upper Snow Bridge
+        KothHill {
+            center: [-0.83, -5.97, 0.16],
+            nav_target: [-0.85, -6.61, 0.16],
+            min_z: 0.16,
+            max_z: 0.16,
+            radius: 2.86,
+            pts: &[
+                [-3.20, -7.47, 0.16], [1.53, -7.50, 0.16], [1.57, -4.45, 0.16], [-3.22, -4.45, 0.16],
+            ],
+        },
+        // [1] Retail Hill[5]: North Snow Canyon Arch
+        KothHill {
+            center: [2.16, 57.18, -2.37],
+            nav_target: [2.17, 56.74, -2.06],
+            min_z: -2.40,
+            max_z: -2.00,
+            radius: 2.15,
+            pts: &[
+                [0.38, 56.85, -2.37], [1.40, 56.07, -2.37], [3.05, 56.19, -2.37], [4.00, 57.60, -2.37],
+                [2.70, 58.26, -2.37], [0.83, 57.80, -2.37],
+            ],
+        },
+        // [2] Retail Hill[4]: West Ridge Overlook
+        KothHill {
+            center: [-40.12, 33.28, 0.16],
+            nav_target: [-40.32, 32.68, 0.16],
+            min_z: 0.16,
+            max_z: 0.16,
+            radius: 2.60,
+            pts: &[
+                [-42.25, 32.81, 0.16], [-41.27, 30.94, 0.16], [-39.35, 31.03, 0.16], [-37.99, 32.83, 0.16],
+                [-38.52, 34.67, 0.16], [-39.91, 35.57, 0.16], [-41.46, 35.07, 0.16],
+            ],
+        },
+        // [3] Retail Hill[6]: East Ridge Overlook
+        KothHill {
+            center: [39.08, 29.81, 0.16],
+            nav_target: [39.95, 29.08, 0.16],
+            min_z: 0.16,
+            max_z: 0.16,
+            radius: 2.35,
+            pts: &[
+                [38.18, 29.64, 0.16], [39.02, 28.01, 0.16], [40.09, 28.44, 0.16],
+                [39.84, 30.32, 0.16], [38.87, 32.11, 0.16], [37.99, 30.66, 0.16],
+            ],
+        },
+        // [4] Retail Hill[8]: South Tunnel East
+        KothHill {
+            center: [5.09, -33.12, -3.84],
+            nav_target: [4.16, -33.03, -3.89],
+            min_z: -3.90,
+            max_z: -3.80,
+            radius: 4.85,
+            pts: &[
+                [2.44, -37.56, -3.84], [5.89, -37.44, -3.84], [7.01, -36.37, -3.84],
+                [7.00, -30.09, -3.84], [5.61, -28.68, -3.84], [2.59, -28.58, -3.84],
+            ],
+        },
+        // [5] Retail Hill[9]: South Tunnel West
+        KothHill {
+            center: [-6.85, -33.25, -3.84],
+            nav_target: [-7.20, -33.35, -3.89],
+            min_z: -3.90,
+            max_z: -3.80,
+            radius: 4.60,
+            pts: &[
+                [-8.72, -36.66, -3.84], [-7.81, -37.32, -3.84], [-4.00, -37.21, -3.84],
+                [-4.03, -29.25, -3.84], [-7.83, -29.07, -3.84], [-8.69, -29.98, -3.84],
+            ],
+        },
+    ];
     match mission_id {
         BLOOD_GULCH_MISSION_ID => &BG,
         BATTLE_CREEK_MISSION_ID => &BC,
@@ -562,6 +720,7 @@ pub const fn koth_hills(mission_id: u8) -> &'static [KothHill] {
         CHILL_OUT_MISSION_ID => &CO,
         WIZARD_MISSION_ID => &WZ,
         DAMNATION_MISSION_ID => &DM,
+        SIDEWINDER_MISSION_ID => &SW,
         _ => &BG,
     }
 }
@@ -633,6 +792,16 @@ pub struct MpObjectiveState {
     pub hill_sub_ticks: [u8; MAX_BIPEDS],
     /// KotH accumulated control seconds per biped.
     pub hill_seconds: [u16; MAX_BIPEDS],
+    /// Oddball skull live state (`FLAG_AT_BASE`, `FLAG_CARRIED`, `FLAG_DROPPED`).
+    pub ball: SimFlag,
+    /// Current retail Oddball spawn index into `oddball_spawns(mission_id)`.
+    pub ball_spawn_idx: u8,
+    /// Oddball sub-second hold accumulator (0..30 ticks) per biped.
+    pub ball_sub_ticks: [u8; MAX_BIPEDS],
+    /// Oddball accumulated hold seconds per biped.
+    pub ball_seconds: [u16; MAX_BIPEDS],
+    /// Team Oddball accumulated hold seconds `[red, blue]`.
+    pub ball_team_scores: [u16; 2],
     /// Brief HUD objective banner ID (`OBJ_BANNER_*`) + countdown ticks.
     pub banner: u8,
     pub banner_ticks: u16,
@@ -649,6 +818,11 @@ impl MpObjectiveState {
         hill_owner: HILL_NEUTRAL,
         hill_sub_ticks: [0; MAX_BIPEDS],
         hill_seconds: [0; MAX_BIPEDS],
+        ball: SimFlag::EMPTY,
+        ball_spawn_idx: 0,
+        ball_sub_ticks: [0; MAX_BIPEDS],
+        ball_seconds: [0; MAX_BIPEDS],
+        ball_team_scores: [0; 2],
         banner: OBJ_BANNER_NONE,
         banner_ticks: 0,
         flag_failure_cd: 0,
@@ -656,9 +830,12 @@ impl MpObjectiveState {
 
     pub fn reset_for_map(&mut self, mission_id: u8) {
         let bases = ctf_flag_bases(mission_id);
+        let bspawns = oddball_spawns(mission_id);
         *self = Self::EMPTY;
         self.flags[0] = SimFlag::at_base(bases[0]);
         self.flags[1] = SimFlag::at_base(bases[1]);
+        self.ball = SimFlag::at_base(bspawns[0]);
+        self.ball_spawn_idx = 0;
     }
 
     pub fn set_banner(&mut self, id: u8) {
@@ -666,7 +843,7 @@ impl MpObjectiveState {
         self.banner_ticks = 90;
     }
 
-    /// Returns `Some(flag_team)` (`0` = Red flag, `1` = Blue flag) if `biped_idx` is carrying a flag.
+    /// Returns `Some(flag_team)` (`0` = Red flag, `1` = Blue flag) if `biped_idx` is carrying a CTF flag.
     pub fn is_carrying_flag(&self, biped_idx: usize) -> Option<u8> {
         for ft in 0..2 {
             if self.flags[ft].state == FLAG_CARRIED && self.flags[ft].carrier as usize == biped_idx {
@@ -674,6 +851,16 @@ impl MpObjectiveState {
             }
         }
         None
+    }
+
+    /// Returns `true` if `biped_idx` is carrying the Oddball skull.
+    pub fn is_carrying_ball(&self, biped_idx: usize) -> bool {
+        self.ball.state == FLAG_CARRIED && self.ball.carrier as usize == biped_idx
+    }
+
+    /// Returns `true` if `biped_idx` is carrying ANY held melee objective item (CTF flag OR Oddball skull).
+    pub fn is_carrying_objective_weapon(&self, biped_idx: usize) -> bool {
+        self.is_carrying_flag(biped_idx).is_some() || self.is_carrying_ball(biped_idx)
     }
 
     /// Active King of the Hill polygon for `mission_id`.
@@ -732,6 +919,24 @@ impl MpObjectiveState {
                     scores,
                 }
             }
+            MpMode::Oddball | MpMode::TeamOddball => {
+                let mut scores = [0u8; MAX_PLAYERS];
+                let n = player_count.min(MAX_PLAYERS);
+                for i in 0..n {
+                    scores[i] = self.ball_seconds[i].min(255) as u8;
+                }
+                let b = self.ball;
+                let ball = WireFlag {
+                    state: b.state,
+                    carrier_or_reset: match b.state {
+                        FLAG_CARRIED => b.carrier.min((MAX_PLAYERS - 1) as u8),
+                        FLAG_DROPPED => ((b.reset_ticks + 29) / 30).min(60) as u8,
+                        _ => 0,
+                    },
+                    pos: b.pos,
+                };
+                ObjectiveState::Oddball { ball, scores }
+            }
             _ => ObjectiveState::None,
         }
     }
@@ -748,18 +953,24 @@ impl World {
         }
     }
 
-    /// Manually or automatically drop any CTF flag currently carried by `biped_idx` (Halo CE flag juggling / death / driving).
-    /// On a manual alive drop, tosses the flag forward clear of the carrier (`~1.65 wu`, wall-clamped & floor-snapped,
+    /// Manually or automatically drop any CTF flag OR Oddball skull currently carried by `biped_idx`.
+    /// On a manual alive drop, tosses the item forward clear of the carrier (`~1.65 wu`, wall-clamped & floor-snapped,
     /// matching Halo CE `unit_drop_item`) so the carrier can move away or fight without auto-repicking it up.
     pub fn drop_carried_flag(&mut self, biped_idx: usize, col: Option<CollisionWorld<'_>>) -> bool {
-        if self.mp_config.mode != MpMode::CaptureTheFlag || biped_idx >= MAX_BIPEDS {
+        if biped_idx >= MAX_BIPEDS {
             return false;
         }
-        let Some(ft) = self.mp_objective.is_carrying_flag(biped_idx) else {
-            return false;
+        let is_ball = self.mp_config.mode.is_oddball() && self.mp_objective.is_carrying_ball(biped_idx);
+        let flag_team = if !is_ball && self.mp_config.mode == MpMode::CaptureTheFlag {
+            self.mp_objective.is_carrying_flag(biped_idx)
+        } else {
+            None
         };
+        if !is_ball && flag_team.is_none() {
+            return false;
+        }
         self.bipeds[biped_idx].melee_hit_delay = 0;
-        let fti = ft as usize;
+        let fti = flag_team.unwrap_or(0) as usize;
         let alive_now = self.bipeds[biped_idx].active && self.bipeds[biped_idx].health > 0.0;
         let base_p = self.bipeds[biped_idx].pos;
         let yaw = self.bipeds[biped_idx].yaw;
@@ -829,8 +1040,21 @@ impl World {
                 }
             }
         }
-        // If carrier died falling out of bounds / kill-void, immediately return the flag to its stand.
+        // If carrier died falling out of bounds / kill-void, immediately reset flag/skull to spawn.
         if p[2] < -12.0 {
+            if is_ball {
+                let spawns = oddball_spawns(self.script_vm.mission_id);
+                let next_idx = (self.mp_objective.ball_spawn_idx as usize + 1) % spawns.len().max(1);
+                self.mp_objective.ball_spawn_idx = next_idx as u8;
+                self.mp_objective.ball = SimFlag::at_base(spawns[next_idx]);
+                if biped_idx == self.player_index {
+                    let cur_w = self.bipeds[biped_idx].weapons[(self.bipeds[biped_idx].active_weapon as usize).min(1)].kind;
+                    self.fp_weapon.on_ball_drop(cur_w);
+                }
+                self.mp_objective.set_banner(OBJ_BANNER_BALL_RESET);
+                self.queue_announcer(SoundId::AnnPlayBall);
+                return true;
+            }
             let base = self.mp_objective.flags[fti].base_pos;
             self.mp_objective.flags[fti] = SimFlag::at_base(base);
             if biped_idx == self.player_index {
@@ -851,18 +1075,25 @@ impl World {
         }
         if biped_idx == self.player_index {
             let cur_w = self.bipeds[biped_idx].weapons[(self.bipeds[biped_idx].active_weapon as usize).min(1)].kind;
-            self.fp_weapon.on_flag_drop(cur_w);
+            if is_ball {
+                self.fp_weapon.on_ball_drop(cur_w);
+            } else {
+                self.fp_weapon.on_flag_drop(cur_w);
+            }
         }
         let drop_sep = sqrtf_approx((p[0] - base_p[0]) * (p[0] - base_p[0]) + (p[1] - base_p[1]) * (p[1] - base_p[1]));
-        let f = &mut self.mp_objective.flags[fti];
+        let f = if is_ball {
+            &mut self.mp_objective.ball
+        } else {
+            &mut self.mp_objective.flags[fti]
+        };
         f.state = FLAG_DROPPED;
         f.carrier = u8::MAX;
-        f.reset_ticks = CTF_DROP_RESET_TICKS;
+        f.reset_ticks = if is_ball { ODDBALL_DROP_RESET_TICKS } else { CTF_DROP_RESET_TICKS };
         f.pos = p;
         f.handled = true;
-        // Manual alive drop: flag lands ~1.65 wu ahead (outside `1.15 wu` pickup radius!) so standing still
-        // or moving away NEVER re-picks it up, while running forward allows classic Halo CE flag juggling after ~0.6s.
-        // If cramped geometry forced a close drop (< 1.30 wu), require the dropper to step clear first (`dropper_must_reenter`).
+        // Manual alive drop: lands ~1.65 wu ahead (outside `1.15 wu` pickup radius!) so standing still
+        // or moving away NEVER re-picks it up, while running forward allows classic Halo CE juggling after ~0.6s.
         if alive_now {
             if drop_sep < 1.30 {
                 f.drop_grace_ticks = 60;
@@ -876,13 +1107,15 @@ impl World {
             f.dropper_must_reenter = false;
         }
         f.last_dropper = biped_idx as u8;
-        self.mp_objective.set_banner(if fti == 0 {
-            OBJ_BANNER_RED_DROPPED
+        if is_ball {
+            self.mp_objective.set_banner(OBJ_BANNER_BALL_DROPPED);
         } else {
-            OBJ_BANNER_BLUE_DROPPED
-        });
-        // Retail Halo CE (`ctf_weapon_drop` in `game_engine_ctf.c:813`) does NOT play `flag_failure` buzzer on drop!
-        // Play a crisp physical pole-drop clink instead (reserving `flag_failure` for blocked capture attempts).
+            self.mp_objective.set_banner(if fti == 0 {
+                OBJ_BANNER_RED_DROPPED
+            } else {
+                OBJ_BANNER_BLUE_DROPPED
+            });
+        }
         if biped_idx == self.player_index {
             self.audio_queue.push_2d(SoundId::FlagReady, 0.50);
         } else {
@@ -1071,12 +1304,108 @@ impl World {
                     }
                 }
             }
+            ObjectiveState::Oddball { ball, scores } if mode.is_oddball() => {
+                let prev_state = self.mp_objective.ball.state;
+                let prev_carrier = self.mp_objective.ball.carrier;
+                let local_carried_before = self.mp_objective.is_carrying_ball(self.player_index);
+                for i in 0..MAX_PLAYERS {
+                    self.mp_objective.ball_seconds[i] = scores[i] as u16;
+                }
+                if mode.is_team() {
+                    let mut team_tot = [0u16; 2];
+                    for i in 0..MAX_PLAYERS {
+                        let t = (self.bipeds[i].team as usize).min(1);
+                        team_tot[t] = team_tot[t].saturating_add(self.mp_objective.ball_seconds[i]);
+                    }
+                    self.mp_objective.ball_team_scores = team_tot;
+                    self.mp_scores = team_tot;
+                }
+                let b = &mut self.mp_objective.ball;
+                b.state = ball.state;
+                b.pos = ball.pos;
+                match ball.state {
+                    FLAG_CARRIED => {
+                        b.carrier = ball.carrier_or_reset;
+                        b.reset_ticks = 0;
+                        b.handled = true;
+                    }
+                    FLAG_DROPPED => {
+                        b.carrier = u8::MAX;
+                        b.reset_ticks = (ball.carrier_or_reset as u16) * 30;
+                        b.handled = true;
+                    }
+                    _ => {
+                        b.carrier = u8::MAX;
+                        b.reset_ticks = 0;
+                        b.handled = false;
+                        b.dropper_must_reenter = false;
+                    }
+                }
+                if !first && (ball.state != prev_state || (ball.state == FLAG_CARRIED && b.carrier != prev_carrier)) {
+                    match ball.state {
+                        FLAG_CARRIED => {
+                            let ci = ball.carrier_or_reset as usize;
+                            let local_took = !local_carried_before && ci == self.player_index;
+                            if local_took {
+                                self.fp_weapon.on_ball_pickup();
+                                self.audio_queue.push_2d(SoundId::FlagReady, 0.88);
+                                self.mp_objective.set_banner(OBJ_BANNER_YOU_HAVE_BALL);
+                            } else if mode.is_team() && ci < MAX_BIPEDS {
+                                self.mp_objective.set_banner(if self.bipeds[ci].team == 0 {
+                                    OBJ_BANNER_RED_HAS_BALL
+                                } else {
+                                    OBJ_BANNER_BLUE_HAS_BALL
+                                });
+                            } else {
+                                self.mp_objective.set_banner(OBJ_BANNER_BALL_TAKEN);
+                            }
+                            if prev_state == FLAG_AT_BASE {
+                                self.queue_announcer(SoundId::AnnPlayBall);
+                            }
+                        }
+                        FLAG_DROPPED => {
+                            self.mp_objective.set_banner(OBJ_BANNER_BALL_DROPPED);
+                            self.audio_queue.push_2d(SoundId::FlagReady, 0.50);
+                        }
+                        FLAG_AT_BASE if prev_state != FLAG_AT_BASE => {
+                            self.mp_objective.set_banner(OBJ_BANNER_BALL_RESET);
+                            self.queue_announcer(SoundId::AnnPlayBall);
+                        }
+                        _ => {}
+                    }
+                }
+                if local_carried_before && !self.mp_objective.is_carrying_ball(self.player_index) {
+                    let pi = self.player_index;
+                    let cur_w = self.bipeds[pi].weapons[(self.bipeds[pi].active_weapon as usize).min(1)].kind;
+                    if self.bipeds[pi].health > 0.0 {
+                        self.fp_weapon.on_ball_drop(cur_w);
+                    } else {
+                        self.fp_weapon.carrying_ball = false;
+                    }
+                }
+                if self.mp_winner < 0 && !self.is_warmup {
+                    if mode.is_team() {
+                        if self.mp_objective.ball_team_scores[0] >= limit {
+                            self.mp_winner = 0;
+                        } else if self.mp_objective.ball_team_scores[1] >= limit {
+                            self.mp_winner = 1;
+                        }
+                    } else {
+                        for i in 0..MAX_PLAYERS {
+                            if self.mp_objective.ball_seconds[i] >= limit {
+                                self.mp_winner = i as i8;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    /// Authoritative 30 Hz step for Capture the Flag, Classic King of the Hill, and Crazy King.
-    /// Runs identically in Local Practice (up to `MAX_BIPEDS`) and Online `Duel` (`2..=6` seats).
+    /// Authoritative 30 Hz step for Capture the Flag, King of the Hill, Crazy King, and Oddball.
+    /// Runs identically in Local Practice (up to `MAX_BIPEDS`) and Online `Duel` (`2..=8` seats).
     pub fn step_mp_objective(
         &mut self,
         participant_count: usize,
@@ -1094,6 +1423,7 @@ impl World {
         match self.mp_config.mode {
             MpMode::CaptureTheFlag => self.step_ctf(n, active_mask, col),
             MpMode::KingOfTheHill | MpMode::CrazyKing => self.step_koth(n, active_mask),
+            MpMode::Oddball | MpMode::TeamOddball => self.step_oddball(n, active_mask, col),
             _ => {}
         }
     }
@@ -1343,6 +1673,130 @@ impl World {
                     self.mp_winner = sole_holder as i8;
                     self.mp_round_end_ticks = crate::MP_ROUND_END_HOLD_TICKS;
                     self.queue_announcer(SoundId::AnnGameOver);
+                }
+            }
+        }
+    }
+
+    /// Authoritative 30 Hz Oddball / Team Oddball simulation (`ChupathingyCE/source/game/game_engine_oddball.c`).
+    fn step_oddball(&mut self, n: usize, active_mask: u64, col: Option<CollisionWorld<'_>>) {
+        let is_team = self.mp_config.mode.is_team();
+        let b = self.mp_objective.ball;
+        if b.drop_grace_ticks > 0 {
+            self.mp_objective.ball.drop_grace_ticks -= 1;
+        }
+        if b.state == FLAG_DROPPED && b.dropper_must_reenter {
+            let di = b.last_dropper as usize;
+            let clear = di >= n
+                || !self.bipeds[di].active
+                || self.bipeds[di].health <= 0.0
+                || {
+                    let (dx, dy) = (self.bipeds[di].pos[0] - b.pos[0], self.bipeds[di].pos[1] - b.pos[1]);
+                    dx * dx + dy * dy >= 1.35 * 1.35
+                };
+            if clear {
+                self.mp_objective.ball.dropper_must_reenter = false;
+            }
+        }
+
+        // 1. Update carried skull (1 pt/sec hold scoring) or countdown 40s untouched drop reset.
+        if b.state == FLAG_CARRIED {
+            let ci = b.carrier as usize;
+            let alive = ci < n
+                && (active_mask & (1u64 << ci)) != 0
+                && self.bipeds[ci].active
+                && self.bipeds[ci].health > 0.0;
+            let driving_or_gunning = !self.seat_allows_handheld_weapons(ci);
+            if !alive || driving_or_gunning {
+                self.drop_carried_flag(ci, col);
+            } else {
+                self.mp_objective.ball.pos = self.bipeds[ci].pos;
+                self.mp_objective.ball_sub_ticks[ci] = self.mp_objective.ball_sub_ticks[ci].saturating_add(1);
+                if self.mp_objective.ball_sub_ticks[ci] >= 30 {
+                    self.mp_objective.ball_sub_ticks[ci] = 0;
+                    self.mp_objective.ball_seconds[ci] = self.mp_objective.ball_seconds[ci].saturating_add(1);
+                    if is_team {
+                        let cteam = (self.bipeds[ci].team as usize).min(1);
+                        self.mp_objective.ball_team_scores[cteam] =
+                            self.mp_objective.ball_team_scores[cteam].saturating_add(1);
+                        self.mp_scores = self.mp_objective.ball_team_scores;
+                        if !self.is_warmup && self.mp_objective.ball_team_scores[cteam] >= self.mp_config.score_limit {
+                            self.mp_winner = cteam as i8;
+                            self.mp_round_end_ticks = crate::MP_ROUND_END_HOLD_TICKS;
+                            self.queue_announcer(SoundId::AnnGameOver);
+                            return;
+                        }
+                    } else if !self.is_warmup && self.mp_objective.ball_seconds[ci] >= self.mp_config.score_limit {
+                        self.mp_winner = ci as i8;
+                        self.mp_round_end_ticks = crate::MP_ROUND_END_HOLD_TICKS;
+                        self.queue_announcer(SoundId::AnnGameOver);
+                        return;
+                    }
+                }
+            }
+        } else if b.state == FLAG_DROPPED {
+            if b.reset_ticks <= 1 {
+                let spawns = oddball_spawns(self.script_vm.mission_id);
+                let next_idx = (self.mp_objective.ball_spawn_idx as usize + 1) % spawns.len().max(1);
+                self.mp_objective.ball_spawn_idx = next_idx as u8;
+                self.mp_objective.ball = SimFlag::at_base(spawns[next_idx]);
+                self.mp_objective.set_banner(OBJ_BANNER_BALL_RESET);
+                self.queue_announcer(SoundId::AnnPlayBall);
+            } else {
+                self.mp_objective.ball.reset_ticks -= 1;
+            }
+        }
+
+        // 2. Pickup check when skull is loose (`FLAG_AT_BASE` or `FLAG_DROPPED`).
+        let cur = self.mp_objective.ball;
+        if cur.state == FLAG_AT_BASE || cur.state == FLAG_DROPPED {
+            for bi in 0..n {
+                if (active_mask & (1u64 << bi)) == 0 {
+                    continue;
+                }
+                let bip = &self.bipeds[bi];
+                if !bip.active || bip.health <= 0.0 || !self.seat_allows_handheld_weapons(bi) {
+                    continue;
+                }
+                let dropper_blocked = cur.last_dropper as usize == bi
+                    && (cur.drop_grace_ticks > 0 || cur.dropper_must_reenter);
+                if dropper_blocked {
+                    continue;
+                }
+                let (dx, dy) = (bip.pos[0] - cur.pos[0], bip.pos[1] - cur.pos[1]);
+                let dxy = sqrtf_approx(dx * dx + dy * dy);
+                if dxy < 1.15 && (bip.pos[2] - cur.pos[2]).abs() < 1.50 {
+                    let first_touch = !cur.handled;
+                    let team = bip.team;
+                    let pos = bip.pos;
+                    let ball = &mut self.mp_objective.ball;
+                    ball.state = FLAG_CARRIED;
+                    ball.carrier = bi as u8;
+                    ball.reset_ticks = 0;
+                    ball.pos = pos;
+                    ball.drop_grace_ticks = 0;
+                    ball.dropper_must_reenter = false;
+                    ball.handled = true;
+                    if bi == self.player_index {
+                        self.fp_weapon.on_ball_pickup();
+                        self.audio_queue.push_2d(SoundId::FlagReady, 0.88);
+                        self.mp_objective.set_banner(OBJ_BANNER_YOU_HAVE_BALL);
+                    } else {
+                        self.audio_queue.push_3d(SoundId::FlagReady, pos, 0.72);
+                        if is_team {
+                            self.mp_objective.set_banner(if team == 0 {
+                                OBJ_BANNER_RED_HAS_BALL
+                            } else {
+                                OBJ_BANNER_BLUE_HAS_BALL
+                            });
+                        } else {
+                            self.mp_objective.set_banner(OBJ_BANNER_BALL_TAKEN);
+                        }
+                    }
+                    if first_touch {
+                        self.queue_announcer(SoundId::AnnPlayBall);
+                    }
+                    break;
                 }
             }
         }
@@ -1780,11 +2234,104 @@ impl World {
                     }
                 }
             }
+            MpMode::Oddball | MpMode::TeamOddball => {
+                let is_team = self.mp_config.mode.is_team();
+                let ball = self.mp_objective.ball;
+
+                // 1. I am carrying the Oddball skull -> survive, evade mid-range threats, bash close attackers!
+                if self.mp_objective.is_carrying_ball(biped_idx) {
+                    let mut closest_enemy: Option<(usize, f32)> = None;
+                    for oi in 0..MAX_BIPEDS {
+                        if oi == biped_idx { continue; }
+                        let ob = &self.bipeds[oi];
+                        if !ob.active || ob.health <= 0.0 { continue; }
+                        if is_team && ob.team == me.team { continue; }
+                        let d2 = dist_sq_obj(my_pos, ob.pos);
+                        if closest_enemy.map_or(true, |(_, bd)| d2 < bd) {
+                            closest_enemy = Some((oi, d2));
+                        }
+                    }
+                    // Pick an evasive anchor away from the closest attacker (or home base in Team Oddball)
+                    let goal = if is_team {
+                        let bases = ctf_flag_bases(self.script_vm.mission_id);
+                        bases[(me.team as usize).min(1)]
+                    } else if let Some((ei, d2)) = closest_enemy {
+                        let ep = self.bipeds[ei].pos;
+                        if d2 < 4.5 * 4.5 {
+                            ep // close enough to skull-bash!
+                        } else {
+                            // Kite toward the farthest Oddball spawn point from the attacker
+                            let spawns = oddball_spawns(self.script_vm.mission_id);
+                            let mut best_sp = spawns[0];
+                            let mut best_d2 = -1.0f32;
+                            for &sp in spawns {
+                                let ed2 = dist_sq_obj(sp, ep);
+                                if ed2 > best_d2 {
+                                    best_d2 = ed2;
+                                    best_sp = sp;
+                                }
+                            }
+                            best_sp
+                        }
+                    } else {
+                        oddball_spawns(self.script_vm.mission_id)[0]
+                    };
+                    return BotObjectivePlan {
+                        role: BotObjectiveRole::OddballHold,
+                        goal,
+                        priority_enemy: closest_enemy.and_then(|(ei, d2)| (d2 < 6.0 * 6.0).then_some(ei)),
+                        commit_to_goal: true,
+                    };
+                }
+
+                // 2. Skull is carried by someone else -> escort teammate in Team Oddball, else hunt carrier!
+                if ball.state == FLAG_CARRIED && (ball.carrier as usize) < MAX_BIPEDS {
+                    let ci = ball.carrier as usize;
+                    let cb = &self.bipeds[ci];
+                    if is_team && cb.team == me.team {
+                        // Find closest enemy threatening our ball carrier
+                        let mut threat: Option<(usize, f32)> = None;
+                        for oi in 0..MAX_BIPEDS {
+                            let ob = &self.bipeds[oi];
+                            if !ob.active || ob.health <= 0.0 || ob.team == me.team { continue; }
+                            let d2 = dist_sq_obj(ob.pos, cb.pos);
+                            if d2 < 24.0 * 24.0 && threat.map_or(true, |(_, bd)| d2 < bd) {
+                                threat = Some((oi, d2));
+                            }
+                        }
+                        let goal = if let Some((ti, _)) = threat {
+                            self.bipeds[ti].pos
+                        } else {
+                            cb.pos
+                        };
+                        return BotObjectivePlan {
+                            role: BotObjectiveRole::OddballEscort,
+                            goal,
+                            priority_enemy: threat.map(|(ti, _)| ti),
+                            commit_to_goal: dist_sq_obj(my_pos, cb.pos) > 10.0 * 10.0,
+                        };
+                    }
+                    return BotObjectivePlan {
+                        role: BotObjectiveRole::OddballIntercept,
+                        goal: cb.pos,
+                        priority_enemy: Some(ci),
+                        commit_to_goal: true,
+                    };
+                }
+
+                // 3. Skull is loose on the floor -> sprint to grab it!
+                BotObjectivePlan {
+                    role: BotObjectiveRole::OddballChase,
+                    goal: ball.pos,
+                    priority_enemy: None,
+                    commit_to_goal: true,
+                }
+            }
             _ => BotObjectivePlan::NONE,
         }
     }
 
-    /// Objective navigation waypoint for AI bots in CTF & King of the Hill (`None` in Slayer).
+    /// Objective navigation waypoint for AI bots in CTF, King of the Hill & Oddball (`None` in Slayer).
     pub fn mp_objective_bot_goal(&self, biped_idx: usize) -> Option<[f32; 3]> {
         let plan = self.mp_objective_bot_plan(biped_idx);
         if plan.role == BotObjectiveRole::None {
@@ -1806,6 +2353,10 @@ pub enum BotObjectiveRole {
     CtfAttackFlag,
     KothPushHill,
     KothHoldHill,
+    OddballHold,
+    OddballChase,
+    OddballIntercept,
+    OddballEscort,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1831,4 +2382,154 @@ fn dist_sq_obj(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
+}
+
+#[cfg(test)]
+mod oddball_and_sidewinder_tests {
+    extern crate std;
+    use super::*;
+    use crate::controls::ControlValues;
+    use pack_format::campaign::{MpMode, SIDEWINDER_MISSION_ID};
+    use std::boxed::Box;
+
+    #[test]
+    fn oddball_pickup_scoring_drop_reset_and_wire_roundtrip() {
+        let mut w = Box::new(World::new([0.0, 0.0, 0.0], 0.0));
+        w.script_vm.mission_id = SIDEWINDER_MISSION_ID;
+        w.mp_config.mode = MpMode::Oddball;
+        w.mp_config.score_limit = 3;
+        w.init_mp_objective();
+
+        let sp0 = oddball_spawns(SIDEWINDER_MISSION_ID)[0];
+        assert_eq!(w.mp_objective.ball.state, FLAG_AT_BASE);
+        assert_eq!(w.mp_objective.ball.pos, sp0);
+
+        // Move player right onto skull -> instant pickup + FP skull state
+        w.bipeds[0].pos = sp0;
+        w.bipeds[0].active = true;
+        w.bipeds[0].health = 100.0;
+        w.step_mp_objective(1, 1, Some(CollisionWorld::EMPTY));
+        assert!(w.mp_objective.is_carrying_ball(0));
+        assert!(w.fp_weapon.carrying_ball);
+
+        // Hold for 60 ticks (2 seconds) -> 2 points
+        for _ in 0..60 {
+            w.step_mp_objective(1, 1, Some(CollisionWorld::EMPTY));
+        }
+        assert_eq!(w.mp_objective.ball_seconds[0], 2);
+        assert_eq!(w.mp_winner, -1);
+
+        // Wire round-trip preserves carrier, position & scores
+        let wire = w.mp_objective.to_wire(MpMode::Oddball, 4);
+        let mut mirror = Box::new(World::new([0.0, 0.0, 0.0], 0.0));
+        mirror.script_vm.mission_id = SIDEWINDER_MISSION_ID;
+        mirror.mp_config.mode = MpMode::Oddball;
+        mirror.init_mp_objective();
+        mirror.apply_wire_objective(true, wire);
+        assert!(mirror.mp_objective.is_carrying_ball(0));
+        assert_eq!(mirror.mp_objective.ball_seconds[0], 2);
+
+        // Manual alive drop tosses skull forward clear of pickup radius
+        assert!(w.drop_carried_flag(0, None));
+        assert!(!w.mp_objective.is_carrying_ball(0));
+        assert!(!w.fp_weapon.carrying_ball);
+        assert_eq!(w.mp_objective.ball.state, FLAG_DROPPED);
+        assert_eq!(w.mp_objective.ball.reset_ticks, ODDBALL_DROP_RESET_TICKS);
+
+        // Leaving dropped skull untouched for 40s (1200 ticks) resets it to next spawn
+        w.bipeds[0].pos = [sp0[0] + 15.0, sp0[1], sp0[2]];
+        for _ in 0..ODDBALL_DROP_RESET_TICKS {
+            w.step_mp_objective(1, 1, Some(CollisionWorld::EMPTY));
+        }
+        assert_eq!(w.mp_objective.ball.state, FLAG_AT_BASE);
+        assert_eq!(w.mp_objective.ball_spawn_idx, 1);
+        assert_eq!(w.mp_objective.ball.pos, oddball_spawns(SIDEWINDER_MISSION_ID)[1]);
+
+        // Pick up again and hold 1 more second to reach score_limit=3 and win
+        w.bipeds[0].pos = w.mp_objective.ball.pos;
+        for _ in 0..31 {
+            w.step_mp_objective(1, 1, Some(CollisionWorld::EMPTY));
+        }
+        assert_eq!(w.mp_objective.ball_seconds[0], 3);
+        assert_eq!(w.mp_winner, 0);
+    }
+
+    #[test]
+    fn team_oddball_sums_team_hold_and_wins() {
+        let mut w = Box::new(World::new([0.0, 0.0, 0.0], 0.0));
+        w.script_vm.mission_id = SIDEWINDER_MISSION_ID;
+        w.mp_config.mode = MpMode::TeamOddball;
+        w.mp_config.score_limit = 2;
+        w.init_mp_objective();
+
+        let sp0 = oddball_spawns(SIDEWINDER_MISSION_ID)[0];
+        w.bipeds[0].active = true;
+        w.bipeds[0].team = 1; // Blue team
+        w.bipeds[0].health = 100.0;
+        w.bipeds[0].pos = sp0;
+
+        for _ in 0..61 {
+            w.step_mp_objective(1, 1, Some(CollisionWorld::EMPTY));
+        }
+        assert_eq!(w.mp_objective.ball_team_scores[1], 2);
+        assert_eq!(w.mp_scores[1], 2);
+        assert_eq!(w.mp_winner, 1);
+    }
+
+    #[test]
+    fn sidewinder_spawns_eight_vehicles_and_red_reticle_detects_occupied_enemy_vehicle() {
+        let mut w = Box::new(World::new([0.0, 0.0, 0.0], 0.0));
+        w.script_vm.mission_id = SIDEWINDER_MISSION_ID;
+        w.mp_config.mode = MpMode::TeamSlayer;
+        w.mp_config.team1_bots = 2;
+        w.mp_config.team2_bots = 2;
+        let spawned = w.spawn_sidewinder_bots();
+        assert!(spawned >= 4);
+        let active_vehs = w.vehicles.iter().filter(|v| v.active).count();
+        assert_eq!(active_vehs, 8, "Sidewinder must spawn 8 retail vehicles (2 Hogs, 4 Ghosts, 2 Scorpions)");
+
+        // Place player at origin aiming +X, Warthog 10 wu ahead (inside AR RRR 14.0 wu)
+        w.bipeds[0].pos = [0.0, 0.0, 0.0];
+        w.bipeds[0].yaw = 0.0;
+        w.bipeds[0].pitch = 0.0;
+        w.bipeds[0].team = 0;
+        // Disable all bots except bot 1, move all vehicles away except vehicle 0
+        for i in 1..MAX_BIPEDS {
+            w.bipeds[i].active = false;
+        }
+        for v in &mut w.vehicles {
+            v.active = false;
+            v.seats = [-1; 3];
+        }
+        w.vehicles[0].active = true;
+        w.vehicles[0].kind = crate::vehicle::VehicleKind::Warthog;
+        w.vehicles[0].health = 200.0;
+        w.vehicles[0].pos = [7.0, 0.0, 0.0];
+
+        // 1. Unoccupied Warthog -> NO red reticle
+        w.bipeds[0].pos = [0.0, 0.0, 0.0];
+        w.bipeds[0].vel = [0.0; 3];
+        w.tick_controls_world(ControlValues::default(), CollisionWorld::EMPTY);
+        assert!(!w.aim_assist_active, "Empty vehicle should not trigger red reticle");
+
+        // 2. Friendly teammate driving Warthog -> NO red reticle
+        w.bipeds[0].pos = [0.0, 0.0, 0.0];
+        w.bipeds[0].vel = [0.0; 3];
+        w.vehicles[0].pos = [7.0, 0.0, 0.0];
+        w.bipeds[1].active = true;
+        w.bipeds[1].health = 100.0;
+        w.bipeds[1].team = 0;
+        w.bipeds[1].pos = [7.0, 0.0, 0.5];
+        w.vehicles[0].seats[0] = 1;
+        w.tick_controls_world(ControlValues::default(), CollisionWorld::EMPTY);
+        assert!(!w.aim_assist_active, "Friendly-occupied vehicle should not trigger red reticle");
+
+        // 3. Enemy driving Warthog inside AR RRR (7.0 wu <= 8.0 wu) -> RED RETICLE ON!
+        w.bipeds[0].pos = [0.0, 0.0, 0.0];
+        w.bipeds[0].vel = [0.0; 3];
+        w.vehicles[0].pos = [7.0, 0.0, 0.0];
+        w.bipeds[1].team = 1;
+        w.tick_controls_world(ControlValues::default(), CollisionWorld::EMPTY);
+        assert!(w.aim_assist_active, "Enemy-occupied vehicle within RRR must trigger red reticle");
+    }
 }

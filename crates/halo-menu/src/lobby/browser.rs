@@ -56,7 +56,7 @@ impl Browser {
 
     /// Pick the busiest open compatible server with an installed map.
     /// Ranking: highest active player count -> lowest ping -> favorite -> first seen.
-    pub fn best_quick_join(&self, installed_mask: u16) -> Option<Row> {
+    pub fn best_quick_join(&self, installed_mask: u32) -> Option<Row> {
         let mut best: Option<Row> = None;
         for &r in self.scan.rows() {
             // Private (password) rooms are never auto-joined; players must pick them deliberately.
@@ -334,6 +334,7 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
                 Map::ChillOut => "CHILL OUT",
                 Map::Wizard => "WIZARD",
                 Map::Damnation => "DAMNATION",
+                Map::Sidewinder => "SIDEWINDER",
             },
         ));
         let count = [b'0' + r.info.players, b'/', b'0' + r.info.capacity];
@@ -516,10 +517,10 @@ mod tests {
             }
         }
 
-        let picked = b.best_quick_join(u16::MAX).unwrap();
+        let picked = b.best_quick_join(u32::MAX).unwrap();
         assert_eq!(picked.address.ip().octets()[3], 4);
 
-        let no_hangem = u16::MAX & !Map::HangEmHigh.mask();
+        let no_hangem = u32::MAX & !Map::HangEmHigh.mask();
         let picked2 = b.best_quick_join(no_hangem).unwrap();
         assert_eq!(picked2.address.ip().octets()[3], 3);
     }
@@ -585,17 +586,17 @@ mod tests {
             (addr(2), info(false, 1, Map::BloodGulch), 90), // open
         ]);
         assert!(b.rows().find(|r| r.address == addr(1)).unwrap().joinable());
-        assert_eq!(b.best_quick_join(u16::MAX).unwrap().address, addr(2));
+        assert_eq!(b.best_quick_join(u32::MAX).unwrap().address, addr(2));
 
         let mut only_locked = Browser::NEW;
         load(&mut only_locked, &[(addr(1), info(true, 5, Map::BloodGulch), 10)]);
-        assert!(only_locked.best_quick_join(u16::MAX).is_none());
+        assert!(only_locked.best_quick_join(u32::MAX).is_none());
     }
 
     fn menu_with_rows(entries: &[(SocketAddrV4, Info, u32)]) -> MenuState {
         let mut m = MenuState::new(crate::MenuScreen::DedicatedServer, 0, false);
         m.network = Some(super::super::network::Display::new(super::super::Seat::Guest, true));
-        m.installed_missions_mask = u16::MAX;
+        m.installed_missions_mask = u32::MAX;
         m.server.browser.open = true;
         load(&mut m.server.browser, entries);
         m.server.browser.sync();

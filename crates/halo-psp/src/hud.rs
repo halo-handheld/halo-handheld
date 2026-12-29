@@ -12,7 +12,7 @@
 
 use crate::font::{draw_rect, draw_text_hud_compact, measure_text};
 use crate::hud_assets::{
-    begin_hud_atlas, draw_hud_distance, draw_hud_number, draw_sprite, draw_sprite_oriented,
+    begin_hud_atlas, draw_hud_distance, draw_hud_number, draw_sprite, draw_sprite_rotated,
     draw_sprite_subuv, end_hud_atlas, sprite_rect,
 };
 use core::fmt::Write;
@@ -336,7 +336,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         //    Hidden during unarmed `a10` Cryo Bay tutorial and while carrying the CTF Flag (1:1 retail Halo CE!).
         // -----------------------------------------------------------------
         let unarmed_hud = world.fp_weapon.unarmed
-            || world.mp_objective.is_carrying_flag(world.player_index).is_some();
+            || world.mp_objective.is_carrying_objective_weapon(world.player_index);
         // Retail Halo CE (`hud_render_weapon_interface`): hide handheld ammo/grenade visor in non-handheld vehicle seats!
         if !unarmed_hud && handheld_seat {
         let is_plasma = matches!(w.kind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol);
@@ -588,23 +588,52 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         let os_layer3 = (vis_ratio - 2.0).clamp(0.0, 1.0); // 2x..3x bright gold-white Overshield layer
         let has_os = raw_shield_ratio > 1.01;
         let low_shield = p.max_shield > 0.0 && shield_frac < 0.25;
-        let shield_flash = low_shield && ((world.tick_count / 5) & 1) == 0;
-        let shield_fill_col = if shield_flash {
-            HALO_RED_ALERT
-        } else if p.hit_flash_ticks > 0 {
-            0xF0FF_F8B0
+        let shield_broken = p.max_shield > 0.0 && shield_frac <= 0.01;
+        // Smooth pulsing triangle wave (faster urgent pulse when shields are completely broken)
+        let pulse_period = if shield_broken { 10u32 } else { 16u32 };
+        let half_p = pulse_period / 2;
+        let phase_t = world.tick_count % pulse_period;
+        let pulse_f = if phase_t < half_p {
+            (phase_t as f32) / (half_p as f32)
+        } else {
+            ((pulse_period - phase_t) as f32) / (half_p as f32)
+        };
+        let blend_abgr = |a: u32, b: u32, t: f32| -> u32 {
+            let t = t.clamp(0.0, 1.0);
+            let mix = |shift: u32| -> u32 {
+                let ca = ((a >> shift) & 0xFF) as f32;
+                let cb = ((b >> shift) & 0xFF) as f32;
+                ((ca + (cb - ca) * t + 0.5) as u32).min(255) << shift
+            };
+            mix(24) | mix(16) | mix(8) | mix(0)
+        };
+        let shield_bg_col = if shield_broken {
+            blend_abgr(0x5218_1458, 0xB828_28E8, pulse_f)
+        } else if low_shield {
+            blend_abgr(HALO_CYAN_BG, 0x8020_24A0, pulse_f * 0.7)
+        } else {
+            HALO_CYAN_BG
+        };
+        let shield_fill_col = if p.hit_flash_ticks > 0 {
+            blend_abgr(HALO_CYAN_FILL, 0xFCFF_F8B8, (p.hit_flash_ticks as f32 / 8.0).min(1.0))
+        } else if low_shield {
+            blend_abgr(HALO_AMBER, HALO_RED_ALERT, pulse_f)
         } else {
             HALO_CYAN_FILL
         };
-        let shield_out_col = if shield_flash {
-            HALO_RED_ALERT
+        let shield_out_col = if p.hit_flash_ticks > 0 {
+            0xFFFF_FAF0
+        } else if shield_broken {
+            blend_abgr(0xC830_28C8, 0xFF44_44FF, pulse_f)
+        } else if low_shield {
+            blend_abgr(HALO_CYAN_BRIGHT, HALO_RED_ALERT, pulse_f)
         } else if has_os {
             0xFF78_FF88 // glowing Halo CE Overshield emerald rim
         } else {
             HALO_CYAN_BRIGHT
         };
 
-        draw_sprite(HudSpriteId::ShieldFill, sx0, sy0, sx1, sy1, HALO_CYAN_BG);
+        draw_sprite(HudSpriteId::ShieldFill, sx0, sy0, sx1, sy1, shield_bg_col);
         let uf_shield = if shield_frac > 0.005 {
             0.09 + 0.91 * shield_frac
         } else {
@@ -678,18 +707,27 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             ((health_frac * 8.0) + 0.49) as i32
         }
         .clamp(0, 8);
+        let hp_pulse_phase = world.tick_count % 14;
+        let hp_pulse = if hp_pulse_phase < 7 {
+            (hp_pulse_phase as f32) / 7.0
+        } else {
+            ((14 - hp_pulse_phase) as f32) / 7.0
+        };
         let health_col = if health_frac > 0.50 {
             HALO_CYAN_BRIGHT
         } else if health_frac > 0.25 {
-            HALO_AMBER
-        } else if ((world.tick_count / 6) & 1) == 0 {
-            HALO_LOW_HEALTH
+            blend_abgr(HALO_AMBER, 0xF440_C8FF, hp_pulse * 0.45)
         } else {
-            HALO_RED_ALERT
+            blend_abgr(HALO_LOW_HEALTH, 0xFF58_58FF, hp_pulse)
+        };
+        let health_bg_col = if health_frac <= 0.25 {
+            blend_abgr(HALO_CYAN_DIM, 0x8C20_24B8, hp_pulse)
+        } else {
+            HALO_CYAN_DIM
         };
         let show_hp = (!world.hs_vm.loaded || world.hs_vm.hud_show_health) && (!world.hs_vm.hud_blink_health || blink_on);
         if show_hp {
-            draw_sprite(HudSpriteId::HealthFill, hx0, hy0, hx1, hy1, HALO_CYAN_DIM);
+            draw_sprite(HudSpriteId::HealthFill, hx0, hy0, hx1, hy1, health_bg_col);
             let uf_hp = 0.16 + 0.84 * (lit_segs as f32 / 8.0);
             let h_fill_x1 = hx0 + (((hx1 - hx0) as f32) * uf_hp + 0.5) as i16;
             draw_sprite_subuv(
@@ -710,7 +748,11 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // positioned immediately to the left of the Shield & Health visor (`x: 308..364, y: 6..34`).
         // In Capture the Flag, always tint strictly to the player's actual Red (0) or Blue (1) team!
         if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id) && show_sh {
-            let badge_color = if world.mp_config.mode == pack_format::campaign::MpMode::CaptureTheFlag {
+            let badge_color = if matches!(
+                world.mp_config.mode,
+                pack_format::campaign::MpMode::CaptureTheFlag
+                    | pack_format::campaign::MpMode::TeamOddball
+            ) {
                 p.team.min(1)
             } else {
                 p.armor_color
@@ -809,6 +851,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // -----------------------------------------------------------------
         let cx = 240i16;
         let cy = 136i16;
+        let friendly_hover = world.reticle_hover_friendly && world.reticle_hover_alpha > 0.25;
         let ret_col = if let Some((vi, seat)) = in_veh {
             let v = &world.vehicles[vi];
             if v.kind == halo_sim::vehicle::VehicleKind::Scorpion
@@ -818,11 +861,15 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 HALO_AMBER // 90mm tank cannon reloading indicator
             } else if world.aim_assist_active || world.last_shot_hit {
                 HALO_RED_ALERT
+            } else if friendly_hover {
+                0xF058_EE60 // classic Halo CE friendly-target green reticle
             } else {
                 HALO_CYAN_BRIGHT
             }
         } else if world.aim_assist_active || world.last_shot_hit {
             HALO_RED_ALERT
+        } else if friendly_hover {
+            0xF058_EE60
         } else {
             HALO_CYAN_BRIGHT
         };
@@ -890,30 +937,48 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
 
         // -----------------------------------------------------------------
-        // 5. Directional Crimson Hit Indicator Arc
+        // 5. Continuous 360-Degree Directional Crimson Hit Indicator Arc
+        //    (Single 2-tri rotated sprite around reticle ellipse with crisp
+        //    initial impact flash & smooth ease-out fade — 0 extra draw calls!)
         // -----------------------------------------------------------------
         if world.last_damage_ticks > 0 {
-            let alpha = ((world.last_damage_ticks as u32 * 235) / 24).min(235);
-            let dcol = (alpha << 24) | 0x0028_20FF;
+            let norm = (world.last_damage_ticks as f32 / 24.0).clamp(0.0, 1.0);
+            // Smooth ease-out opacity + brief bright red-orange impact flash on first 4 ticks
+            let alpha = ((norm * (1.35 - 0.35 * norm)) * 242.0).clamp(0.0, 242.0) as u32;
+            let rgb = if world.last_damage_ticks >= 20 {
+                0x0048_62FF // crisp initial impact flash (ABGR)
+            } else {
+                0x0024_1CFF // classic Halo CE deep crimson
+            };
+            let dcol = (alpha << 24) | rgb;
             let d_fwd = world.last_damage_dir[0] * cy_yaw + world.last_damage_dir[1] * sy_yaw;
             let d_right = world.last_damage_dir[0] * sy_yaw - world.last_damage_dir[1] * cy_yaw;
-            if d_fwd.abs() >= d_right.abs() {
-                if d_fwd >= 0.0 {
-                    draw_sprite_oriented(HudSpriteId::DamageArc, cx, cy - 56, 48, 9, 2, dcol);
-                } else {
-                    draw_sprite_oriented(HudSpriteId::DamageArc, cx, cy + 56, 48, 9, 0, dcol);
-                }
-            } else if d_right >= 0.0 {
-                draw_sprite_oriented(HudSpriteId::DamageArc, cx + 76, cy, 42, 9, 1, dcol);
+            let dlen = psp_math::sqrtf_approx(d_fwd * d_fwd + d_right * d_right);
+            let (ux, uy) = if dlen > 1e-4 {
+                (d_right / dlen, -d_fwd / dlen)
             } else {
-                draw_sprite_oriented(HudSpriteId::DamageArc, cx - 76, cy, 42, 9, 3, dcol);
-            }
+                (0.0, 1.0)
+            };
+            let arc_x = (cx as f32) + ux * 70.0;
+            let arc_y = (cy as f32) + uy * 52.0;
+            let grow = 1.0 + 0.14 * norm;
+            draw_sprite_rotated(
+                HudSpriteId::DamageArc,
+                arc_x,
+                arc_y,
+                42.0 * grow,
+                9.5 * grow,
+                ux,
+                uy,
+                dcol,
+            );
         }
 
         // (MA5B live 3D digital ammo counter now renders directly on the 3D Assault Rifle display!)
 
         // -----------------------------------------------------------------
         // 7. 3D Projected Orange Halo CE Navpoint Chevron + Distance
+        //    (In Firefight, `ctx.nav_target` is populated ONLY for the last <=3 straggler Covenant!)
         // -----------------------------------------------------------------
         if let Some(nt) = ctx.nav_target {
             let to = [
@@ -1020,6 +1085,31 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                         0xFF40_E0FF // Halo Gold: Neutral hill
                     };
                     draw_obj_wp([hpos[0], hpos[1], hpos[2] + 1.20], hcol, 24);
+                }
+                pack_format::campaign::MpMode::Oddball
+                | pack_format::campaign::MpMode::TeamOddball => {
+                    let obj = &world.mp_objective;
+                    let ball = obj.ball;
+                    if !(ball.state == halo_net::play::objective::FLAG_CARRIED
+                        && ball.carrier as usize == world.player_index)
+                    {
+                        let bcol = if ball.state == halo_net::play::objective::FLAG_CARRIED {
+                            let ci = ball.carrier as usize;
+                            let same_team = world.mp_config.mode.is_team()
+                                && ci < halo_sim::MAX_BIPEDS
+                                && world.bipeds[ci].team == p.team;
+                            if same_team {
+                                0xFF68_FF88 // Emerald: Escort teammate carrying Oddball
+                            } else if ((world.tick_count / 6) & 1) == 0 {
+                                0xFF40_48FF // Pulsing crimson: Kill enemy Oddball carrier!
+                            } else {
+                                0xFF58_E0FF
+                            }
+                        } else {
+                            0xFF48_E8FF // Halo Gold: Loose Oddball skull
+                        };
+                        draw_obj_wp([ball.pos[0], ball.pos[1], ball.pos[2] + 1.15], bcol, 14);
+                    }
                 }
                 _ => {}
             }
@@ -1161,7 +1251,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
 
     // Authentic understated Halo CE floating chapter/objective text (compact 0.78x Bungie font!)
     let bkind = world.script_vm.banner_kind;
-    if !is_mp_dead && bkind != 0 && world.script_vm.banner_ticks > 0 {
+    if !is_mp_dead && !world.firefight.active && bkind != 0 && world.script_vm.banner_ticks > 0 {
         let m = mission_by_id(world.script_vm.mission_id);
 
         match bkind {
@@ -1179,6 +1269,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                             pack_format::campaign::MpMode::CaptureTheFlag => "CAPTURE THE ENEMY FLAG",
                             pack_format::campaign::MpMode::KingOfTheHill
                             | pack_format::campaign::MpMode::CrazyKing => "CONTROL THE HILL",
+                            pack_format::campaign::MpMode::Oddball => "HOLD THE ODDBALL TO SCORE",
+                            pack_format::campaign::MpMode::TeamOddball => "TEAM ODDBALL - HOLD THE SKULL",
                             pack_format::campaign::MpMode::SlayerFfa => "SLAYER - SCORE KILLS TO WIN",
                             pack_format::campaign::MpMode::TeamSlayer => "TEAM SLAYER - ELIMINATE ENEMIES",
                         }
@@ -1438,6 +1530,54 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                         let _ = write!(&mut sbuf, "{}", status);
                     }
                 }
+                pack_format::campaign::MpMode::Oddball => {
+                    let ball = world.mp_objective.ball;
+                    let my_secs = world.mp_objective.ball_seconds[world.player_index];
+                    let status = if ball.state == halo_net::play::objective::FLAG_CARRIED {
+                        if ball.carrier as usize == world.player_index {
+                            ticker_col = 0xFF68_FF88;
+                            "YOU HOLD"
+                        } else {
+                            ticker_col = 0xFF60_88FF;
+                            "CARRIED"
+                        }
+                    } else if ball.state == halo_net::play::objective::FLAG_DROPPED {
+                        "DROPPED"
+                    } else {
+                        "LOOSE"
+                    };
+                    let _ = write!(
+                        &mut sbuf,
+                        "ODDBALL  {}s  [{}]  (TO {}s)",
+                        my_secs, status, cfg.score_limit
+                    );
+                }
+                pack_format::campaign::MpMode::TeamOddball => {
+                    let ball = world.mp_objective.ball;
+                    let status = if ball.state == halo_net::play::objective::FLAG_CARRIED {
+                        let ci = ball.carrier as usize;
+                        if ci == world.player_index {
+                            ticker_col = 0xFF68_FF88;
+                            "YOU"
+                        } else if ci < halo_sim::MAX_BIPEDS && world.bipeds[ci].team == 0 {
+                            ticker_col = 0xFF68_78FF;
+                            "RED"
+                        } else {
+                            ticker_col = 0xFFFF_C868;
+                            "BLUE"
+                        }
+                    } else {
+                        "LOOSE"
+                    };
+                    let _ = write!(
+                        &mut sbuf,
+                        "ODDBALL  RED {}s - {}s BLUE  [{}]  (TO {}s)",
+                        world.mp_objective.ball_team_scores[0],
+                        world.mp_objective.ball_team_scores[1],
+                        status,
+                        cfg.score_limit
+                    );
+                }
                 pack_format::campaign::MpMode::SlayerFfa => {
                     let _ = write!(&mut sbuf, "SLAYER  K:{}  D:{}  (TO {})", world.bipeds[world.player_index].kills, world.bipeds[world.player_index].deaths, cfg.score_limit);
                 }
@@ -1457,30 +1597,6 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             sys::sceGuEnable(GuState::Blend);
             sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
             draw_rect(sx - 6, 253, sx + sw + 6, 267, 0x982A_1406);
-
-            // Flag Carrier Action Hint right above the score ticker
-            let carried_flag = if cfg.mode == pack_format::campaign::MpMode::CaptureTheFlag {
-                world.mp_objective.is_carrying_flag(world.player_index)
-            } else {
-                None
-            };
-            let mut fbuf = StackBuf::<64>::new();
-            let mut carry_txt_col = 0xFF88_FFA0u32;
-            if let Some(cft) = carried_flag {
-                let b_bash = button_name(world.controls.bindings[Action::Fire as usize].primary);
-                let b_drop = button_name(world.controls.bindings[Action::ChangeWeapon as usize].primary);
-                let (fname, bg_col, line_col, t_col) = if cft == 0 {
-                    ("RED FLAG", 0xA818_1840u32, 0xFF58_68FFu32, 0xFF88_98FFu32)
-                } else {
-                    ("BLUE FLAG", 0xA844_2410u32, 0xFFFF_B858u32, 0xFFFF_D488u32)
-                };
-                carry_txt_col = t_col;
-                let _ = write!(&mut fbuf, "CARRYING {}  -  [{}] BASH   [{}] DROP", fname, b_bash, b_drop);
-                let fw = ((measure_text(fbuf.as_str(), false) as f32) * 0.78) as i16;
-                let fx = (240 - fw / 2).clamp(80, (470 - fw).max(80));
-                draw_rect(fx - 6, 236, fx + fw + 6, 250, bg_col);
-                draw_rect(fx - 6, 236, fx + fw + 6, 237, line_col);
-            }
 
             // Centered CTF / KotH Objective Callout Banner (`RED TEAM SCORED!`, `HILL MOVED!`, etc.)
             let btxt = if world.mp_objective.banner_ticks > 0 {
@@ -1517,11 +1633,6 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             sys::sceGuEnable(GuState::DepthTest);
             sys::sceGuEnable(GuState::CullFace);
             draw_text_hud_compact(sx, 256, ticker_col, stxt);
-            if carried_flag.is_some() {
-                let fw = ((measure_text(fbuf.as_str(), false) as f32) * 0.78) as i16;
-                let fx = (240 - fw / 2).clamp(80, (470 - fw).max(80));
-                draw_text_hud_compact(fx, 239, carry_txt_col, fbuf.as_str());
-            }
             if !btxt.is_empty() {
                 draw_text_hud_compact(bx, 45, bcol, btxt);
             }
@@ -1542,6 +1653,200 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // Classic Halo CE transparent orbiting death-cam quick leaderboard (`Red leads Blue 19 to 11` + Place/Name/Score)
         if is_mp_dead {
             draw_mp_death_leaderboard(world);
+        }
+    }
+
+    // Firefight Mode HUD (Halo a30 enclosed Covenant survival waves — ODST / Reach parity)
+    if world.firefight.active {
+        use halo_sim::firefight::{
+            FF_BANNER_BONUS_COMPLETE, FF_BANNER_BONUS_ROUND, FF_BANNER_LAST_LIFE,
+            FF_BANNER_ROUND_COMPLETE, FF_BANNER_SET_COMPLETE, FF_BANNER_SKULL_CATCH,
+            FF_BANNER_SKULL_MYTHIC, FF_BANNER_SKULL_TOUGH_LUCK, FF_SKULL_CATCH,
+            FF_SKULL_GRUNT_BIRTHDAY, FF_SKULL_MYTHIC, FF_SKULL_TOUGH_LUCK,
+        };
+        let ff = world.firefight;
+        // Render earned skill / multi-kill / spree medals cleanly on mid-left HUD!
+        draw_mp_combat_feed_and_medals(world);
+
+        let mut sbuf = StackBuf::<96>::new();
+        let rem = ff.remaining_enemies();
+        if ff.bonus_round {
+            let secs = ((ff.bonus_ticks as u32) + 29) / 30;
+            let _ = write!(
+                &mut sbuf,
+                "BONUS ROUND {}s  (2X)   LIVES {}   SCORE {}",
+                secs, ff.lives, ff.score
+            );
+        } else if ff.intermission_ticks > 0 {
+            let secs = ((ff.intermission_ticks as u32) + 29) / 30;
+            let _ = write!(
+                &mut sbuf,
+                "SET {} RND {}  NEXT WAVE {}s   LIVES {}   SCORE {}",
+                ff.set, ff.round, secs.max(1), ff.lives, ff.score
+            );
+        } else {
+            let _ = write!(
+                &mut sbuf,
+                "SET {} RND {} WAVE {}/5   HOSTILES {}   LIVES {}   SCORE {}",
+                ff.set, ff.round, ff.wave, rem, ff.lives, ff.score
+            );
+        }
+        let stxt = sbuf.as_str();
+        let sw = ((measure_text(stxt, false) as f32) * 0.78) as i16;
+        let sx = (240 - sw / 2).clamp(16, (464 - sw).max(16));
+        let bar_accent = if ff.bonus_round { HALO_AMBER } else { 0xFF60_EAFFu32 };
+
+        // Active ODST/Reach Skulls badge (top-center subtle amber pill)
+        let mut skull_buf = StackBuf::<64>::new();
+        if ff.skulls != 0 && !ff.game_over {
+            let _ = write!(&mut skull_buf, "SKULLS:");
+            if (ff.skulls & FF_SKULL_TOUGH_LUCK) != 0 { let _ = write!(&mut skull_buf, " TOUGH LUCK"); }
+            if (ff.skulls & FF_SKULL_CATCH) != 0 { let _ = write!(&mut skull_buf, " CATCH"); }
+            if (ff.skulls & FF_SKULL_MYTHIC) != 0 { let _ = write!(&mut skull_buf, " MYTHIC"); }
+            if (ff.skulls & FF_SKULL_GRUNT_BIRTHDAY) != 0 { let _ = write!(&mut skull_buf, " BIRTHDAY"); }
+        }
+        let sk_txt = skull_buf.as_str();
+        let sk_w = if !sk_txt.is_empty() {
+            ((measure_text(sk_txt, false) as f32) * 0.72) as i16
+        } else {
+            0
+        };
+        let sk_x = (240 - sk_w / 2).clamp(32, (448 - sk_w).max(32));
+
+        let btxt = if ff.banner_ticks > 0 && !ff.game_over {
+            halo_sim::firefight::firefight_banner_text(ff.banner_kind)
+        } else {
+            ""
+        };
+        let mut bx = 240i16;
+        let mut bw = 0i16;
+        let bcol = match ff.banner_kind {
+            FF_BANNER_LAST_LIFE => 0xFF48_58FFu32,
+            FF_BANNER_ROUND_COMPLETE | FF_BANNER_SET_COMPLETE | FF_BANNER_BONUS_COMPLETE => 0xFF70_FF98u32,
+            FF_BANNER_BONUS_ROUND | FF_BANNER_SKULL_TOUGH_LUCK | FF_BANNER_SKULL_CATCH | FF_BANNER_SKULL_MYTHIC => HALO_AMBER,
+            _ => 0xFF60_EAFFu32,
+        };
+        if !btxt.is_empty() {
+            bw = ((measure_text(btxt, false) as f32) * 0.78) as i16;
+            bx = (240 - bw / 2).clamp(40, (440 - bw).max(40));
+        }
+
+        let warn_txt = if ff.boundary_warn_ticks > 0 && !ff.game_over {
+            "CONTAINMENT BARRIER - RETURN TO FORT"
+        } else {
+            ""
+        };
+        let mut wx = 240i16;
+        let mut ww = 0i16;
+        if !warn_txt.is_empty() {
+            ww = ((measure_text(warn_txt, false) as f32) * 0.78) as i16;
+            wx = (240 - ww / 2).clamp(32, (448 - ww).max(32));
+        }
+
+        let mut rbuf = StackBuf::<48>::new();
+        let mut rx = 240i16;
+        let mut rw = 0i16;
+        if !ff.game_over && world.player().health <= 0.0 && world.respawn_timer > 0 {
+            let secs = ((world.respawn_timer as u32) + 29) / 30;
+            if ff.bonus_round {
+                let _ = write!(&mut rbuf, "RESPAWNING IN {}s  (NO LIFE LOSS)", secs.max(1));
+            } else {
+                let _ = write!(&mut rbuf, "RESPAWNING IN {}s   LIVES: {}", secs.max(1), ff.lives);
+            }
+            rw = ((measure_text(rbuf.as_str(), false) as f32) * 0.78) as i16;
+            rx = (240 - rw / 2).clamp(40, (440 - rw).max(40));
+        }
+
+        sys::sceGuDisable(GuState::DepthTest);
+        sys::sceGuDisable(GuState::CullFace);
+        sys::sceGuDisable(GuState::Texture2D);
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+
+        // Bottom compact Firefight bar
+        draw_rect(sx - 6, 253, sx + sw + 6, 267, 0xA02A_1406);
+        draw_rect(sx - 6, 253, sx + sw + 6, 254, bar_accent);
+
+        if !sk_txt.is_empty() {
+            draw_rect(sk_x - 6, 6, sk_x + sk_w + 6, 18, 0x9024_1206);
+            draw_rect(sk_x - 6, 6, sk_x + sk_w + 6, 7, HALO_AMBER);
+        }
+        if !btxt.is_empty() {
+            draw_rect(bx - 10, 41, bx + bw + 10, 59, 0xB832_1808);
+            draw_rect(bx - 10, 41, bx + bw + 10, 42, bcol);
+            draw_rect(bx - 10, 58, bx + bw + 10, 59, bcol);
+        }
+        if !warn_txt.is_empty() {
+            draw_rect(wx - 8, 64, wx + ww + 8, 78, 0xB820_1040);
+            draw_rect(wx - 8, 64, wx + ww + 8, 65, 0xFF60_EAFF);
+        }
+        if !rbuf.as_str().is_empty() {
+            draw_rect(rx - 8, 124, rx + rw + 8, 139, 0xC020_1208);
+            draw_rect(rx - 8, 124, rx + rw + 8, 125, bar_accent);
+        }
+
+        if ff.game_over {
+            // Centered Firefight Game Over summary card
+            draw_rect(96, 66, 384, 210, 0xD820_1006);
+            draw_rect(96, 66, 384, 68, 0xFF58_D8FF);
+            draw_rect(96, 208, 384, 210, 0xFF58_D8FF);
+            draw_rect(96, 66, 98, 210, 0xFF58_D8FF);
+            draw_rect(382, 66, 384, 210, 0xFF58_D8FF);
+        }
+
+        sys::sceGuDisable(GuState::Blend);
+        sys::sceGuEnable(GuState::DepthTest);
+        sys::sceGuEnable(GuState::CullFace);
+
+        draw_text_hud_compact(sx, 256, 0xFFE8_F8FF, stxt);
+        if !sk_txt.is_empty() {
+            draw_text_hud_compact(sk_x, 8, HALO_AMBER, sk_txt);
+        }
+        if !btxt.is_empty() {
+            draw_text_hud_compact(bx, 45, bcol, btxt);
+        }
+        if !warn_txt.is_empty() {
+            draw_text_hud_compact(wx, 67, 0xFF88_F2FF, warn_txt);
+        }
+        if !rbuf.as_str().is_empty() {
+            draw_text_hud_compact(rx, 127, 0xFFE8_F8FF, rbuf.as_str());
+        }
+        // Floating ODST / Reach Score Popups (`+250 ELITE`, `+50 HEADSHOT`, `+200 BIRTHDAY!`)
+        if !ff.game_over {
+            let mut row = 0i16;
+            for pop in &ff.popups {
+                if pop.kind != 0 && pop.ttl_ticks > 0 {
+                    let lbl = halo_sim::firefight::firefight_popup_label(pop.kind);
+                    if !lbl.is_empty() {
+                        let mut pbuf = StackBuf::<32>::new();
+                        let _ = write!(&mut pbuf, "+{} {}", pop.points, lbl);
+                        let pw = ((measure_text(pbuf.as_str(), false) as f32) * 0.78) as i16;
+                        let px = (468 - pw).max(300);
+                        let pcol = match pop.kind {
+                            halo_sim::firefight::FF_POPUP_BIRTHDAY
+                            | halo_sim::firefight::FF_POPUP_BONUS_CLEAR => HALO_AMBER,
+                            halo_sim::firefight::FF_POPUP_HEADSHOT
+                            | halo_sim::firefight::FF_POPUP_ROUND_CLEAR => 0xFF70_FF98u32,
+                            _ => 0xFFE8_F8FFu32,
+                        };
+                        draw_text_hud_compact(px, 78 + row * 12, pcol, pbuf.as_str());
+                        row += 1;
+                    }
+                }
+            }
+        }
+        if ff.game_over {
+            draw_text_hud_compact(186, 76, 0xFF58_68FF, "FIREFIGHT OVER");
+            let mut l1 = StackBuf::<48>::new();
+            let mut l2 = StackBuf::<48>::new();
+            let mut l3 = StackBuf::<48>::new();
+            let _ = write!(&mut l1, "REACHED:  SET {}  ROUND {}  WAVE {}", ff.set, ff.round, ff.wave);
+            let _ = write!(&mut l2, "SCORE:    {}   (WAVES CLEARED: {})", ff.score, ff.total_waves_cleared);
+            let _ = write!(&mut l3, "KILLS:    {}   HEADSHOTS: {}", ff.kills, ff.headshots);
+            draw_text_hud_compact(114, 102, 0xFFE8_F8FF, l1.as_str());
+            draw_text_hud_compact(114, 122, 0xFF68_FFAA, l2.as_str());
+            draw_text_hud_compact(114, 142, 0xFFE8_F8FF, l3.as_str());
+            draw_text_hud_compact(118, 184, 0xFF60_EAFF, "[X] PLAY AGAIN     [O] MAIN MENU");
         }
     }
 
@@ -1955,9 +2260,12 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
 
     let cfg = world.mp_config;
     let is_koth = cfg.mode.is_koth();
+    let is_ball = cfg.mode.is_oddball();
     let score_of = |bi: usize| -> u16 {
         if is_koth {
             world.mp_objective.hill_seconds[bi]
+        } else if is_ball {
+            world.mp_objective.ball_seconds[bi]
         } else {
             world.bipeds[bi].kills
         }
@@ -2008,6 +2316,8 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
         let c1 = TITLE_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
         let (s0, s1) = if cfg.mode == MpMode::CaptureTheFlag {
             (world.mp_objective.ctf_scores[0], world.mp_objective.ctf_scores[1])
+        } else if cfg.mode == MpMode::TeamOddball {
+            (world.mp_objective.ball_team_scores[0], world.mp_objective.ball_team_scores[1])
         } else {
             (world.mp_scores[0], world.mp_scores[1])
         };
@@ -2028,6 +2338,8 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
         };
         if is_koth {
             let _ = write!(&mut lead, "{}{} place ({}s hill)", pr, suf, world.mp_objective.hill_seconds[world.player_index]);
+        } else if is_ball {
+            let _ = write!(&mut lead, "{}{} place ({}s ball)", pr, suf, world.mp_objective.ball_seconds[world.player_index]);
         } else {
             let _ = write!(&mut lead, "{}{} place ({} kills)", pr, suf, world.bipeds[world.player_index].kills);
         }
@@ -2041,6 +2353,8 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
     if sb_team {
         let (s0, s1) = if cfg.mode == MpMode::CaptureTheFlag {
             (world.mp_objective.ctf_scores[0], world.mp_objective.ctf_scores[1])
+        } else if cfg.mode == MpMode::TeamOddball {
+            (world.mp_objective.ball_team_scores[0], world.mp_objective.ball_team_scores[1])
         } else {
             (world.mp_scores[0], world.mp_scores[1])
         };
@@ -2118,6 +2432,8 @@ unsafe fn draw_mp_death_leaderboard(world: &World) {
         let mut sbuf = StackBuf::<8>::new();
         if is_koth {
             let _ = write!(&mut sbuf, "{}s", world.mp_objective.hill_seconds[bi]);
+        } else if is_ball {
+            let _ = write!(&mut sbuf, "{}s", world.mp_objective.ball_seconds[bi]);
         } else {
             let _ = write!(&mut sbuf, "{}", b.kills);
         }
@@ -2169,15 +2485,28 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         }
     }
     let is_koth_sb = world.mp_config.mode.is_koth();
+    let is_ball_sb = world.mp_config.mode.is_oddball();
     for a in 1..rcnt {
         let key = rows[a];
-        let ks = if is_koth_sb { world.mp_objective.hill_seconds[key] } else { world.bipeds[key].kills };
+        let ks = if is_koth_sb {
+            world.mp_objective.hill_seconds[key]
+        } else if is_ball_sb {
+            world.mp_objective.ball_seconds[key]
+        } else {
+            world.bipeds[key].kills
+        };
         let kk = world.bipeds[key].kills;
         let kd = world.bipeds[key].deaths;
         let mut j = a;
         while j > 0 {
             let prev = rows[j - 1];
-            let ps = if is_koth_sb { world.mp_objective.hill_seconds[prev] } else { world.bipeds[prev].kills };
+            let ps = if is_koth_sb {
+                world.mp_objective.hill_seconds[prev]
+            } else if is_ball_sb {
+                world.mp_objective.ball_seconds[prev]
+            } else {
+                world.bipeds[prev].kills
+            };
             let pk = world.bipeds[prev].kills;
             let pd = world.bipeds[prev].deaths;
             if ps < ks || (ps == ks && (pk < kk || (pk == kk && pd > kd))) {
@@ -2251,6 +2580,41 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
                 let _ = write!(hdr, "{}   SCORE LIMIT: {} SECS", title, cfg.score_limit);
             }
         }
+        MpMode::Oddball => {
+            if world.mp_winner >= 0 {
+                let widx = world.mp_winner as usize;
+                let wn = mp_seat_name(widx, is_ad_hoc_duel, world.player_index, world.bipeds[widx].name_id);
+                let _ = write!(hdr, "ODDBALL: {} WINS ({}s)", wn, world.mp_objective.ball_seconds[widx]);
+            } else {
+                let _ = write!(hdr, "ODDBALL   SCORE LIMIT: {} SECS", cfg.score_limit);
+            }
+        }
+        MpMode::TeamOddball => {
+            let c1 = MP_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
+            let c2 = MP_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
+            if world.mp_winner >= 0 {
+                let wname = if world.mp_winner == 0 { c1 } else { c2 };
+                let _ = write!(
+                    hdr,
+                    "{} WINS ODDBALL!   {} {}s - {}s {}",
+                    wname,
+                    c1,
+                    world.mp_objective.ball_team_scores[0],
+                    world.mp_objective.ball_team_scores[1],
+                    c2
+                );
+            } else {
+                let _ = write!(
+                    hdr,
+                    "TEAM ODDBALL   {} {}s - {}s {}   (TO {}s)",
+                    c1,
+                    world.mp_objective.ball_team_scores[0],
+                    world.mp_objective.ball_team_scores[1],
+                    c2,
+                    cfg.score_limit
+                );
+            }
+        }
         MpMode::TeamSlayer => {
             let c1 = MP_COLOR_NAMES[(cfg.team1_color as usize) % MP_COLOR_COUNT];
             let c2 = MP_COLOR_NAMES[(cfg.team2_color as usize) % MP_COLOR_COUNT];
@@ -2291,7 +2655,12 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     draw_text_hud_compact(x_color, 53, HALO_CYAN_BRIGHT, if sb_team { "TEAM" } else { "COLOR" });
     draw_text_hud_compact(x_kills, 53, HALO_CYAN_BRIGHT, "KILLS");
     draw_text_hud_compact(x_deaths, 53, HALO_CYAN_BRIGHT, "DEATHS");
-    draw_text_hud_compact(x_diff, 53, HALO_CYAN_BRIGHT, if is_koth_sb { "HILL" } else { "+/-" });
+    draw_text_hud_compact(
+        x_diff,
+        53,
+        HALO_CYAN_BRIGHT,
+        if is_koth_sb { "HILL" } else if is_ball_sb { "BALL" } else { "+/-" },
+    );
     if is_net_mp {
         draw_text_hud_compact(392, 53, HALO_CYAN_BRIGHT, "PING");
     }
@@ -2317,6 +2686,9 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let mut sb = StackBuf::<8>::new();
         let scol = if is_koth_sb {
             let _ = write!(sb, "{}s", world.mp_objective.hill_seconds[bi]);
+            0xFF58_EAFF
+        } else if is_ball_sb {
+            let _ = write!(sb, "{}s", world.mp_objective.ball_seconds[bi]);
             0xFF58_EAFF
         } else {
             let diff = (b.kills as i32) - (b.deaths as i32);

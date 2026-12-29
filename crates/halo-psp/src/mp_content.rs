@@ -37,7 +37,7 @@ pub struct Catalog {
 /// Incremental per-file pack hasher so the joining Halo spinner animates smoothly at 30 fps
 /// on real PSP Memory Sticks instead of blocking for 4-6 seconds on one click.
 pub struct CatalogBuilder {
-    maps: [Option<Digest>; 6],
+    maps: [Option<Digest>; Map::ALL.len()],
     map_idx: usize,
     file_idx: usize,
     files: [(u32, u32); slayer::FILES.len()],
@@ -47,7 +47,7 @@ pub struct CatalogBuilder {
 impl CatalogBuilder {
     pub const fn new() -> Self {
         Self {
-            maps: [None; 6],
+            maps: [None; Map::ALL.len()],
             map_idx: 0,
             file_idx: 0,
             files: [(0, 0); slayer::FILES.len()],

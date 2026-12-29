@@ -701,6 +701,8 @@ pub enum ModelId {
     SergeantJohnson = 17,
     /// M808B Scorpion Main Battle Tank (`vehicles\scorpion\scorpion_mp\scorpion_mp` or `vehicles\scorpion\scorpion`).
     Scorpion = 18,
+    /// Oddball Skull 3P/floor prop (`weapons\ball\ball`).
+    Oddball = 19,
 }
 
 /// Header for mission shared asset pack (`shared.hpak`: weapons, projectiles, characters — 32 bytes).
@@ -804,6 +806,54 @@ pub const ANIM_CLIP_SEAT_GHOST: u8 = 5;
 pub const ANIM_CLIP_SEAT_WARTHOG: u8 = 6;
 /// Retail Bungie `W-gunner fixed idle` Warthog LAAG turret gunner pose.
 pub const ANIM_CLIP_SEAT_GUNNER: u8 = 7;
+/// Authentic 3P Spartan directional movement, jump/land, crouch, weapon-stance, grenade & death clips (`characters\cyborg\cyborg`).
+pub const ANIM_CLIP_MOVE_BACK: u8 = 8;
+pub const ANIM_CLIP_MOVE_LEFT: u8 = 9;
+pub const ANIM_CLIP_MOVE_RIGHT: u8 = 10;
+pub const ANIM_CLIP_AIRBORNE: u8 = 11;
+pub const ANIM_CLIP_CROUCH_IDLE: u8 = 12;
+pub const ANIM_CLIP_CROUCH_FRONT: u8 = 13;
+pub const ANIM_CLIP_CROUCH_BACK: u8 = 14;
+pub const ANIM_CLIP_CROUCH_LEFT: u8 = 15;
+pub const ANIM_CLIP_CROUCH_RIGHT: u8 = 16;
+pub const ANIM_CLIP_CROUCH_AIRBORNE: u8 = 17;
+pub const ANIM_CLIP_PISTOL_IDLE: u8 = 18;
+pub const ANIM_CLIP_PISTOL_MOVE: u8 = 19;
+pub const ANIM_CLIP_MISSILE_IDLE: u8 = 20;
+pub const ANIM_CLIP_MISSILE_MOVE: u8 = 21;
+pub const ANIM_CLIP_THROW_GRENADE: u8 = 22;
+pub const ANIM_CLIP_SEAT_PASSENGER: u8 = 23;
+pub const ANIM_CLIP_SEAT_BANSHEE: u8 = 24;
+pub const ANIM_CLIP_DIE_GUT: u8 = 25;
+pub const ANIM_CLIP_DIE_HEAD: u8 = 26;
+pub const ANIM_CLIP_DIE_BACK: u8 = 27;
+pub const ANIM_CLIP_LAND_SOFT: u8 = 28;
+pub const ANIM_CLIP_TURN_LEFT: u8 = 29;
+pub const ANIM_CLIP_TURN_RIGHT: u8 = 30;
+pub const ANIM_CLIP_LAND_HARD: u8 = 31;
+pub const ANIM_CLIP_CROUCH_PISTOL_IDLE: u8 = 32;
+pub const ANIM_CLIP_CROUCH_MISSILE_IDLE: u8 = 33;
+pub const ANIM_CLIP_SEAT_SCORPION: u8 = 34;
+/// Retail Bungie `anim_type == 2` upper-body replacement clips (`characters\cyborg\cyborg`).
+pub const ANIM_CLIP_RELOAD_RIFLE: u8 = 35;
+pub const ANIM_CLIP_RELOAD_PISTOL: u8 = 36;
+pub const ANIM_CLIP_RELOAD_MISSILE: u8 = 37;
+pub const ANIM_CLIP_MELEE_RIFLE: u8 = 38;
+pub const ANIM_CLIP_MELEE_PISTOL: u8 = 39;
+pub const ANIM_CLIP_MELEE_FLAG: u8 = 40;
+pub const ANIM_CLIP_MELEE_BALL: u8 = 41;
+pub const ANIM_CLIP_WEAPON_READY: u8 = 42;
+pub const ANIM_CLIP_SEAT_PASSENGER_PISTOL: u8 = 43;
+pub const ANIM_CLIP_SEAT_PASSENGER_MISSILE: u8 = 44;
+/// Retail Bungie Covenant signature clips (`characters\{elite,grunt,jackal}`).
+pub const ANIM_CLIP_FLEE: u8 = 45;
+pub const ANIM_CLIP_EVADE_LEFT: u8 = 46;
+pub const ANIM_CLIP_EVADE_RIGHT: u8 = 47;
+pub const ANIM_CLIP_DIVE_FRONT: u8 = 48;
+pub const ANIM_CLIP_BERSERK: u8 = 49;
+pub const ANIM_CLIP_FLINCH_FRONT: u8 = 50;
+pub const ANIM_CLIP_FLINCH_HAND: u8 = 51;
+pub const ANIM_CLIP_DIE_LEFT: u8 = 52;
 
 /// PSP GE hardware-lit rigid model vertex (`TEXTURE_16BIT | COLOR_5650 | NORMAL_8BIT | VERTEX_16BIT`, 16 bytes).
 #[repr(C)]
@@ -1480,10 +1530,14 @@ pub enum SoundId {
     FlagMelee = 83,
     /// Retail Halo CE CTF Flag pickup / ready (`sound\sfx\weapons\weapon_anims\flag_ready`).
     FlagReady = 84,
+    /// Retail Halo CE Jeff Steitzer Oddball announcer lines (`sound\dialog\multiplayer1\*`).
+    AnnOddball = 85,
+    AnnTeamOddball = 86,
+    AnnPlayBall = 87,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 85;
+    pub const COUNT: usize = 88;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1572,6 +1626,9 @@ impl SoundId {
             82 => Some(Self::FuelRodFire),
             83 => Some(Self::FlagMelee),
             84 => Some(Self::FlagReady),
+            85 => Some(Self::AnnOddball),
+            86 => Some(Self::AnnTeamOddball),
+            87 => Some(Self::AnnPlayBall),
             _ => None,
         }
     }
@@ -1597,7 +1654,10 @@ impl SoundId {
             | Self::AnnBlueScore
             | Self::AnnKoth
             | Self::AnnHillControlled
-            | Self::AnnHillContested => SoundClass::Dialogue,
+            | Self::AnnHillContested
+            | Self::AnnOddball
+            | Self::AnnTeamOddball
+            | Self::AnnPlayBall => SoundClass::Dialogue,
             Self::MusicLoop => SoundClass::Music,
             Self::AssaultRifleFire
             | Self::AssaultRifleDryFire
@@ -1677,7 +1737,10 @@ impl SoundId {
             | Self::AnnKilltacular
             | Self::AnnKillingSpree
             | Self::AnnRunningRiot
-            | Self::AnnGameOver => (0.0, 0.0),
+            | Self::AnnGameOver
+            | Self::AnnOddball
+            | Self::AnnTeamOddball
+            | Self::AnnPlayBall => (0.0, 0.0),
             Self::ShieldLow
             | Self::ShieldCharge
             | Self::OvershieldPickup

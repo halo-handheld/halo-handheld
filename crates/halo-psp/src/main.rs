@@ -340,14 +340,12 @@ fn init_space_stars() {
     }
 }
 
-fn init_sky_dome(horizon_abgr: u32) {
+fn init_sky_dome(horizon_abgr: u32, mid_abgr: u32, zenith_abgr: u32) {
     // 4-ring sky dome with a solid fog-matched horizon mist band (nadir -> +8 deg)
     // so 100%-fogged cliffs, hills, trees & buildings dissolve seamlessly into the sky!
     // Gentle Halo CE sky gradient: solid fog mist up to +20 deg (covering canyon cliff tops!)
     // then smoothly deepening toward Halo sky blue at zenith so tall fogged cliffs never silhouette!
-    let mid_abgr: u32 = 0xFFD4_A46C;
     init_space_stars();
-    let zenith_abgr: u32 = 0xFFC4_8648;
     let r = 22.0f32;
     let r_mid = 17.0f32;
     let z_nadir = -22.0f32;
@@ -756,14 +754,14 @@ fn file_exists_z(path_z: &[u8]) -> bool {
     }
 }
 
-/// Auto-discover all installed Halo CE campaign missions in `<APP_DIR>packs/`.
-fn discover_installed_missions() -> u16 {
-    let mut mask = 0u16;
+/// Auto-discover all installed Halo CE campaign & multiplayer missions in `<APP_DIR>packs/`.
+fn discover_installed_missions() -> u32 {
+    let mut mask = 0u32;
     let mut pbuf = [0u8; paths::PATH_BUF_LEN];
     for i in 0..CAMPAIGN_MISSION_COUNT {
         let pz = build_mission_path(CAMPAIGN_MISSIONS[i].code, "bsp0.hpak", &mut pbuf);
         if file_exists_z(pz) {
-            mask |= 1u16 << i;
+            mask |= 1u32 << i;
         }
     }
     mask
@@ -1124,6 +1122,9 @@ fn spawn_mission_entities(world: &mut World, mission_id: u8, sh_bytes: &[u8], ai
     if mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
         return world.spawn_damnation_bots();
     }
+    if mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+        return world.spawn_sidewinder_bots();
+    }
     let mut loaded_encounters = 0usize;
     let _m = mission_by_id(mission_id);
     if let Some(sh_hdr) = parse_shared_header(sh_bytes) {
@@ -1215,16 +1216,29 @@ unsafe fn psp_main_inner() {
         overlay::Profiler::new(ptr)
     };
 
-    // Boot map selection flags: `map_damnation.flag`, `map_wizard.flag`, `map_chillout.flag`, `map_hangemhigh.flag`, `map_bloodgulch.flag`, `map_a30.flag`, else `a10`.
-    let prefer_dm = file_exists_z(b"map_damnation.flag\0");
-    let prefer_wz = !prefer_dm && file_exists_z(b"map_wizard.flag\0");
-    let prefer_co = !prefer_dm && !prefer_wz && file_exists_z(b"map_chillout.flag\0");
-    let prefer_hh = !prefer_dm && !prefer_wz && !prefer_co && file_exists_z(b"map_hangemhigh.flag\0");
-    let prefer_bc = !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && file_exists_z(b"map_beavercreek.flag\0");
-    let prefer_bg = !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && file_exists_z(b"map_bloodgulch.flag\0");
-    let prefer_b30 = !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && file_exists_z(b"map_b30.flag\0");
-    let prefer_a30 = !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && file_exists_z(b"map_a30.flag\0");
-    let pack_loaded = if prefer_dm {
+    // Boot map selection flags: `map_sidewinder.flag`, `map_damnation.flag`, `map_wizard.flag`, `map_chillout.flag`, `map_hangemhigh.flag`, `map_bloodgulch.flag`, `map_a30.flag`, else `a10`.
+    let prefer_sw = file_exists_z(b"map_sidewinder.flag\0");
+    let prefer_dm = !prefer_sw && file_exists_z(b"map_damnation.flag\0");
+    let prefer_wz = !prefer_sw && !prefer_dm && file_exists_z(b"map_wizard.flag\0");
+    let prefer_co = !prefer_sw && !prefer_dm && !prefer_wz && file_exists_z(b"map_chillout.flag\0");
+    let prefer_hh = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && file_exists_z(b"map_hangemhigh.flag\0");
+    let prefer_bc = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && file_exists_z(b"map_beavercreek.flag\0");
+    let prefer_bg = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && file_exists_z(b"map_bloodgulch.flag\0");
+    let prefer_b30 = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && file_exists_z(b"map_b30.flag\0");
+    let test_firefight_flag = file_exists_z(b"test_firefight.flag\0");
+    let prefer_ff = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && test_firefight_flag;
+    let prefer_a30 = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && !prefer_ff && file_exists_z(b"map_a30.flag\0");
+    let pack_loaded = if prefer_sw {
+        try_load_file(
+            &[
+                b"packs/sidewinder/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
+            ],
+            boot_mem.section_slot_a.as_mut_slice(),
+        )
+        .filter(|&(n, _)| pack_format::validate_bsp(&boot_mem.section_slot_a.as_slice()[..n]).is_ok())
+        .map(|(n, idx)| (n, if idx == 0 { 16 } else { 0 }))
+    } else if prefer_dm {
         try_load_file(
             &[
                 b"packs/damnation/bsp0.hpak\0",
@@ -1294,6 +1308,16 @@ unsafe fn psp_main_inner() {
         )
         .filter(|&(n, _)| pack_format::validate_bsp(&boot_mem.section_slot_a.as_slice()[..n]).is_ok())
         .map(|(n, ci)| (n, if ci == 0 { 3 } else { 0 }))
+    } else if prefer_ff {
+        try_load_file(
+            &[
+                b"packs/ff_halo/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
+            ],
+            boot_mem.section_slot_a.as_mut_slice(),
+        )
+        .filter(|&(n, _)| pack_format::validate_bsp(&boot_mem.section_slot_a.as_slice()[..n]).is_ok())
+        .map(|(n, ci)| (n, if ci == 0 { pack_format::campaign::FIREFIGHT_HALO_MISSION_ID as usize } else { 0 }))
     } else if prefer_a30 {
         try_load_file(
             &[
@@ -1326,6 +1350,8 @@ unsafe fn psp_main_inner() {
         Some((n, 13)) => (Some(n), "CO"),
         Some((n, 14)) => (Some(n), "WZ"),
         Some((n, 15)) => (Some(n), "DM"),
+        Some((n, 16)) => (Some(n), "SW"),
+        Some((n, 17)) => (Some(n), "FF"),
         Some((n, _)) => (Some(n), "B30"),
         None => (None, "NONE"),
     };
@@ -1355,11 +1381,15 @@ unsafe fn psp_main_inner() {
     let mut shared_buf_ptr: *mut u8 = ptr::null_mut();
     let mut shared_ptr: *const u8 = ptr::null();
     let mut shared_len: usize = 0;
-    const SHARED_PACK_CAP: usize = 3840 * 1024;
-    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(SHARED_PACK_CAP) {
+    let shared_pack_cap: usize = if boot_mem.full_40mb { 4608 * 1024 } else { 4096 * 1024 };
+    if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(shared_pack_cap) {
         shared_buf_ptr = buf_ptr;
-        let slice = core::slice::from_raw_parts_mut(buf_ptr, SHARED_PACK_CAP);
-        let sh_paths: &[&[u8]] = if map_tag == "DM" {
+        let slice = core::slice::from_raw_parts_mut(buf_ptr, shared_pack_cap);
+        let sh_paths: &[&[u8]] = if map_tag == "FF" {
+            &[b"packs/ff_halo/shared.hpak\0"]
+        } else if map_tag == "SW" {
+            &[b"packs/sidewinder/shared.hpak\0", b"packs/a10/shared.hpak\0"]
+        } else if map_tag == "DM" {
             &[b"packs/damnation/shared.hpak\0", b"packs/a10/shared.hpak\0"]
         } else if map_tag == "WZ" {
             &[b"packs/wizard/shared.hpak\0", b"packs/a10/shared.hpak\0"]
@@ -1503,7 +1533,11 @@ unsafe fn psp_main_inner() {
     // Optional video burst flag (`record_video.flag` triggers 36-frame 15 fps capture to perf/vid_NNN.ppm)
     let record_video = paths::app_file_exists("record_video.flag");
     let voice_stress = paths::app_file_exists("voice_stress.flag");
-    let mut active_mission_id: u8 = if map_tag == "DM" {
+    let mut active_mission_id: u8 = if map_tag == "FF" {
+        pack_format::campaign::FIREFIGHT_HALO_MISSION_ID
+    } else if map_tag == "SW" {
+        pack_format::campaign::SIDEWINDER_MISSION_ID
+    } else if map_tag == "DM" {
         pack_format::campaign::DAMNATION_MISSION_ID
     } else if map_tag == "WZ" {
         pack_format::campaign::WIZARD_MISSION_ID
@@ -1584,7 +1618,7 @@ unsafe fn psp_main_inner() {
     let mut a30_lz_walked = false;
     let installed_mask = discover_installed_missions();
     let has_chk = file_exists_z(b"checkpoint-v2.bin\0");
-    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || prefer_a30 || prefer_bg || prefer_bc || prefer_hh || prefer_co || prefer_wz || prefer_dm;
+    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || test_firefight_flag || prefer_a30 || prefer_bg || prefer_bc || prefer_hh || prefer_co || prefer_wz || prefer_dm || prefer_sw;
     if pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id) && input_file_len == 0 {
         world.seed_mp_rng(mp_match_entropy(active_mission_id as u32));
     }
@@ -1606,6 +1640,9 @@ unsafe fn psp_main_inner() {
     } else if active_mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
         world.script_vm.mission_id = pack_format::campaign::DAMNATION_MISSION_ID;
         let _ = world.spawn_damnation_bots();
+    } else if active_mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+        world.script_vm.mission_id = pack_format::campaign::SIDEWINDER_MISSION_ID;
+        let _ = world.spawn_sidewinder_bots();
     }
     if file_exists_z(b"test_ctf_flag.flag\0") {
         world.mp_config.mode = pack_format::campaign::MpMode::CaptureTheFlag;
@@ -1613,6 +1650,29 @@ unsafe fn psp_main_inner() {
         world.mp_objective.flags[1].state = halo_net::play::objective::FLAG_CARRIED;
         world.mp_objective.flags[1].carrier = world.player_index as u8;
         world.fp_weapon.on_flag_pickup();
+    } else if file_exists_z(b"test_oddball_hold.flag\0") {
+        world.mp_config.mode = pack_format::campaign::MpMode::Oddball;
+        world.init_mp_objective();
+        world.mp_objective.ball.state = halo_net::play::objective::FLAG_CARRIED;
+        world.mp_objective.ball.carrier = world.player_index as u8;
+        world.fp_weapon.on_ball_pickup();
+    } else if file_exists_z(b"test_oddball.flag\0") {
+        world.mp_config.mode = pack_format::campaign::MpMode::Oddball;
+        world.init_mp_objective();
+        // Place the loose skull 3.5 wu directly in front of the player for clear capture verification!
+        let p0 = world.player().pos;
+        let (sy, cy) = sim_sin_cos(world.player().yaw);
+        world.mp_objective.ball.pos = [p0[0] + cy * 3.5, p0[1] + sy * 3.5, p0[2]];
+        world.mp_objective.ball.base_pos = world.mp_objective.ball.pos;
+    } else if test_firefight_flag && active_mission_id == pack_format::campaign::FIREFIGHT_HALO_MISSION_ID {
+        let init_col = pack_len.and_then(|plen| {
+            let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
+            let hdr = parse_header(bytes)?;
+            let (ch, cells, tris) = pack_collision(bytes, hdr)?;
+            Some(CollisionWorld::from_pack(ch, cells, tris))
+        });
+        script_loader::clear_scripts();
+        world.init_a30_firefight(pack_format::campaign::Difficulty::Normal, init_col);
     }
     #[cfg(feature = "trailer-cam")]
     let trailer_hero = file_exists_z(b"trailer_hero.flag\0");
@@ -1676,7 +1736,8 @@ unsafe fn psp_main_inner() {
             12 => world.spawn_hangemhigh_bots(),
             13 => world.spawn_chillout_bots(),
             14 => world.spawn_wizard_bots(),
-            _ => world.spawn_damnation_bots(),
+            15 => world.spawn_damnation_bots(),
+            _ => world.spawn_sidewinder_bots(),
         };
         // Pull bots gently closer to mid-field on huge outdoor Blood Gulch so clashes erupt immediately!
         if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
@@ -1840,7 +1901,7 @@ unsafe fn psp_main_inner() {
     sys::sceKernelDcacheWritebackAll();
 
     let mut last_sky_dome_abgr: u32 = 0xFFDC_B686;
-    init_sky_dome(last_sky_dome_abgr);
+    init_sky_dome(last_sky_dome_abgr, 0xFFD4_A46C, 0xFFC4_8648);
 
     let dl_ptr0 = boot_mem.display_block.ptr as *mut c_void;
     let dl_ptr1 = boot_mem.display_block.ptr.add(boot_mem.display_block.len / 2) as *mut c_void;
@@ -1896,6 +1957,7 @@ unsafe fn psp_main_inner() {
     // Show confirmation for one complete display frame before blocking on Memory Stick I/O.
     let mut last_lobby = "OFF";
     let mut queued_launch: Option<u8> = None;
+    let mut queued_firefight: bool = false;
     let mut profile_preview_ticks: u32 = 0;
     let mut profile_spartan_tried: bool = false;
     loop {
@@ -1969,7 +2031,11 @@ unsafe fn psp_main_inner() {
         }
         // Phase 9: Update halo-menu (Main Menu, Mission Select, Pause, Controls & Settings)
         let previous_screen = menu.screen;
-        let mut pending_mission_load = queued_launch.take().map(|mid| (mid, 0u16, false));
+        let launch_firefight_now = queued_launch.is_some() && queued_firefight;
+        if queued_launch.is_some() {
+            queued_firefight = false;
+        }
+        let mut pending_mission_load = queued_launch.take().map(|mid| (mid, 0u16, false, launch_firefight_now));
         let menu_act = if pending_mission_load.is_some() {
             menu.screen = MenuScreen::None;
             menu.last_sfx = MenuSfx::None;
@@ -1998,7 +2064,7 @@ unsafe fn psp_main_inner() {
                 sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
                 ge_in_flight = false;
             }
-            let slice = core::slice::from_raw_parts_mut(shared_buf_ptr, SHARED_PACK_CAP);
+            let slice = core::slice::from_raw_parts_mut(shared_buf_ptr, shared_pack_cap);
             let preview_paths: &[&[u8]] = &[
                 b"packs/beavercreek/shared.hpak\0",
                 b"packs/bloodgulch/shared.hpak\0",
@@ -2006,6 +2072,7 @@ unsafe fn psp_main_inner() {
                 b"packs/chillout/shared.hpak\0",
                 b"packs/wizard/shared.hpak\0",
                 b"packs/damnation/shared.hpak\0",
+                b"packs/sidewinder/shared.hpak\0",
             ];
             if let Some((n, _)) = try_load_file(preview_paths, slice) {
                 shared_ptr = shared_buf_ptr as *const u8;
@@ -2057,8 +2124,9 @@ unsafe fn psp_main_inner() {
                 w_mut.mp_notice_ticks = 120;
             }
             MenuAction::SaveCheckpoint => {
-                let is_mp_active = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);
-                if !is_mp_active && duel_session.is_idle() && !chk_buf_ptr.is_null() {
+                let is_campaign_active = pack_format::campaign::MpMatchConfig::is_campaign_mission(active_mission_id)
+                    && !(*world_ptr).firefight.active;
+                if is_campaign_active && duel_session.is_idle() && !chk_buf_ptr.is_null() {
                     let w_mut = &mut *world_ptr;
                     let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
                     if write_checkpoint_bin(w_mut, active_mission_id, streamer.active_bsp, cbuf) {
@@ -2071,7 +2139,7 @@ unsafe fn psp_main_inner() {
             MenuAction::LoadCheckpoint => {
                 if duel_session.is_idle() && !chk_buf_ptr.is_null() {
                     let cbuf = core::slice::from_raw_parts_mut(chk_buf_ptr, CHECKPOINT_MAX_BYTES);
-                    pending_mission_load = checkpoint_target(cbuf);
+                    pending_mission_load = checkpoint_target(cbuf).map(|(m, b, r)| (m, b, r, false));
                     if pending_mission_load.is_none() {
                         menu.launch_error("INVALID CHECKPOINT");
                     }
@@ -2082,8 +2150,18 @@ unsafe fn psp_main_inner() {
                     duel_session = mp_session::DuelSession::Idle;
                     multiplayer.leave_game(&mut menu, now_ms);
                 }
+                queued_firefight = false;
                 queued_launch = Some(mid);
                 // Keep the frontend active until draw_loading has been presented.
+                menu.screen = MenuScreen::MainMenu;
+            }
+            MenuAction::StartFirefight(mid, _) => {
+                if !duel_session.is_idle() {
+                    duel_session = mp_session::DuelSession::Idle;
+                    multiplayer.leave_game(&mut menu, now_ms);
+                }
+                queued_firefight = true;
+                queued_launch = Some(mid);
                 menu.screen = MenuScreen::MainMenu;
             }
             _ => {}
@@ -2355,6 +2433,7 @@ unsafe fn psp_main_inner() {
                         halo_net::lobby::Map::ChillOut => 3200 * 1024,
                         halo_net::lobby::Map::Wizard => 2560 * 1024,
                         halo_net::lobby::Map::Damnation => 3200 * 1024,
+                        halo_net::lobby::Map::Sidewinder => 4096 * 1024,
                     };
                     let prop_slab_opt = prop_renderer::ensure_duel_prop_slab(prop_need);
                     if let (true, Some(prop_slab)) = (drained && !shared_buf_ptr.is_null(), prop_slab_opt) {
@@ -2363,7 +2442,7 @@ unsafe fn psp_main_inner() {
                         shared_len = 0;
                         shared_assets.reload_into_slab(ptr::null_mut(), 0, mission_vram_ptr, 0, fp_pack_ok);
                         let bsp_slab = boot_mem.section_slot_a.as_mut_slice();
-                        let shared_slab = core::slice::from_raw_parts_mut(shared_buf_ptr, SHARED_PACK_CAP);
+                        let shared_slab = core::slice::from_raw_parts_mut(shared_buf_ptr, shared_pack_cap);
                         duel_session = mp_session::DuelSession::Loading(mp_session::StagedLoader::new(
                             ticket, bsp_slab, shared_slab, prop_slab,
                         ));
@@ -2555,8 +2634,12 @@ unsafe fn psp_main_inner() {
         } else {
         let world: &mut World = &mut *world_ptr;
         let mut script_res = halo_sim::script::ScriptStepResult::default();
+        let is_ff_active = world.firefight.active
+            || pack_format::campaign::MpMatchConfig::is_firefight_mission(active_mission_id);
         let is_mp_active_script = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);
-        if is_mp_active_script {
+        if is_ff_active {
+            // Standalone Firefight loop: ZERO HaloScript VM, ZERO campaign timings, ZERO Cortana dialog!
+        } else if is_mp_active_script {
             let _ = world.script_vm.step_campaign_timings(0, false, &mut world.audio_queue);
         } else if !shared_ptr.is_null() {
             let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);
@@ -2915,8 +2998,9 @@ unsafe fn psp_main_inner() {
         }
         ticks_since_chk_save = ticks_since_chk_save.saturating_add(1);
         ticks_since_revert = ticks_since_revert.saturating_add(1);
-        let is_mp_active = pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id);
-        if !is_mp_active && (script_res.trigger_checkpoint || world.script_vm.pending_checkpoint) && !chk_buf_ptr.is_null() && !automated_run {
+        let is_campaign_active = pack_format::campaign::MpMatchConfig::is_campaign_mission(active_mission_id)
+            && !world.firefight.active;
+        if is_campaign_active && (script_res.trigger_checkpoint || world.script_vm.pending_checkpoint) && !chk_buf_ptr.is_null() && !automated_run {
             world.script_vm.pending_checkpoint = false;
             let pl_alive = world.player().active && world.player().health > 20.0 && world.death_cam_ticks == 0 && !world.pending_death_revert;
             if pl_alive {
@@ -2937,7 +3021,7 @@ unsafe fn psp_main_inner() {
         }
         if world.pending_death_revert {
             world.pending_death_revert = false;
-            if !is_mp_active && !chk_buf_ptr.is_null() && !automated_run {
+            if is_campaign_active && !chk_buf_ptr.is_null() && !automated_run {
                 if ticks_since_revert < 300 {
                     rapid_death_streak = rapid_death_streak.saturating_add(1);
                 } else {
@@ -2964,14 +3048,14 @@ unsafe fn psp_main_inner() {
                 } else {
                     Some((active_mission_id, 0, false))
                 };
-                pending_mission_load = target;
+                pending_mission_load = target.map(|(m, b, r)| (m, b, r, false));
             }
         }
-        if !is_mp_active && script_res.advance_next_mission && !automated_run {
+        if is_campaign_active && script_res.advance_next_mission && !automated_run {
             let m = mission_by_id(active_mission_id);
             if let Some(nid) = m.next_mission_id {
-                if (installed_mask & (1u16 << nid)) != 0 {
-                    pending_mission_load = Some((nid, 0, false));
+                if (installed_mask & (1u32 << nid)) != 0 {
+                    pending_mission_load = Some((nid, 0, false, false));
                 } else {
                     menu.screen = MenuScreen::MainMenu;
                     menu.cursor = 0;
@@ -2984,8 +3068,26 @@ unsafe fn psp_main_inner() {
         (cpu_script_ms, cpu_ai_ms, cpu_sim_ms, ai_stats)
         };
 
+        // Firefight Game Over controls: [X] Play Again, [O] Main Menu
+        if duel_session.is_idle() && !menu.is_open() {
+            let world_ff = &mut *world_ptr;
+            if world_ff.firefight.active && world_ff.firefight.game_over {
+                if (pad_tick.buttons & halo_sim::controls::btn::CROSS) != 0 {
+                    queued_firefight = true;
+                    queued_launch = Some(pack_format::campaign::FIREFIGHT_HALO_MISSION_ID);
+                } else if (pad_tick.buttons & halo_sim::controls::btn::CIRCLE) != 0 {
+                    world_ff.firefight.active = false;
+                    menu.screen = MenuScreen::MainMenu;
+                    menu.cursor = 3;
+                }
+            }
+        } else if menu.screen == MenuScreen::MainMenu && (*world_ptr).firefight.active {
+            // Clear Firefight active state cleanly whenever returning to Main Menu (e.g., via Pause -> END FIREFIGHT)
+            (*world_ptr).firefight.active = false;
+        }
+
         // Stop consumers before overwriting any of the fixed mission slabs.
-        if let Some((target_mid, target_bsp, restore_chk)) = pending_mission_load {
+        if let Some((target_mid, target_bsp, restore_chk, start_firefight)) = pending_mission_load {
             if !duel_session.is_idle() {
                 duel_session = mp_session::DuelSession::Idle;
                 last_duel_phase = None;
@@ -3007,7 +3109,8 @@ unsafe fn psp_main_inner() {
                 ge_in_flight = false;
             }
             let m = mission_by_id(target_mid);
-            let campaign = !pack_format::campaign::MpMatchConfig::is_mp_mission(m.id);
+            let is_ff_launch = start_firefight || pack_format::campaign::MpMatchConfig::is_firefight_mission(m.id);
+            let campaign = !pack_format::campaign::MpMatchConfig::is_mp_mission(m.id) && !is_ff_launch;
             let drained = streamer.drain_for_reload();
             if drained {
                 if !campaign && !boot_mem.full_40mb {
@@ -3056,7 +3159,7 @@ unsafe fn psp_main_inner() {
                 };
                 mark!("BSP bytes={} stack={}", len, sys::sceKernelCheckThreadStack());
                 let shared = build_mission_path(m.code, "shared.hpak", &mut path);
-                let buf = core::slice::from_raw_parts_mut(shared_buf_ptr, SHARED_PACK_CAP);
+                let buf = core::slice::from_raw_parts_mut(shared_buf_ptr, shared_pack_cap);
                 let Some((n, _)) = try_load_file(&[shared], buf) else {
                     break 'launch Some("SHARED.HPAK READ FAILED");
                 };
@@ -3092,7 +3195,7 @@ unsafe fn psp_main_inner() {
                 let prop_len = prop_renderer::loaded_prop_bytes().len();
                 if prop_len == 0 { break 'launch Some("INVALID PROPS.HPAK"); }
                 mark!("PROPS bytes={} machines={} pickups={}", prop_len, mach, picks);
-                let script_ok = if campaign {
+                let script_ok = if campaign && !start_firefight {
                     script_loader::load_map_scripts(world, adir)
                 } else {
                     script_loader::clear_scripts();
@@ -3100,7 +3203,7 @@ unsafe fn psp_main_inner() {
                     false
                 };
                 mark!("SCRIPTS loaded={} bytes={}", script_ok, script_loader::loaded_script_bytes().len());
-                if campaign && (!script_ok || !world.hs_vm.loaded) {
+                if campaign && !start_firefight && (!script_ok || !world.hs_vm.loaded) {
                     break 'launch Some("INVALID SCRIPTS.HPAK");
                 }
                 if restore_chk {
@@ -3110,6 +3213,11 @@ unsafe fn psp_main_inner() {
                     }
                     menu.selected_difficulty = world.difficulty;
                     loaded_encounters = shared_encounters(sh, hdr).map_or(0, |e| e.0.len());
+                } else if is_ff_launch {
+                    let ff_col = pack_collision(bytes, h)
+                        .map(|(ch_c, cells_c, tris_c)| CollisionWorld::from_pack(ch_c, cells_c, tris_c));
+                    world.init_a30_firefight(menu.selected_difficulty, ff_col);
+                    loaded_encounters = 0;
                 } else {
                     if !campaign {
                         world.seed_mp_rng(mp_match_entropy(frame_idx));
@@ -3141,8 +3249,8 @@ unsafe fn psp_main_inner() {
                 tile_is_far = [false; 256];
                 active_mission_id = m.id;
                 menu.active_mission_id = m.id;
-                map_tag = match m.id { 0 => "A10", 1 => "A30", 3 => "B30", 10 => "BG", 11 => "BC", 12 => "HH", 13 => "CO", 14 => "WZ", 15 => "DM", _ => "MAP" };
-                local_mp_countdown_ticks = if !campaign && !harness_mode { 90 } else { 0 };
+                map_tag = match m.id { 0 => "A10", 1 => "A30", 3 => "B30", 10 => "BG", 11 => "BC", 12 => "HH", 13 => "CO", 14 => "WZ", 15 => "DM", 16 => "SW", 17 => "FF", _ => "MAP" };
+                local_mp_countdown_ticks = if !campaign && !is_ff_launch && !harness_mode { 90 } else { 0 };
                 last_local_cd_sec = 0;
                 trace_step("LOAD_DONE");
                 mission_trace_frames = if TRACE_ENABLED { 3 } else { 0 };
@@ -3242,14 +3350,30 @@ unsafe fn psp_main_inner() {
         };
         let frontend_3d = menu.is_frontend() && ui_assets::is_loaded();
         let is_outdoor = view_cfg.distant_terrain != 0;
-        // Classic PSP / Minecraft distance fog: fog reaches 100% opaque BEFORE far_plane & cull limits
-        // so distant clusters, corridors, props & enemies dissolve seamlessly into atmospheric mist!
-        let sky_abgr = if frontend_3d {
-            0xFF12_0602
+        // Per-map atmospheric fog & sky color grading (0 extra tris / 0 extra draw calls):
+        // - Sidewinder: crisp icy-blue glacier snow mist + winter alpine sky gradient
+        // - Blood Gulch: warm golden canyon desert haze blending smoothly into Halo sky blue
+        // - Damnation / Chill Out / Hang 'Em High: subtle deep violet-teal / purple-indigo depth fog
+        let (sky_abgr, sky_mid_abgr, sky_zenith_abgr) = if frontend_3d {
+            (0xFF12_0602, 0xFF12_0602, 0xFF12_0602)
         } else if is_outdoor {
-            0xFFDC_B686
+            if active_mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+                (0xFFF0_DCC6, 0xFFD8_B494, 0xFFC0_885C)
+            } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+                (0xFFD6_C4A2, 0xFFD2_AC7C, 0xFFC2_864A)
+            } else if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
+                (0xFFD8_C296, 0xFFD2_A46E, 0xFFC2_8648)
+            } else {
+                (0xFFDC_B686, 0xFFD4_A46C, 0xFFC4_8648)
+            }
+        } else if active_mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
+            (0xFF3E_2E1E, 0xFF3E_2E1E, 0xFF3E_2E1E)
+        } else if active_mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID {
+            (0xFF44_2234, 0xFF44_2234, 0xFF44_2234)
+        } else if active_mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
+            (0xFF38_2624, 0xFF38_2624, 0xFF38_2624)
         } else {
-            0xFF28_201A
+            (0xFF28_201A, 0xFF28_201A, 0xFF28_201A)
         };
         if is_outdoor && sky_abgr != last_sky_dome_abgr {
             if ge_in_flight {
@@ -3258,7 +3382,7 @@ unsafe fn psp_main_inner() {
                 draw_fb_parity = !draw_fb_parity;
                 ge_in_flight = false;
             }
-            init_sky_dome(sky_abgr);
+            init_sky_dome(sky_abgr, sky_mid_abgr, sky_zenith_abgr);
             last_sky_dome_abgr = sky_abgr;
         }
         sys::sceGuStart(GuContextType::Call, dl);
@@ -3300,7 +3424,18 @@ unsafe fn psp_main_inner() {
         // Tier 3: Retail Halo CE Pillar of Autumn has ZERO indoor distance fog; Halo (a30) keeps alpine valley
         // horizon mist active (smoothing distant mountain-rise pine trees & cutting GE load) and Silent Cartographer
         // (b30) keeps authentic Halo CE ocean coastal mist active during both cutscene and island gameplay!
-        let disable_cutscene_fog = !is_outdoor || in_space_cutscene || (hs_cam_active && active_mission_id != 1 && active_mission_id != 3);
+        let indoor_depth_fog = !is_outdoor
+            && !in_space_cutscene
+            && !hs_cam_active
+            && matches!(
+                active_mission_id,
+                pack_format::campaign::DAMNATION_MISSION_ID
+                    | pack_format::campaign::CHILL_OUT_MISSION_ID
+                    | pack_format::campaign::HANG_EM_HIGH_MISSION_ID
+            );
+        let disable_cutscene_fog = (!is_outdoor && !indoor_depth_fog)
+            || in_space_cutscene
+            || (hs_cam_active && active_mission_id != 1 && active_mission_id != 3);
         let (mut near_plane, fog_start, fog_end, far_plane) = if in_space_cutscene {
             (2.0f32, 2400.0f32, 2900.0f32, 3000.0f32)
         } else if (hs_cam_active || world.hs_vm.cinematic_active) && is_outdoor && active_mission_id == 3 {
@@ -3332,6 +3467,10 @@ unsafe fn psp_main_inner() {
                     // Blood Gulch PSP optimization: desert canyon haze dissolves distant back-base clutter past 104 wu
                     // while keeping both bases & mid-canyon crisp (and Sniper 5x/10x zooms cleanly through via zoom_mul!).
                     (0.48f32, 46.0f32 * zoom_mul, 104.0f32 * zoom_mul, 112.0f32 * zoom_mul)
+                } else if active_mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+                    // Sidewinder icy snow canyon: crisp snowy blue haze keeps bases & vehicle loop sharp while
+                    // blending distant horseshoe glacier cliffs cleanly into sky!
+                    (0.48f32, 44.0f32 * zoom_mul, 108.0f32 * zoom_mul, 116.0f32 * zoom_mul)
                 } else {
                     let map_far = if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
                         72.0f32
@@ -3343,6 +3482,12 @@ unsafe fn psp_main_inner() {
                     (0.48f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
                 }
             }
+        } else if active_mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
+            (0.32f32, 24.0f32 * zoom_mul, 90.0f32 * zoom_mul, 120.0f32 * zoom_mul)
+        } else if active_mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID {
+            (0.32f32, 20.0f32 * zoom_mul, 78.0f32 * zoom_mul, 120.0f32 * zoom_mul)
+        } else if active_mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
+            (0.32f32, 28.0f32 * zoom_mul, 96.0f32 * zoom_mul, 120.0f32 * zoom_mul)
         } else {
             (0.32f32, 115.0f32 * zoom_mul, 120.0f32 * zoom_mul, 120.0f32 * zoom_mul)
         };
@@ -4046,7 +4191,7 @@ unsafe fn psp_main_inner() {
                         }
                         vis_pairs[j] = key;
                     }
-                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if b30_ext_cin { 16_000 } else if b30_bay_cin { 12_500 } else if hs_cam_active { 14_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 11_500 } else if (active_mission_id == 1 || active_mission_id == 3) && is_outdoor { 11_800 } else if is_outdoor { 16_800 } else { 12_500 };
+                    let bsp_tri_budget: u32 = if in_space_cutscene { 16_000 } else if b30_ext_cin { 16_000 } else if b30_bay_cin { 12_500 } else if hs_cam_active { 14_500 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 11_500 } else if active_mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID { 12_000 } else if (active_mission_id == 1 || active_mission_id == 3) && is_outdoor { 11_800 } else if is_outdoor { 16_800 } else { 12_500 };
                     let vis_clusters = &mut *(&raw mut BSP_VIS_CLUSTERS);
                     let mut keep_vis = 0usize;
                     let mut acc_bsp_tris = 0u32;
@@ -4091,7 +4236,13 @@ unsafe fn psp_main_inner() {
                             }
                         } else if let Some(verts) = cluster_vertices(bytes, cl) {
                             sys::sceGuDisable(GuState::Texture2D);
-                            let clip_pad = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID { 0.65 } else { 1.2 };
+                            let clip_pad = if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                                || active_mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID
+                            {
+                                0.65
+                            } else {
+                                1.2
+                            };
                             if near_clip::aabb_crosses_near(cl.aabb_min, cl.aabb_max, cam_pos, fwd, near_plane + clip_pad) {
                                 triangles_drawn += near_clip::draw_clipped_pack_tris(
                                     verts, cl.center, cl.scale, &frustum.planes, 1.15f32,
@@ -4860,6 +5011,9 @@ unsafe fn psp_main_inner() {
             } else if active_mission_id == 3 {
                 // The Silent Cartographer (`b30`): bright tropical island sun + crisp turquoise sea sky fill
                 ([0.48, -0.42, 0.770], [1.00, 0.96, 0.88], [1.00, 0.98, 0.92], [0.28, 0.34, 0.44], 0.38)
+            } else if active_mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+                // Sidewinder: crisp alpine glacier sun + cool ice-blue snow bounce rim fill
+                ([0.42, -0.46, 0.782], [0.92, 0.96, 1.00], [0.96, 0.98, 1.00], [0.28, 0.36, 0.48], 0.40)
             } else {
                 // Blood Gulch / Battle Creek: clear high canyon daylight
                 ([0.44, -0.48, 0.759], [0.98, 0.94, 0.86], [1.00, 0.97, 0.90], [0.28, 0.32, 0.40], 0.38)
@@ -4933,6 +5087,8 @@ unsafe fn psp_main_inner() {
                     24_000u32
                 } else if active_mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
                     6_800u32
+                } else if active_mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+                    7_000u32
                 } else if active_mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID {
                     7_000u32
                 } else if active_mission_id == 3 && in_cin {
@@ -4992,6 +5148,9 @@ unsafe fn psp_main_inner() {
                 && world.mp_config.mode.is_objective()
             {
                 triangles_drawn += models::draw_mp_objectives_3d(world);
+            }
+            if world.firefight.active {
+                triangles_drawn += models::draw_firefight_barriers_3d(world);
             }
 
             // V4 Outdoor Halo CE Sun Corona & 3-Ghost Lens Flare (1 occlusion raycast, 1 additive 2D GE call!)
@@ -5057,6 +5216,8 @@ unsafe fn psp_main_inner() {
                     &mut texture_changes,
                 ) {
                     triangles_drawn += w_tris;
+                } else if world.mp_objective.is_carrying_ball(world.player_index) {
+                    triangles_drawn += models::draw_fp_ball_viewmodel(world.tick_count, player.melee_cooldown);
                 } else if let Some(carried_ft) = world.mp_objective.is_carrying_flag(world.player_index) {
                     triangles_drawn += models::draw_fp_flag_viewmodel(carried_ft, world.tick_count, player.melee_cooldown);
                 } else if let Some(w_tris) = shared_assets.draw_fp_weapon(&player, &mut texture_changes) {
@@ -5101,7 +5262,9 @@ unsafe fn psp_main_inner() {
                 shield_int: world.player().shield as i32,
             }
         } else {
-            let nav_target = if world.hs_vm.loaded {
+            let nav_target = if world.firefight.active {
+                world.firefight_straggler_target()
+            } else if world.hs_vm.loaded {
                 if world.hs_vm.nav_active { Some(world.hs_vm.nav_pos) } else { None }
             } else if !shared_ptr.is_null() {
                 let sh_bytes = core::slice::from_raw_parts(shared_ptr, shared_len);

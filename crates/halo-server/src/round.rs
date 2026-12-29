@@ -99,6 +99,8 @@ pub struct Round<'a> {
     score_limit: u16,
     max_players: usize,
     bot_backfill: bool,
+    /// Target combatant count when `--seed-bots` is active (`0` = disabled).
+    seed_target: usize,
     player_count: usize,
     active_mask: u8,
     team_mask: u8,
@@ -152,7 +154,7 @@ pub enum Step {
 impl<'a> Round<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        mut duel: Duel<'a>,
+        duel: Duel<'a>,
         nav: &'a [PackNavNode],
         max_players: usize,
         player_count: usize,
@@ -161,10 +163,43 @@ impl<'a> Round<'a> {
         tickets: [Option<LoadTicket>; MAX_PLAYERS],
         nonce: u32,
     ) -> Self {
+        Self::new_seeded(
+            duel,
+            nav,
+            max_players,
+            player_count,
+            team_mask,
+            0,
+            0,
+            bot_backfill,
+            tickets,
+            nonce,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_seeded(
+        mut duel: Duel<'a>,
+        nav: &'a [PackNavNode],
+        max_players: usize,
+        player_count: usize,
+        team_mask: u8,
+        seed_bot_mask: u8,
+        seed_target: usize,
+        bot_backfill: bool,
+        tickets: [Option<LoadTicket>; MAX_PLAYERS],
+        nonce: u32,
+    ) -> Self {
         let starts = duel.dedicated_arena_starts(nonce);
         let active_mask = ((1u16 << player_count) - 1) as u8;
         let mode = duel.world().mp_config.mode;
         let score_limit = duel.world().mp_config.score_limit;
+        let bot_mask = seed_bot_mask & active_mask;
+        for s in 0..player_count {
+            if (bot_mask & (1 << s)) != 0 {
+                duel.set_seat_bot(s, true);
+            }
+        }
         Self {
             duel,
             nav,
@@ -172,10 +207,11 @@ impl<'a> Round<'a> {
             score_limit,
             max_players: max_players.clamp(2, MAX_PLAYERS),
             bot_backfill,
+            seed_target,
             player_count,
             active_mask,
             team_mask,
-            bot_mask: 0,
+            bot_mask,
             bot_nav_cache: [-1; MAX_PLAYERS],
             tickets,
             inputs: Default::default(),
@@ -335,7 +371,7 @@ impl<'a> Round<'a> {
         if self.phase == RoundPhase::Warmup {
             return true;
         }
-        if self.bot_backfill {
+        if self.bot_backfill || self.seed_target > 0 {
             return humans >= 1 && self.active_count() >= 2;
         }
         if self.mode.is_team() {
@@ -373,7 +409,13 @@ impl<'a> Round<'a> {
             return false;
         }
         // Lock out JIP in the final stretch so late joiners never load directly into Game Over.
-        let lock_margin = if self.mode == MpMode::CaptureTheFlag { 1 } else if self.mode.is_koth() { 10 } else { 2 };
+        let lock_margin = if self.mode == MpMode::CaptureTheFlag {
+            1
+        } else if self.mode.is_koth() || self.mode.is_oddball() {
+            10
+        } else {
+            2
+        };
         let lock_at = self.score_limit.saturating_sub(lock_margin);
         if lock_at > 0 {
             let w = self.duel.world();
@@ -384,6 +426,16 @@ impl<'a> Round<'a> {
                 }
             } else if self.mode.is_koth() {
                 if (0..self.player_count).any(|i| w.mp_objective.hill_seconds[i] >= lock_at) {
+                    return false;
+                }
+            } else if self.mode.is_oddball() {
+                if self.mode.is_team() {
+                    if w.mp_objective.ball_team_scores[0] >= lock_at
+                        || w.mp_objective.ball_team_scores[1] >= lock_at
+                    {
+                        return false;
+                    }
+                } else if (0..self.player_count).any(|i| w.mp_objective.ball_seconds[i] >= lock_at) {
                     return false;
                 }
             } else if self.mode.is_team() {
@@ -426,12 +478,14 @@ impl<'a> Round<'a> {
                 self.active_mask &= !(1 << seat);
                 return true;
             }
-            if self.phase == RoundPhase::Live && self.bot_backfill && self.human_count() > 1 {
+            let need_seed_bot = self.seed_target > 0 && self.active_count() <= self.seed_target;
+            let backfill_here = self.bot_backfill || need_seed_bot;
+            if self.phase == RoundPhase::Live && backfill_here && self.human_count() > 1 {
                 self.bot_mask |= 1 << seat;
                 self.bot_nav_cache[seat] = -1;
                 self.duel.set_seat_bot(seat, true);
                 self.emit_event(ARENA_EVENT_LEFT_BOT, seat);
-            } else if self.bot_backfill && self.human_count() == 1 {
+            } else if backfill_here && self.human_count() == 1 {
                 // Only this human was left — everyone left, stop cleanly.
                 self.active_mask &= !(1 << seat);
                 self.bot_mask &= !(1 << seat);
@@ -911,9 +965,31 @@ impl<'a> Round<'a> {
                     continue;
                 }
                 if (self.bot_mask & (1 << i)) != 0 {
-                    inputs[i] =
-                        self.duel
-                            .sample_bot_movement(i, self.nav, &mut self.bot_nav_cache[i], tick);
+                    let mut bm = self.duel.sample_bot_movement(
+                        i,
+                        self.nav,
+                        &mut self.bot_nav_cache[i],
+                        tick,
+                    );
+                    if self.seed_target > 0 {
+                        // Keep seed bots fun & beatable for solo/new players while preserving full
+                        // movement, strafing, and objective play: softer aim snap, gentler burst duty
+                        // cycle, slight aim sway, and half grenade cadence.
+                        bm.yaw = ((bm.yaw as i32 * 65) / 100) as i8;
+                        bm.pitch = ((bm.pitch as i32 * 65) / 100) as i8;
+                        if bm.fire {
+                            if (tick + (i as u32) * 11) % 24 >= 12 {
+                                bm.fire = false;
+                            } else {
+                                let sway = if ((tick / 5 + i as u32) & 1) == 0 { 5i16 } else { -5i16 };
+                                bm.yaw = ((bm.yaw as i16) + sway).clamp(-127, 127) as i8;
+                            }
+                        }
+                        if bm.throw_grenade && ((tick / 30 + i as u32) & 1) != 0 {
+                            bm.throw_grenade = false;
+                        }
+                    }
+                    inputs[i] = bm;
                 } else {
                     let m = self.inputs[i].take(tick);
                     let active = m.forward != 0

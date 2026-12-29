@@ -104,6 +104,13 @@ pub fn cook_shared_pack(
     cook_shared_pack_with_extra(map, None, encounters, scripts)
 }
 
+/// Cook a lean standalone Firefight `shared.hpak` from `map`:
+/// ONLY Firefight combat models (FP weapons, Frag Grenade, Chief, Elite, Grunt, Jackal, Spirit Dropship) —
+/// ZERO Marines/soldiers, ZERO Crewmen/Captain, ZERO Pelican/Warthog/Banshee, ZERO campaign encounters/scripts!
+pub fn cook_firefight_shared_pack(map: &HaloMap) -> (Vec<u8>, SharedCookStats) {
+    cook_shared_pack_inner(map, None, None, None, true)
+}
+
 /// Cook `shared.hpak` from `map`, optionally extracting cross-map retail models (e.g. Xbox `a30.map`
 /// Banshee when cooking `bloodgulch.map`) from `extra_map`.
 pub fn cook_shared_pack_with_extra(
@@ -112,7 +119,27 @@ pub fn cook_shared_pack_with_extra(
     encounters: Option<&ScenarioEncounters>,
     scripts: Option<&ScenarioScripts>,
 ) -> (Vec<u8>, SharedCookStats) {
-    let specs: &[(ModelId, &str, bool, i16)] = &[
+    cook_shared_pack_inner(map, extra_map, encounters, scripts, false)
+}
+
+fn cook_shared_pack_inner(
+    map: &HaloMap,
+    extra_map: Option<&HaloMap>,
+    encounters: Option<&ScenarioEncounters>,
+    scripts: Option<&ScenarioScripts>,
+    firefight_only: bool,
+) -> (Vec<u8>, SharedCookStats) {
+    let ff_specs: &[(ModelId, &str, bool, i16)] = &[
+        (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true, 0),
+        (ModelId::PistolFp, "weapons\\pistol\\fp\\fp", true, 0),
+        (ModelId::FragGrenade, "weapons\\frag grenade\\frag grenade", false, 0),
+        (ModelId::Elite, "characters\\elite\\elite", false, 0),
+        (ModelId::Grunt, "characters\\grunt\\grunt", false, 0),
+        (ModelId::Jackal, "characters\\jackal\\jackal", false, 0),
+        (ModelId::Cyborg, "characters\\cyborg\\cyborg", false, 0),
+        (ModelId::CovenantDropship, "vehicles\\c_dropship\\c_dropship", false, 0),
+    ];
+    let full_specs: &[(ModelId, &str, bool, i16)] = &[
         (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true, 0),
         (ModelId::PistolFp, "weapons\\pistol\\fp\\fp", true, 0),
         (ModelId::FragGrenade, "weapons\\frag grenade\\frag grenade", false, 0),
@@ -134,7 +161,10 @@ pub fn cook_shared_pack_with_extra(
         (ModelId::SergeantJohnson, "characters\\marine_armored\\marine_armored", false, 100),
         // M808B Scorpion Main Battle Tank (`scorpion_mp` in MP maps, fallback `scorpion` in campaign maps)
         (ModelId::Scorpion, "vehicles\\scorpion\\scorpion_mp\\scorpion_mp", false, 0),
+        // Oddball Skull 3P/floor objective model (`weapons\ball\ball`)
+        (ModelId::Oddball, "weapons\\ball\\ball", false, 0),
     ];
+    let specs = if firefight_only { ff_specs } else { full_specs };
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();
     for &(id, path, is_fp_weapon, variant_num) in specs {

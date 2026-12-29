@@ -7,6 +7,7 @@ pub mod audio;
 pub mod checkpoint;
 pub mod collision;
 pub mod controls;
+pub mod firefight;
 pub mod fp_weapon;
 pub mod groups;
 pub mod hs_vm;
@@ -743,8 +744,8 @@ impl Biped {
         self.sleeping = false;
     }
 
-    pub fn current_weapon_spec(&self) -> &'static WeaponSpec {
-        match self.weapons[self.active_weapon as usize].kind {
+    pub fn weapon_spec_for(kind: WeaponKind) -> &'static WeaponSpec {
+        match kind {
             WeaponKind::AssaultRifle => &WEAPON_AR,
             WeaponKind::Pistol => &WEAPON_PISTOL,
             WeaponKind::PlasmaRifle => &WEAPON_PLASMA_RIFLE,
@@ -754,6 +755,10 @@ impl Biped {
             WeaponKind::RocketLauncher => &WEAPON_ROCKET,
             WeaponKind::Shotgun => &WEAPON_SHOTGUN,
         }
+    }
+
+    pub fn current_weapon_spec(&self) -> &'static WeaponSpec {
+        Self::weapon_spec_for(self.weapons[self.active_weapon as usize].kind)
     }
 
     /// True for Covenant aliens (Elites, Grunts, Jackals, Hunters) who bleed iconic Halo CE blueish-purple blood.
@@ -1264,6 +1269,7 @@ pub struct World {
     /// Multiplayer Slayer setup, team scores, winner state & bot respawn timers.
     pub mp_config: pack_format::campaign::MpMatchConfig,
     pub mp_objective: objective::MpObjectiveState,
+    pub firefight: firefight::FirefightState,
     pub mp_scores: [u16; 2],
     pub mp_winner: i8,
     pub mp_pings: [u16; halo_net::play::MAX_PLAYERS],
@@ -1498,6 +1504,7 @@ impl World {
         w.is_warmup = false;
         w.chat_toast_ring = [ChatToast::EMPTY; MAX_CHAT_TOASTS];
         w.chat_toast_count = 0;
+        w.firefight = firefight::FirefightState::EMPTY;
         w.bipeds[0] = Biped::human(spawn_pos, spawn_facing);
     }
 
@@ -1572,6 +1579,7 @@ impl World {
             blood_decal_cursor: 0,
             mp_config: pack_format::campaign::MpMatchConfig::DEFAULT,
             mp_objective: objective::MpObjectiveState::EMPTY,
+            firefight: firefight::FirefightState::EMPTY,
             mp_scores: [0; 2],
             mp_winner: -1,
             mp_pings: [u16::MAX; halo_net::play::MAX_PLAYERS],
@@ -1915,8 +1923,12 @@ impl World {
     }
 
     fn reset_mp_hud_and_announce(&mut self) {
-        if self.mp_config.mode == pack_format::campaign::MpMode::CaptureTheFlag {
-            // Retail Halo CE CTF is always Red Team (`0`) vs Blue Team (`1`) — never leak FFA profile color!
+        if matches!(
+            self.mp_config.mode,
+            pack_format::campaign::MpMode::CaptureTheFlag
+                | pack_format::campaign::MpMode::TeamOddball
+        ) {
+            // Retail Halo CE team objective modes are always Red Team (`0`) vs Blue Team (`1`)
             self.mp_config.team1_color = 0;
             self.mp_config.team2_color = 1;
         }
@@ -1943,12 +1955,14 @@ impl World {
             pack_format::campaign::MpMode::CaptureTheFlag => pack_format::SoundId::AnnCtf,
             pack_format::campaign::MpMode::KingOfTheHill
             | pack_format::campaign::MpMode::CrazyKing => pack_format::SoundId::AnnKoth,
+            pack_format::campaign::MpMode::Oddball => pack_format::SoundId::AnnOddball,
+            pack_format::campaign::MpMode::TeamOddball => pack_format::SoundId::AnnTeamOddball,
             pack_format::campaign::MpMode::SlayerFfa => pack_format::SoundId::AnnSlayer,
         };
         self.queue_announcer(start_voice);
     }
 
-    /// Queue Halo CE's opening match voiceover ("Slayer" / "Team Slayer" / "CTF" / "King of the Hill") for online MP rounds.
+    /// Queue Halo CE's opening match voiceover ("Slayer" / "Team Slayer" / "CTF" / "King of the Hill" / "Oddball") for online MP rounds.
     pub fn announce_mp_match_start(&mut self) {
         self.mp_multikill_count = 0;
         self.mp_multikill_timer = 0;
@@ -1962,6 +1976,8 @@ impl World {
             pack_format::campaign::MpMode::CaptureTheFlag => pack_format::SoundId::AnnCtf,
             pack_format::campaign::MpMode::KingOfTheHill
             | pack_format::campaign::MpMode::CrazyKing => pack_format::SoundId::AnnKoth,
+            pack_format::campaign::MpMode::Oddball => pack_format::SoundId::AnnOddball,
+            pack_format::campaign::MpMode::TeamOddball => pack_format::SoundId::AnnTeamOddball,
             pack_format::campaign::MpMode::SlayerFfa => pack_format::SoundId::AnnSlayer,
         };
         self.queue_announcer(start_voice);
@@ -2181,16 +2197,24 @@ impl World {
                     self.bipeds[killer_idx].weapon_kills[kill_cause as usize] =
                         self.bipeds[killer_idx].weapon_kills[kill_cause as usize].saturating_add(1);
                 }
-                let is_first_strike = is_mp && !self.mp_first_strike_awarded;
+                let is_first_strike = (is_mp || self.firefight.active) && !self.mp_first_strike_awarded;
                 if is_first_strike {
                     self.mp_first_strike_awarded = true;
+                }
+                if self.firefight.active && self.bipeds[victim_idx].team == TEAM_COVENANT {
+                    self.on_firefight_enemy_killed(
+                        victim_idx,
+                        (kill_flags & halo_net::play::KILL_FLAG_HEADSHOT) != 0,
+                    );
                 }
                 if killer_idx == self.player_index {
                     self.mp_kills = self.mp_kills.saturating_add(1);
                     if is_mp {
                         self.mp_you_killed_name_id = self.bipeds[victim_idx].name_id;
                         self.mp_you_killed_ticks = 95;
-                        // 5 new Halo skill medals (First Strike, Headshot, Sticky, Backsmack, Splatter)!
+                    }
+                    if is_mp || (self.firefight.active && self.bipeds[victim_idx].team == TEAM_COVENANT) {
+                        // 5 Halo skill medals (First Strike, Headshot, Sticky, Backsmack, Splatter)!
                         if is_first_strike {
                             self.award_skill_medal(MEDAL_FIRST_STRIKE);
                         }
@@ -2987,7 +3011,13 @@ impl World {
             if !is_mp && ak != ai::ACTOR_SPARTAN_BOT && b_team == TEAM_COVENANT {
                 self.spawn_enemy_weapon_drop(pos, ak, wk);
             }
-            if !is_mp && ak != ai::ACTOR_SPARTAN_BOT && !self.audio_queue.dialog_combat_played && b_team == TEAM_COVENANT {
+            if !is_mp
+                && !self.firefight.active
+                && !pack_format::campaign::MpMatchConfig::is_firefight_mission(self.script_vm.mission_id)
+                && ak != ai::ACTOR_SPARTAN_BOT
+                && !self.audio_queue.dialog_combat_played
+                && b_team == TEAM_COVENANT
+            {
                 self.audio_queue.dialog_combat_played = true;
                 self.audio_queue.script_sound_impulse_start(pack_format::SoundId::DialogCombat, None, 0.9);
             }
@@ -3033,7 +3063,10 @@ impl World {
         let col = col_in.with_broken_glass(&bg_copy[..bg_cnt]);
         self.audio_queue.clear_tick();
         self.step_announcer_and_mp_hud();
-        if !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) && !self.hs_vm.loaded {
+        if pack_format::campaign::MpMatchConfig::is_campaign_mission(self.script_vm.mission_id)
+            && !self.firefight.active
+            && !self.hs_vm.loaded
+        {
             if self.tick_count == 1 && !self.audio_queue.music_playing {
                 self.audio_queue.script_sound_looping_start(pack_format::SoundId::MusicLoop, 0.55);
             }
@@ -3067,11 +3100,38 @@ impl World {
             self.death_cam_yaw += 0.022; // smooth 3rd-person orbit over ~3.07s
             self.respawn_timer = 92u16.saturating_sub(self.death_cam_ticks);
             let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
-            if is_mp && matches!(self.respawn_timer, 90 | 60 | 30) {
+            if (is_mp || self.firefight.active) && matches!(self.respawn_timer, 90 | 60 | 30) {
                 self.audio_queue.push_2d(pack_format::SoundId::RespawnCountdown, 0.92);
             }
             if self.death_cam_ticks >= 92 {
-                if !is_mp {
+                if self.firefight.active {
+                    self.mp_life_streak = 0;
+                    if self.firefight.bonus_round {
+                        // ODST / Reach Bonus Round: deaths never deduct a life!
+                        self.audio_queue.push_2d(pack_format::SoundId::PlayerRespawn, 0.92);
+                    } else if self.firefight.lives > 0 {
+                        self.firefight.lives -= 1;
+                        if self.firefight.lives == 0 {
+                            self.firefight.trigger_banner(firefight::FF_BANNER_LAST_LIFE, 120);
+                        }
+                        self.audio_queue.push_2d(pack_format::SoundId::PlayerRespawn, 0.92);
+                    } else {
+                        self.firefight.game_over = true;
+                        self.firefight.trigger_banner(firefight::FF_BANNER_GAME_OVER, 300);
+                        self.queue_announcer(pack_format::SoundId::AnnGameOver);
+                        self.death_cam_ticks = 92;
+                        self.respawn_timer = 0;
+                        self.integrate_world(
+                            col,
+                            Some(ControlValues::default()),
+                            [false; halo_net::play::MAX_PLAYERS],
+                            None,
+                            multiplayer::BulletTargets::default(),
+                        );
+                        self.step_firefight(col);
+                        return;
+                    }
+                } else if !is_mp {
                     self.pending_death_revert = true;
                 } else {
                     self.audio_queue.push_2d(pack_format::SoundId::PlayerRespawn, 0.92);
@@ -3090,9 +3150,17 @@ impl World {
                 b.shield = b.max_shield.max(75.0);
                 b.shield_delay_ticks = 0;
                 b.recent_damage_ticks = 0;
-                b.grenades = 4;
-                b.weapons[0].mag_ammo = 60;
-                b.weapons[1].mag_ammo = 12;
+                b.grenades = 2;
+                b.plasma_grenades = b.plasma_grenades.max(2);
+                let m0 = Biped::weapon_spec_for(b.weapons[0].kind).mag_size;
+                let m1 = Biped::weapon_spec_for(b.weapons[1].kind).mag_size;
+                b.weapons[0].mag_ammo = m0;
+                b.weapons[1].mag_ammo = m1;
+                if self.firefight.active {
+                    // ODST / Reach Firefight respawn: ensure player never respawns with 0 reserve ammo
+                    b.weapons[0].reserve_ammo = b.weapons[0].reserve_ammo.max(m0.saturating_mul(2));
+                    b.weapons[1].reserve_ammo = b.weapons[1].reserve_ammo.max(m1.saturating_mul(2));
+                }
                 b.reload_timer = 0;
                 b.shotgun_reload_stage = 0;
                 b.shotgun_reload_was_empty = false;
@@ -3116,11 +3184,11 @@ impl World {
                 cv.melee || cv.crouch,
             );
             let unarmed = self.fp_weapon.unarmed;
-            let carrying_flag_before = self.mp_objective.is_carrying_flag(pi).is_some();
+            let carrying_flag_before = self.mp_objective.is_carrying_objective_weapon(pi);
             if carrying_flag_before && cv.change_weapon {
                 self.drop_carried_flag(pi, Some(col));
             }
-            let carrying_flag = self.mp_objective.is_carrying_flag(pi).is_some();
+            let carrying_flag = self.mp_objective.is_carrying_objective_weapon(pi);
             let b = &mut self.bipeds[pi];
             if unarmed || carrying_flag {
                 b.scoped = false;
@@ -3182,7 +3250,7 @@ impl World {
             if self.seat_allows_handheld_weapons(pi) {
                 // Warthog passengers and Scorpion tread riders can aim, scope, shoot, and throw grenades!
                 let unarmed = self.fp_weapon.unarmed;
-                let carrying_flag = self.mp_objective.is_carrying_flag(pi).is_some();
+                let carrying_flag = self.mp_objective.is_carrying_objective_weapon(pi);
                 {
                     let b = &mut self.bipeds[pi];
                     b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
@@ -3227,6 +3295,9 @@ impl World {
         }
 
         self.integrate_world(col, Some(cv), [false; halo_net::play::MAX_PLAYERS], None, multiplayer::BulletTargets::default());
+        if self.firefight.active {
+            self.step_firefight(col);
+        }
     }
 
     fn player_sound(&mut self, pi: usize, id: pack_format::SoundId, volume: f32) {
@@ -3408,10 +3479,12 @@ impl World {
             //   attenuates linearly `1.0 -> 0.0`. Beyond `eff_autoaim_range`, magnetism is `0.0`!
             let eff_rrr = spec.red_reticle_range_wu(b.zoom_level);
             let eff_autoaim_range = spec.effective_autoaim_range_wu(b.zoom_level);
-            let min_cos = 1.0 - 0.5 * eff_angle * eff_angle;
+            let reticle_angle = if max_angle > 0.0 { eff_angle } else { 0.038 };
+            let min_cos = 1.0 - 0.5 * reticle_angle * reticle_angle;
             // (target_idx, target_dir, dot, dist_attenuation)
             let mut best_target: Option<(usize, [f32; 3], f32, f32)> = None;
-            if max_angle > 0.0 && eff_autoaim_range > 0.1 {
+            let scan_range = eff_autoaim_range.max(eff_rrr);
+            if scan_range > 0.1 {
                 for (ti, tb) in self.bipeds.iter().enumerate() {
                     if ti == pi || !tb.active || tb.health <= 0.0 || tb.team == player_team || tb.active_camo_ticks > 0 {
                         continue;
@@ -3432,7 +3505,7 @@ impl World {
                         let dy = tcenter[1] - eye[1];
                         let dz = tcenter[2] - eye[2];
                         let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                        if dist < 0.1 || dist >= eff_autoaim_range {
+                        if dist < 0.1 || dist >= scan_range {
                             continue;
                         }
                         let dir = [dx / dist, dy / dist, dz / dist];
@@ -3440,8 +3513,10 @@ impl World {
                         if d >= min_cos {
                             let dist_atten = if dist <= eff_rrr {
                                 1.0
+                            } else if eff_autoaim_range > eff_rrr + 0.01 {
+                                ((eff_autoaim_range - dist) / (eff_autoaim_range - eff_rrr)).clamp(0.0, 1.0)
                             } else {
-                                ((eff_autoaim_range - dist) / (eff_autoaim_range - eff_rrr).max(0.01)).clamp(0.0, 1.0)
+                                0.0
                             };
                             let better = match best_target {
                                 None => true,
@@ -3463,7 +3538,7 @@ impl World {
                 if dist_atten >= 1.0 - 1e-4 {
                     result.assisted = true;
                 }
-                if spec.bend_magnetism {
+                if spec.bend_magnetism && max_angle > 0.0 {
                     if dist_atten >= 1.0 - 1e-4 {
                         // Full Red Reticle Range magnetism snaps cleanly inside weapon cone
                         aim_dir = target_dir;
@@ -3475,6 +3550,53 @@ impl World {
                         let bz = aim_dir[2] + (target_dir[2] - aim_dir[2]) * blend;
                         let bl = sqrtf_approx(bx * bx + by * by + bz * bz).max(1e-5);
                         aim_dir = [bx / bl, by / bl, bz / bl];
+                    }
+                }
+            }
+            // Classic Halo CE Red Reticle on occupied enemy vehicles (Warthog/Ghost/Scorpion/Banshee)
+            // within weapon Red Reticle Range (0 FPS cost — pure visual reticle cue, zero bullet bending).
+            if !result.assisted && eff_rrr > 0.1 {
+                for v in &self.vehicles {
+                    if !v.active || v.health <= 0.0 {
+                        continue;
+                    }
+                    let has_enemy = v.seats.iter().any(|&si| {
+                        si >= 0 && (si as usize) < MAX_BIPEDS && {
+                            let occ = &self.bipeds[si as usize];
+                            occ.active && occ.health > 0.0 && occ.team != player_team
+                        }
+                    });
+                    if !has_enemy {
+                        continue;
+                    }
+                    let veh_r = match v.kind {
+                        vehicle::VehicleKind::Scorpion => 2.15f32,
+                        vehicle::VehicleKind::Warthog => 1.55f32,
+                        vehicle::VehicleKind::Banshee => 1.45f32,
+                        vehicle::VehicleKind::Ghost => 1.25f32,
+                        _ => 1.80f32,
+                    };
+                    let vcenter = [v.pos[0], v.pos[1], v.pos[2] + 0.65];
+                    let dx = vcenter[0] - eye[0];
+                    let dy = vcenter[1] - eye[1];
+                    let dz = vcenter[2] - eye[2];
+                    let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                    if dist < 0.5 || dist > eff_rrr {
+                        continue;
+                    }
+                    let dir = [dx / dist, dy / dist, dz / dist];
+                    let proj = dx * aim_dir[0] + dy * aim_dir[1] + dz * aim_dir[2];
+                    if proj <= 0.0 {
+                        continue;
+                    }
+                    let px = dx - aim_dir[0] * proj;
+                    let py = dy - aim_dir[1] * proj;
+                    let pz = dz - aim_dir[2] * proj;
+                    if px * px + py * py + pz * pz <= veh_r * veh_r
+                        && !self.raycast_all_blocked(eye, dir, (dist - veh_r).max(0.05), col)
+                    {
+                        result.assisted = true;
+                        break;
                     }
                 }
             }
@@ -4371,7 +4493,7 @@ impl World {
         if !self.bipeds[pi].active
             || self.bipeds[pi].health <= 0.0
             || self.biped_vehicle(pi).is_some()
-            || self.mp_objective.is_carrying_flag(pi).is_none()
+            || !self.mp_objective.is_carrying_objective_weapon(pi)
         {
             self.bipeds[pi].melee_hit_delay = 0;
             return false;
@@ -4390,21 +4512,26 @@ impl World {
     fn player_melee(&mut self, pi: usize, eye: [f32; 3], aim_dir: [f32; 3], col: CollisionWorld<'_>) -> bool {
         let local = pi == self.player_index;
         if self.bipeds[pi].melee_cooldown == 0 && (!local || !self.fp_weapon.unarmed) {
-            let carrying_flag = self.mp_objective.is_carrying_flag(pi).is_some();
+            let carrying_ball = self.mp_objective.is_carrying_ball(pi);
+            let carrying_obj = carrying_ball || self.mp_objective.is_carrying_flag(pi).is_some();
             self.bipeds[pi].reload_timer = 0;
             self.bipeds[pi].shotgun_reload_stage = 0;
             self.bipeds[pi].shotgun_reload_was_empty = false;
             self.bipeds[pi].zoom_level = 0;
             self.bipeds[pi].scoped = false;
 
-            if carrying_flag {
-                // Retail Halo CE (`weapons\flag\fp\fp.antr` + `bipeds.c:4365-4386`):
-                // 40-frame FP swing, 30-tick cooldown (1.00s), `flag_melee.snd!` on frame 0,
-                // and `unit_cause_player_melee_damage` at `key_frame_index = 6` (0.20s).
+            if carrying_obj {
+                // Retail Halo CE (`weapons\flag\fp\fp.antr` / `weapons\ball\fp\fp.antr` + `bipeds.c:4365-4386`):
+                // 30-tick cooldown (1.00s), `flag_melee.snd!` on frame 0,
+                // and `unit_cause_player_melee_damage` (80.0 dmg) at `key_frame_index = 6` (0.20s).
                 self.bipeds[pi].melee_cooldown = FLAG_MELEE_COOLDOWN_TICKS;
                 self.bipeds[pi].melee_hit_delay = FLAG_MELEE_HIT_DELAY_TICKS;
                 if local {
-                    self.fp_weapon.on_flag_melee();
+                    if carrying_ball {
+                        self.fp_weapon.on_ball_melee();
+                    } else {
+                        self.fp_weapon.on_flag_melee();
+                    }
                     self.audio_queue.push_2d(pack_format::SoundId::FlagMelee, 0.92);
                 } else {
                     self.audio_queue.push_3d(pack_format::SoundId::FlagMelee, eye, 0.92);
@@ -4485,6 +4612,9 @@ impl World {
             if b.throw_anim_ticks > 0 {
                 b.throw_anim_ticks -= 1;
             }
+            if !b.is_player && b.reload_timer > 0 {
+                b.reload_timer -= 1;
+            }
             if b.health <= 0.0 {
                 let want_dead_clip = if b.death_flying {
                     pack_format::ANIM_CLIP_AIRBORNE_DEAD
@@ -4506,10 +4636,11 @@ impl World {
                 }
             } else {
                 let spd_sq = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
-                let desired_clip = if b.fire_anim_ticks > 0 {
-                    pack_format::ANIM_CLIP_FIRE
-                } else if spd_sq > 0.16 && b.on_ground {
+                // Keep legs animating (`ANIM_CLIP_WALK`) when moving AND shooting so Spartans never ice-skate in gunfights!
+                let desired_clip = if spd_sq > 0.16 && b.on_ground {
                     pack_format::ANIM_CLIP_WALK
+                } else if b.fire_anim_ticks > 0 {
+                    pack_format::ANIM_CLIP_FIRE
                 } else {
                     pack_format::ANIM_CLIP_IDLE
                 };
@@ -6468,12 +6599,38 @@ impl World {
             ([-0.11, 5.95, 1.20], 0.000, 5),
             ([1.12, 7.45, 3.40], 0.095, 0),
         ];
+        // Retail Sidewinder: Red Base West [-32.04, -42.07, -3.70], Blue Base East [30.35, -46.11, -3.70].
+        const SW_RED: [([f32; 3], f32, u8); 10] = [
+            ([-31.72, -33.12, 0.56], 1.527, 0),
+            ([-31.26, -38.97, -3.84], 1.610, 1),
+            ([-32.85, -38.80, -3.84], 1.606, 0),
+            ([-31.02, -33.03, -3.84], 1.751, 4),
+            ([-26.80, -35.04, -3.84], 0.735, 2),
+            ([-36.03, -31.45, -3.84], 1.493, 1),
+            ([-29.85, -28.04, -3.84], 0.707, 5),
+            ([-34.00, -28.26, -3.83], 1.629, 7),
+            ([-11.78, -30.97, -3.84], -1.609, 0),
+            ([-52.88, 25.30, 0.16], -0.476, 4),
+        ];
+        const SW_BLUE: [([f32; 3], f32, u8); 10] = [
+            ([30.24, -36.76, 0.56], 1.563, 0),
+            ([31.04, -42.95, -3.84], 1.544, 1),
+            ([29.64, -42.97, -3.84], 1.643, 0),
+            ([31.62, -36.93, -3.84], 1.635, 4),
+            ([33.88, -34.44, -3.84], 1.035, 2),
+            ([26.76, -33.40, -3.84], 2.145, 1),
+            ([30.82, -32.45, -3.82], 1.436, 5),
+            ([27.60, -32.16, -3.78], 1.867, 7),
+            ([11.05, -33.31, -3.84], 3.101, 0),
+            ([52.59, 25.33, 0.16], -2.717, 4),
+        ];
         match mission_id {
             pack_format::campaign::BLOOD_GULCH_MISSION_ID => (&BG_RED, &BG_BLUE),
             pack_format::campaign::BATTLE_CREEK_MISSION_ID => (&BC_RED, &BC_BLUE),
             pack_format::campaign::HANG_EM_HIGH_MISSION_ID => (&HH_RED, &HH_BLUE),
             pack_format::campaign::CHILL_OUT_MISSION_ID => (&CO_RED, &CO_BLUE),
             pack_format::campaign::WIZARD_MISSION_ID => (&WZ_RED, &WZ_BLUE),
+            pack_format::campaign::SIDEWINDER_MISSION_ID => (&SW_RED, &SW_BLUE),
             _ => (&DM_RED, &DM_BLUE),
         }
     }
@@ -6506,6 +6663,8 @@ impl World {
         self.fp_weapon.unarmed = false;
 
         let is_bg = mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+        let is_sw = mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID;
+        let is_big_veh = is_bg || is_sw;
         let (red_pool, blue_pool) = Self::mp_map_spawn_pools(mission_id);
         let cfg = self.mp_config;
         let is_ffa = !cfg.mode.is_team();
@@ -6589,7 +6748,7 @@ impl World {
             p.selected_grenade = 0;
             p.active_weapon = 0;
             p.weapons[0] = WeaponSlot { kind: WeaponKind::AssaultRifle, mag_ammo: 60, reserve_ammo: 540 };
-            p.weapons[1] = if is_bg {
+            p.weapons[1] = if is_big_veh {
                 WeaponSlot { kind: WeaponKind::SniperRifle, mag_ammo: 4, reserve_ammo: 20 }
             } else {
                 WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 }
@@ -6600,8 +6759,8 @@ impl World {
         self.spawn_pos = p_pos;
         self.spawn_facing = p_yaw;
         self.configure_mp_teleporters(mission_id);
-        if is_bg {
-            self.spawn_bloodgulch_mp_vehicles();
+        if is_big_veh {
+            self.spawn_mp_vehicles_for_map(mission_id);
         }
 
         let mut count = 0usize;
@@ -6831,6 +6990,37 @@ impl World {
                 to_yaw: 1.529,
             };
             self.teleporter_count = 2;
+        } else if mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+            // Exact retail `sidewinder.map` `scnr.netgame_flags` (2 one-way base exits + 2 north cross-canyon pads!)
+            self.teleporters[0] = Teleporter {
+                active: true,
+                from_pos: [-33.95, -34.22, 0.56],
+                from_yaw: 1.571,
+                to_pos: [-51.47, 24.37, 0.12],
+                to_yaw: 1.140,
+            };
+            self.teleporters[1] = Teleporter {
+                active: true,
+                from_pos: [-41.22, 46.38, 0.16],
+                from_yaw: -1.180,
+                to_pos: [41.05, 46.27, 0.16],
+                to_yaw: -1.180,
+            };
+            self.teleporters[2] = Teleporter {
+                active: true,
+                from_pos: [41.04, 46.25, 0.16],
+                from_yaw: -2.090,
+                to_pos: [-41.22, 46.38, 0.16],
+                to_yaw: -2.090,
+            };
+            self.teleporters[3] = Teleporter {
+                active: true,
+                from_pos: [32.22, -38.21, 0.56],
+                from_yaw: 1.571,
+                to_pos: [51.12, 24.58, 0.12],
+                to_yaw: 2.020,
+            };
+            self.teleporter_count = 4;
         }
     }
 
@@ -6847,6 +7037,11 @@ impl World {
     /// Damnation Multiplayer Slayer vs. Spartan Combat Bots (`damnation.map`, mission_id == 15).
     pub fn spawn_damnation_bots(&mut self) -> usize {
         self.place_mp_match_spawns(pack_format::campaign::DAMNATION_MISSION_ID)
+    }
+
+    /// Sidewinder Multiplayer Slayer vs. Spartan Combat Bots (`sidewinder.map`, mission_id == 16).
+    pub fn spawn_sidewinder_bots(&mut self) -> usize {
+        self.place_mp_match_spawns(pack_format::campaign::SIDEWINDER_MISSION_ID)
     }
 
     /// Halo 2-style reticle hover player-name tracker:
@@ -7231,7 +7426,8 @@ impl World {
         let is_co = mid == pack_format::campaign::CHILL_OUT_MISSION_ID;
         let is_wz = mid == pack_format::campaign::WIZARD_MISSION_ID;
         let is_dm = mid == pack_format::campaign::DAMNATION_MISSION_ID;
-        if !is_bg && !is_bc && !is_hh && !is_co && !is_wz && !is_dm {
+        let is_sw = mid == pack_format::campaign::SIDEWINDER_MISSION_ID;
+        if !is_bg && !is_bc && !is_hh && !is_co && !is_wz && !is_dm && !is_sw {
             return;
         }
         for p in &mut self.projectiles {
@@ -7314,6 +7510,8 @@ impl World {
             let _ = self.spawn_chillout_bots();
         } else if is_wz {
             let _ = self.spawn_wizard_bots();
+        } else if is_sw {
+            let _ = self.spawn_sidewinder_bots();
         } else {
             let _ = self.spawn_damnation_bots();
         }
@@ -7335,7 +7533,8 @@ impl World {
         let is_co = mid == pack_format::campaign::CHILL_OUT_MISSION_ID;
         let is_wz = mid == pack_format::campaign::WIZARD_MISSION_ID;
         let is_dm = mid == pack_format::campaign::DAMNATION_MISSION_ID;
-        if !is_bg && !is_bc && !is_hh && !is_co && !is_wz && !is_dm {
+        let is_sw = mid == pack_format::campaign::SIDEWINDER_MISSION_ID;
+        if !is_bg && !is_bc && !is_hh && !is_co && !is_wz && !is_dm && !is_sw {
             return;
         }
         if self.mp_winner >= 0 {

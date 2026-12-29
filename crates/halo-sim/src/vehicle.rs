@@ -144,6 +144,19 @@ pub const BLOOD_GULCH_MP_VEHICLES: [(VehicleKind, [f32; 3], f32); 8] = [
     (VehicleKind::Banshee, [26.99, -86.83, 0.55], -0.78),
 ];
 
+/// Retail Sidewinder MP vehicle placements: exact 8 retail Xbox `sidewinder.map` `scnr.vehicles`
+/// placements (2 Warthogs + 4 Ghosts + 2 Scorpions on Red & Blue base snow aprons).
+pub const SIDEWINDER_MP_VEHICLES: [(VehicleKind, [f32; 3], f32); 8] = [
+    (VehicleKind::Warthog, [30.10, -30.77, -3.69], 1.529),
+    (VehicleKind::Warthog, [-31.89, -26.67, -3.84], 1.578),
+    (VehicleKind::Ghost, [23.35, -30.70, -3.72], 1.440),
+    (VehicleKind::Ghost, [36.82, -30.71, -3.80], 1.520),
+    (VehicleKind::Ghost, [-38.32, -25.89, -3.58], 1.633),
+    (VehicleKind::Ghost, [-25.50, -26.16, -3.84], 1.357),
+    (VehicleKind::Scorpion, [-31.96, -20.58, -3.83], 1.628),
+    (VehicleKind::Scorpion, [30.46, -24.41, -3.44], 1.582),
+];
+
 /// Retail Xbox `bloodgulch.map` `warthog.phys` + OpenCE `physics.c` constants (30 Hz tick units),
 /// tuned for planted, weighty off-road driving (heavy suspension bounce + slight rear tail-slide
 /// without erratic tumbling or sky launches).
@@ -511,11 +524,30 @@ impl World {
         Err(crate::PoolFull)
     }
 
-    /// Spawn Blood Gulch's authoritative 2 Warthogs + 2 Ghosts into slots `0..4` for MP arena.
+    /// Spawn Blood Gulch's authoritative 8 retail vehicles into slots `0..8` for MP arena.
     pub fn spawn_bloodgulch_mp_vehicles(&mut self) {
         self.vehicles = [Vehicle::EMPTY; MAX_VEHICLES];
         for (kind, pos, yaw) in BLOOD_GULCH_MP_VEHICLES {
             let _ = self.spawn_vehicle(kind, pos, yaw);
+        }
+    }
+
+    /// Spawn Sidewinder's authoritative 8 retail vehicles (2 Warthogs, 4 Ghosts, 2 Scorpions).
+    pub fn spawn_sidewinder_mp_vehicles(&mut self) {
+        self.vehicles = [Vehicle::EMPTY; MAX_VEHICLES];
+        for (kind, pos, yaw) in SIDEWINDER_MP_VEHICLES {
+            let _ = self.spawn_vehicle(kind, pos, yaw);
+        }
+    }
+
+    /// Spawn retail MP vehicles for any vehicle-enabled MP map (`Blood Gulch` / `Sidewinder`).
+    pub fn spawn_mp_vehicles_for_map(&mut self, mission_id: u8) {
+        if mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
+            self.spawn_bloodgulch_mp_vehicles();
+        } else if mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+            self.spawn_sidewinder_mp_vehicles();
+        } else {
+            self.vehicles = [Vehicle::EMPTY; MAX_VEHICLES];
         }
     }
 
@@ -1003,7 +1035,7 @@ impl World {
         }
         if let Some((vi, _)) = best {
             let max_s = self.vehicles[vi].max_seats();
-            let carrying_flag = self.mp_objective.is_carrying_flag(bi).is_some();
+            let carrying_flag = self.mp_objective.is_carrying_objective_weapon(bi);
             let pref: [usize; 3] = if self.vehicles[vi].kind == VehicleKind::Warthog {
                 let v = self.vehicles[vi];
                 let (sy, cy) = sim_sin_cos(v.yaw);
@@ -1212,7 +1244,12 @@ impl World {
             // - Never during the opening 6 seconds (`tick_count >= 180`) so players get first pick.
             // - 20-second cooldown (`ai_board_cd == 0`) after any AI driver exits.
             // - Global cap of AT MOST 1 AI-driven Warthog on the entire map, rolled every 5s at 20% chance!
-            if is_mp && self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+            if is_mp
+                && matches!(
+                    self.script_vm.mission_id,
+                    pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                        | pack_format::campaign::SIDEWINDER_MISSION_ID
+                )
                 && self.tick_count >= 180
                 && self.vehicles[vi].ai_board_cd == 0
                 && self.vehicles[vi].seats[0] < 0
@@ -2029,6 +2066,8 @@ impl World {
             };
             let goal = if self.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID {
                 [goal[0].clamp(36.0, 106.0), goal[1].clamp(-164.0, -74.0), goal[2]]
+            } else if self.script_vm.mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+                [goal[0].clamp(-46.0, 46.0), goal[1].clamp(-34.0, 56.0), goal[2]]
             } else {
                 goal
             };
@@ -2037,6 +2076,10 @@ impl World {
                 && (v.pos[0] < 36.0 || v.pos[0] > 106.0 || v.pos[1] < -164.0 || v.pos[1] > -74.0)
             {
                 want_yaw = lib_atan2(-120.0 - v.pos[1], 68.0 - v.pos[0]);
+            } else if self.script_vm.mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID
+                && (v.pos[0] < -46.0 || v.pos[0] > 46.0 || v.pos[1] < -34.0 || v.pos[1] > 56.0)
+            {
+                want_yaw = lib_atan2(12.0 - v.pos[1], 0.0 - v.pos[0]);
             }
             if !col.tris.is_empty() {
                 let orig = [v.pos[0], v.pos[1], v.pos[2] + 0.55];

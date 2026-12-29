@@ -232,14 +232,22 @@ pub unsafe fn draw_menu(
             draw_text_splash(388.0, 72.0, halo_menu::MAIN_MENU_SPLASH_TEXT, frame_idx);
 
             // Centered translucent Halo cobalt-blue glass menu list directly beneath the logo
-            draw_halo_panel(82, 98, 398, 231);
-            let sy = 105 + (menu.cursor as i16) * 20;
-            draw_selection_bar(88, sy - 2, 392, sy + 17);
+            draw_halo_panel(82, 96, 398, 234);
+            let sy = 102 + (menu.cursor as i16) * 18;
+            draw_selection_bar(88, sy - 2, 392, sy + 15);
 
+            let ff_installed = (menu.installed_missions_mask
+                & (1u32 << pack_format::campaign::FIREFIGHT_HALO_MISSION_ID))
+                != 0;
             let items = [
                 if menu.campaign_locked { "CAMPAIGN (LOCKED)" } else { "CAMPAIGN" },
                 if menu.campaign_locked { "MISSION SELECT (LOCKED)" } else { "MISSION SELECT" },
                 "MULTIPLAYER",
+                if ff_installed {
+                    "FIREFIGHT"
+                } else {
+                    "FIREFIGHT (RUN INSTALLER)"
+                },
                 "SETTINGS",
                 if menu.campaign_locked {
                     "LOAD CHECKPOINT (LOCKED)"
@@ -251,8 +259,9 @@ pub unsafe fn draw_menu(
                 "EXIT",
             ];
             for (i, label) in items.iter().enumerate() {
-                let y = 106 + (i as i16) * 20;
-                let locked_row = menu.campaign_locked && matches!(i, 0 | 1 | 4);
+                let y = 103 + (i as i16) * 18;
+                let locked_row = (menu.campaign_locked && matches!(i, 0 | 1 | 5))
+                    || (i == 3 && !ff_installed);
                 let col = if locked_row {
                     COL_HALO_MUTED
                 } else if i == menu.cursor {
@@ -290,7 +299,7 @@ pub unsafe fn draw_menu(
             let mut row = 0usize;
             let mut highlighted_mid: Option<u8> = None;
             for i in 0..CAMPAIGN_MISSION_COUNT {
-                if pack_format::campaign::MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) || (menu.installed_missions_mask & (1u16 << i)) == 0 {
+                if pack_format::campaign::MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) || (menu.installed_missions_mask & (1u32 << i)) == 0 {
                     continue;
                 }
                 let m = &CAMPAIGN_MISSIONS[i];
@@ -621,14 +630,14 @@ pub unsafe fn draw_menu(
             use pack_format::campaign::{
                 MpMatchConfig, BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID,
                 CHILL_OUT_MISSION_ID, DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID,
-                WIZARD_MISSION_ID,
+                SIDEWINDER_MISSION_ID, WIZARD_MISSION_ID,
             };
             draw_screen_header("LOCAL PRACTICE");
 
-            // Left panel: clean 6-map list + BACK (25px pitch fits all 7 cleanly inside 46..238)
+            // Left panel: clean 7-map list + BACK (22px pitch fits all 8 cleanly inside 46..238)
             draw_halo_panel(16, 46, 222, 238);
-            let sy = 56 + (menu.cursor as i16) * 25;
-            draw_selection_bar(22, sy - 3, 216, sy + 18);
+            let sy = 53 + (menu.cursor as i16) * 22;
+            draw_selection_bar(22, sy - 2, 216, sy + 17);
 
             let items = [
                 "BLOOD GULCH",
@@ -637,10 +646,11 @@ pub unsafe fn draw_menu(
                 "CHILL OUT",
                 "WIZARD",
                 "DAMNATION",
+                "SIDEWINDER",
                 "BACK",
             ];
             for (i, label) in items.iter().enumerate() {
-                let y = 58 + (i as i16) * 25;
+                let y = 55 + (i as i16) * 22;
                 let col = if i == menu.cursor { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
                 draw_text_large(30, y, col, label);
             }
@@ -654,6 +664,7 @@ pub unsafe fn draw_menu(
                 3 => CHILL_OUT_MISSION_ID,
                 4 => WIZARD_MISSION_ID,
                 5 => DAMNATION_MISSION_ID,
+                6 => SIDEWINDER_MISSION_ID,
                 _ if MpMatchConfig::is_mp_mission(menu.pending_mission_id) => {
                     menu.pending_mission_id
                 }
@@ -669,6 +680,7 @@ pub unsafe fn draw_menu(
                 CHILL_OUT_MISSION_ID => "2-8 PLAYERS  |  TELEPORTERS",
                 WIZARD_MISSION_ID => "2-8 PLAYERS  |  4 TELEPORTERS",
                 DAMNATION_MISSION_ID => "4-8 PLAYERS  |  MULTI-TIER",
+                SIDEWINDER_MISSION_ID => "4-16 PLAYERS  |  SNOW VEHICLES",
                 _ => "4-16 PLAYERS  |  MULTI-TIER",
             };
             draw_text_small(242, 214, COL_HALO_MUTED, detail);
@@ -691,7 +703,11 @@ pub unsafe fn draw_menu(
             let _ = write!(hdr, "MAP: {}", pm.title);
             draw_text_small(38, 47, COL_HALO_GOLD, hdr.as_str());
 
-            let is_ctf = cfg.mode == pack_format::campaign::MpMode::CaptureTheFlag;
+            let is_ctf = matches!(
+                cfg.mode,
+                pack_format::campaign::MpMode::CaptureTheFlag
+                    | pack_format::campaign::MpMode::TeamOddball
+            );
             let c1_idx = if is_ctf { 0 } else { (cfg.team1_color as usize) % MP_COLOR_COUNT };
             let c2_idx = if is_ctf { 1 } else { (cfg.team2_color as usize) % MP_COLOR_COUNT };
             let is_ffa = !cfg.mode.is_team();
@@ -814,7 +830,11 @@ pub unsafe fn draw_menu(
         }
         MenuScreen::DifficultySelect => {
             let pm = mission_by_id(menu.pending_mission_id);
-            draw_screen_header("CHOOSE DIFFICULTY");
+            draw_screen_header(if menu.pending_firefight {
+                "FIREFIGHT - HALO (COVENANT)"
+            } else {
+                "CHOOSE DIFFICULTY"
+            });
 
             // Left panel: 4 classic Halo difficulties + BACK
             draw_halo_panel(24, 48, 208, 236);
@@ -857,18 +877,44 @@ pub unsafe fn draw_menu(
             draw_text_small(230, 194, COL_HALO_TEXT, shown_diff.description_line2());
             draw_text_small(230, 210, COL_HALO_TEXT, shown_diff.description_line3());
 
-            draw_text_small(26, 250, COL_HALO_MUTED, "[X] LAUNCH MISSION   [O] BACK");
+            draw_text_small(
+                26,
+                250,
+                COL_HALO_MUTED,
+                if menu.pending_firefight {
+                    "[X] START FIREFIGHT   [O] BACK"
+                } else {
+                    "[X] LAUNCH MISSION   [O] BACK"
+                },
+            );
         }
 
         MenuScreen::PauseMenu => {
+            let is_ff = pack_format::campaign::MpMatchConfig::is_firefight_mission(menu.active_mission_id);
             let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(menu.active_mission_id);
-            draw_screen_header(if is_mp { "MATCH PAUSED" } else { "PAUSED" });
+            draw_screen_header(if is_ff {
+                "FIREFIGHT PAUSED"
+            } else if is_mp {
+                "MATCH PAUSED"
+            } else {
+                "PAUSED"
+            });
 
-            let panel_bottom = if is_mp { 228 } else { 238 };
+            let panel_bottom = if is_ff { 188 } else if is_mp { 228 } else { 238 };
             draw_halo_panel(86, 46, 394, panel_bottom);
             let m = mission_by_id(menu.active_mission_id);
             let mut mline = StackBuf::<48>::new();
-            if is_mp {
+            if is_ff {
+                let _ = write!(
+                    mline,
+                    "{} ({}) - {}s",
+                    m.title,
+                    menu.selected_difficulty.name(),
+                    mission_ticks / 30
+                );
+                draw_text_small(98, 54, COL_HALO_GOLD, mline.as_str());
+                draw_text_small(98, 70, COL_HALO_MUTED, "COVENANT SURVIVAL HOLDOUT");
+            } else if is_mp {
                 let _ = write!(
                     mline,
                     "{} - {} ({}s)",
@@ -905,7 +951,19 @@ pub unsafe fn draw_menu(
             } else {
                 "DEBUG METRICS: < NO >"
             };
-            if is_mp {
+            if is_ff {
+                let ff_items = [
+                    "RESUME FIREFIGHT",
+                    "CONTROLS & SETTINGS",
+                    dbg_label,
+                    "END FIREFIGHT",
+                ];
+                for (i, label) in ff_items.iter().enumerate() {
+                    let y = 91 + (i as i16) * 21;
+                    let col = if i == menu.cursor { COL_HALO_SEL_TEXT } else { COL_HALO_TEXT };
+                    draw_text_large(106, y, col, label);
+                }
+            } else if is_mp {
                 let mp_items = [
                     "RESUME MATCH",
                     "SCOREBOARD",

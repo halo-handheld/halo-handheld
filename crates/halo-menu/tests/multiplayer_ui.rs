@@ -7,7 +7,7 @@ use pack_format::campaign::{BATTLE_CREEK_MISSION_ID as CREEK, BLOOD_GULCH_MISSIO
 mod layout;
 use layout::check_layout;
 
-const BOTH: u16 = (1 << CREEK) | (1 << GULCH);
+const BOTH: u32 = (1 << CREEK) | (1 << GULCH);
 
 fn tap(menu: &mut MenuState, button: u32) {
     let mut cfg = ControlsConfig::default_config();
@@ -16,7 +16,7 @@ fn tap(menu: &mut MenuState, button: u32) {
     }
 }
 
-fn home(mask: u16) -> MenuState {
+fn home(mask: u32) -> MenuState {
     let mut m = MenuState::new(MenuScreen::MainMenu, mask, false);
     while m.cursor != 2 { tap(&mut m, DOWN); }
     tap(&mut m, CROSS);
@@ -25,7 +25,7 @@ fn home(mask: u16) -> MenuState {
     m
 }
 
-fn host(mask: u16) -> MenuState {
+fn host(mask: u32) -> MenuState {
     let mut m = home(mask);
     tap(&mut m, DOWN);
     tap(&mut m, DOWN);

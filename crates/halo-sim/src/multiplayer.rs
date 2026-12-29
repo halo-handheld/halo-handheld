@@ -776,8 +776,13 @@ impl<'a> Duel<'a> {
             world.bipeds[s] = Biped::EMPTY;
         }
         items.install(world, col);
-        if arena_mode && rules.map == halo_net::lobby::Map::BloodGulch {
-            world.spawn_bloodgulch_mp_vehicles();
+        if arena_mode
+            && matches!(
+                rules.map,
+                halo_net::lobby::Map::BloodGulch | halo_net::lobby::Map::Sidewinder
+            )
+        {
+            world.spawn_mp_vehicles_for_map(rules.map as u8);
         } else {
             world.vehicles = [crate::vehicle::Vehicle::EMPTY; crate::vehicle::MAX_VEHICLES];
         }
@@ -1388,7 +1393,7 @@ impl<'a> Duel<'a> {
             }
         }
         use crate::objective::BotObjectiveRole;
-        let carrying_flag = self.world.mp_objective.is_carrying_flag(seat).is_some();
+        let carrying_flag = self.world.mp_objective.is_carrying_objective_weapon(seat);
         let cur_w = me.weapons[(me.active_weapon as usize).min(1)];
         let other_w = me.weapons[1 - (me.active_weapon as usize).min(1)];
         let out_of_ammo = cur_w.mag_ammo == 0 && cur_w.reserve_ammo == 0;
@@ -1471,6 +1476,8 @@ impl<'a> Duel<'a> {
                 BotObjectiveRole::CtfCarryHome
                     | BotObjectiveRole::CtfReturnDropped
                     | BotObjectiveRole::KothHoldHill
+                    | BotObjectiveRole::OddballHold
+                    | BotObjectiveRole::OddballChase
             );
         let escort_busy = matches!(
             obj_plan.role,
@@ -1527,7 +1534,11 @@ impl<'a> Duel<'a> {
         if !obj_no_detour
             && dodge_goal.is_none()
             && mode.is_team()
-            && mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
+            && matches!(
+                mission_id,
+                pack_format::campaign::BLOOD_GULCH_MISSION_ID
+                    | pack_format::campaign::SIDEWINDER_MISSION_ID
+            )
         {
             let mut best_hog: Option<([f32; 3], f32)> = None;
             for v in &self.world.vehicles {
@@ -2151,15 +2162,24 @@ impl<'a> Duel<'a> {
         if n == 0 {
             return out;
         }
-        // 1. MVP: top objective score in KotH / Crazy King (`hill_seconds`), else top kills (tie-break fewest deaths)
+        // 1. MVP: top objective score in KotH / Crazy King (`hill_seconds`) or Oddball (`ball_seconds`), else top kills
         let is_koth = self.world.mp_config.mode.is_koth();
+        let is_oddball = self.world.mp_config.mode.is_oddball();
         let mut mvp = (winner as usize).min(n - 1);
         for i in 0..n {
             let a = &self.world.bipeds[i];
             let b = &self.world.bipeds[mvp];
-            let better = if is_koth {
-                let ah = self.world.mp_objective.hill_seconds[i];
-                let bh = self.world.mp_objective.hill_seconds[mvp];
+            let better = if is_koth || is_oddball {
+                let ah = if is_oddball {
+                    self.world.mp_objective.ball_seconds[i]
+                } else {
+                    self.world.mp_objective.hill_seconds[i]
+                };
+                let bh = if is_oddball {
+                    self.world.mp_objective.ball_seconds[mvp]
+                } else {
+                    self.world.mp_objective.hill_seconds[mvp]
+                };
                 ah > bh
                     || (ah == bh && a.kills > b.kills)
                     || (ah == bh && a.kills == b.kills && a.deaths < b.deaths)
@@ -2172,6 +2192,8 @@ impl<'a> Duel<'a> {
         }
         let mvp_earned = if is_koth {
             self.world.mp_objective.hill_seconds[mvp] > 0 || self.world.bipeds[mvp].kills > 0
+        } else if is_oddball {
+            self.world.mp_objective.ball_seconds[mvp] > 0 || self.world.bipeds[mvp].kills > 0
         } else {
             self.world.bipeds[mvp].kills > 0
         };
@@ -2288,7 +2310,7 @@ impl<'a> Duel<'a> {
             }
             let h = &mut self.humans[i];
             let cv = cvs[i];
-            let carrying_flag_before = w.mp_objective.is_carrying_flag(i).is_some();
+            let carrying_flag_before = w.mp_objective.is_carrying_objective_weapon(i);
             if carrying_flag_before && cv.change_weapon {
                 w.drop_carried_flag(i, Some(col));
             }
@@ -2343,7 +2365,7 @@ impl<'a> Duel<'a> {
             let b = &mut w.bipeds[i];
             let eye = b.eye_pos();
             let kind = b.weapons[b.active_weapon as usize].kind;
-            let carrying_flag = w.mp_objective.is_carrying_flag(i).is_some();
+            let carrying_flag = w.mp_objective.is_carrying_objective_weapon(i);
             let mut controls = cvs[i];
             if carrying_flag {
                 controls.fire = false;

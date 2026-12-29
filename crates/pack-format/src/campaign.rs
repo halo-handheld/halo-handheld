@@ -12,7 +12,9 @@ pub const HANG_EM_HIGH_MISSION_ID: u8 = 12;
 pub const CHILL_OUT_MISSION_ID: u8 = 13;
 pub const WIZARD_MISSION_ID: u8 = 14;
 pub const DAMNATION_MISSION_ID: u8 = 15;
-pub const CAMPAIGN_MISSION_COUNT: usize = 16;
+pub const SIDEWINDER_MISSION_ID: u8 = 16;
+pub const FIREFIGHT_HALO_MISSION_ID: u8 = 17;
+pub const CAMPAIGN_MISSION_COUNT: usize = 18;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MissionDef {
@@ -301,6 +303,40 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
         default_view: ViewConfig::COVENANT_INTERIOR,
         next_mission_id: None,
     },
+    MissionDef {
+        id: 16,
+        code: "sidewinder",
+        title: "SIDEWINDER",
+        subtitle: "RED VS BLUE IN A SNOWY CANYON",
+        objectives: [
+            "ELIMINATE BLUE TEAM SPARTAN BOTS",
+            "CONTROL THE SNOW CANYON & VEHICLES",
+            "DEFEND YOUR BASE & TELEPORTERS",
+            "DOMINATE SIDEWINDER SLAYER",
+        ],
+        bsp_count: 1,
+        is_outdoor: true,
+        has_vehicles: true,
+        default_view: ViewConfig::HALO_OUTDOOR,
+        next_mission_id: None,
+    },
+    MissionDef {
+        id: 17,
+        code: "ff_halo",
+        title: "FIREFIGHT - HALO",
+        subtitle: "COVENANT SURVIVAL HOLDOUT",
+        objectives: [
+            "HOLD THE FORERUNNER STRUCTURE",
+            "SURVIVE ESCALATING COVENANT WAVES",
+            "ADAPT TO ACTIVE ROUND SKULLS",
+            "SURVIVE THE BONUS ROUND",
+        ],
+        bsp_count: 1,
+        is_outdoor: true,
+        has_vehicles: false,
+        default_view: ViewConfig::HALO_OUTDOOR,
+        next_mission_id: None,
+    },
 ];
 
 pub const fn mission_by_id(id: u8) -> &'static MissionDef {
@@ -413,15 +449,19 @@ pub enum MpMode {
     CaptureTheFlag = 2,
     KingOfTheHill = 3,
     CrazyKing = 4,
+    Oddball = 5,
+    TeamOddball = 6,
 }
 
 impl MpMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::SlayerFfa,
         Self::TeamSlayer,
         Self::CaptureTheFlag,
         Self::KingOfTheHill,
         Self::CrazyKing,
+        Self::Oddball,
+        Self::TeamOddball,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -431,6 +471,8 @@ impl MpMode {
             Self::CaptureTheFlag => "CAPTURE THE FLAG",
             Self::KingOfTheHill => "KING OF THE HILL",
             Self::CrazyKing => "CRAZY KING",
+            Self::Oddball => "ODDBALL",
+            Self::TeamOddball => "TEAM ODDBALL",
         }
     }
 
@@ -441,20 +483,30 @@ impl MpMode {
             Self::CaptureTheFlag => "CTF",
             Self::KingOfTheHill => "KING OF HILL",
             Self::CrazyKing => "CRAZY KING",
+            Self::Oddball => "ODDBALL",
+            Self::TeamOddball => "TEAM ODDBALL",
         }
     }
 
     pub const fn is_team(self) -> bool {
-        matches!(self, Self::TeamSlayer | Self::CaptureTheFlag)
+        matches!(self, Self::TeamSlayer | Self::CaptureTheFlag | Self::TeamOddball)
     }
 
     pub const fn is_objective(self) -> bool {
-        matches!(self, Self::CaptureTheFlag | Self::KingOfTheHill | Self::CrazyKing)
+        matches!(
+            self,
+            Self::CaptureTheFlag | Self::KingOfTheHill | Self::CrazyKing | Self::Oddball | Self::TeamOddball
+        )
     }
 
     /// True for both Classic King of the Hill (stationary) and Crazy King (rotating hill).
     pub const fn is_koth(self) -> bool {
         matches!(self, Self::KingOfTheHill | Self::CrazyKing)
+    }
+
+    /// True for both FFA Oddball and Team Oddball.
+    pub const fn is_oddball(self) -> bool {
+        matches!(self, Self::Oddball | Self::TeamOddball)
     }
 
     /// True when the active hill rotates on a 60-second timer (`CrazyKing`); Classic King stays put.
@@ -466,7 +518,7 @@ impl MpMode {
         match self {
             Self::SlayerFfa | Self::TeamSlayer => [15, 25, 50],
             Self::CaptureTheFlag => [3, 5, 10],
-            Self::KingOfTheHill | Self::CrazyKing => [60, 120, 180],
+            Self::KingOfTheHill | Self::CrazyKing | Self::Oddball | Self::TeamOddball => [60, 120, 180],
         }
     }
 
@@ -474,7 +526,7 @@ impl MpMode {
         match self {
             Self::SlayerFfa | Self::TeamSlayer => 25,
             Self::CaptureTheFlag => 3,
-            Self::KingOfTheHill | Self::CrazyKing => 120,
+            Self::KingOfTheHill | Self::CrazyKing | Self::Oddball | Self::TeamOddball => 120,
         }
     }
 
@@ -482,7 +534,7 @@ impl MpMode {
         match self {
             Self::SlayerFfa | Self::TeamSlayer => "KILLS",
             Self::CaptureTheFlag => "CAPTURES",
-            Self::KingOfTheHill | Self::CrazyKing => "SECS",
+            Self::KingOfTheHill | Self::CrazyKing | Self::Oddball | Self::TeamOddball => "SECS",
         }
     }
 
@@ -497,17 +549,21 @@ impl MpMode {
             Self::TeamSlayer => Self::CaptureTheFlag,
             Self::CaptureTheFlag => Self::KingOfTheHill,
             Self::KingOfTheHill => Self::CrazyKing,
-            Self::CrazyKing => Self::SlayerFfa,
+            Self::CrazyKing => Self::Oddball,
+            Self::Oddball => Self::TeamOddball,
+            Self::TeamOddball => Self::SlayerFfa,
         }
     }
 
     pub const fn prev(self) -> Self {
         match self {
-            Self::SlayerFfa => Self::CrazyKing,
+            Self::SlayerFfa => Self::TeamOddball,
             Self::TeamSlayer => Self::SlayerFfa,
             Self::CaptureTheFlag => Self::TeamSlayer,
             Self::KingOfTheHill => Self::CaptureTheFlag,
             Self::CrazyKing => Self::KingOfTheHill,
+            Self::Oddball => Self::CrazyKing,
+            Self::TeamOddball => Self::Oddball,
         }
     }
 
@@ -517,7 +573,9 @@ impl MpMode {
             Self::SlayerFfa => Self::TeamSlayer,
             Self::CaptureTheFlag => Self::KingOfTheHill,
             Self::KingOfTheHill => Self::CrazyKing,
-            Self::CrazyKing => Self::SlayerFfa,
+            Self::CrazyKing => Self::Oddball,
+            Self::Oddball => Self::TeamOddball,
+            Self::TeamOddball => Self::SlayerFfa,
         }
     }
 
@@ -527,6 +585,7 @@ impl MpMode {
             Self::TeamSlayer | Self::SlayerFfa => crate::hud_pack::HudSpriteId::MpIconSlayer,
             Self::CaptureTheFlag => crate::hud_pack::HudSpriteId::MpIconCtf,
             Self::KingOfTheHill | Self::CrazyKing => crate::hud_pack::HudSpriteId::MpIconKoth,
+            Self::Oddball | Self::TeamOddball => crate::hud_pack::HudSpriteId::MpIconOddball,
         }
     }
 }
@@ -730,6 +789,15 @@ impl MpMatchConfig {
             || mission_id == CHILL_OUT_MISSION_ID
             || mission_id == WIZARD_MISSION_ID
             || mission_id == DAMNATION_MISSION_ID
+            || mission_id == SIDEWINDER_MISSION_ID
+    }
+
+    pub const fn is_firefight_mission(mission_id: u8) -> bool {
+        mission_id == FIREFIGHT_HALO_MISSION_ID
+    }
+
+    pub fn is_campaign_mission(mission_id: u8) -> bool {
+        !Self::is_mp_mission(mission_id) && !Self::is_firefight_mission(mission_id)
     }
 }
 

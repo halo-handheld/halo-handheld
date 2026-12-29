@@ -853,7 +853,7 @@ impl NetworkDuel<'_> {
             }
             return;
         }
-        let carrying_flag = w.mp_objective.is_carrying_flag(lseat).is_some();
+        let carrying_flag = w.mp_objective.is_carrying_objective_weapon(lseat);
         let can_scope = w.bipeds[lseat].active
             && w.bipeds[lseat].health > 0.0
             && !w.fp_weapon.unarmed
@@ -910,7 +910,7 @@ impl NetworkDuel<'_> {
         let cur_slot = b.weapons[active_slot];
         let cur_kind = cur_slot.kind;
 
-        let carrying_flag = w.mp_objective.is_carrying_flag(lseat).is_some();
+        let carrying_flag = w.mp_objective.is_carrying_objective_weapon(lseat);
         // 1. Weapon swap (D-Right tap; drops the carried flag instead of swapping guns)
         if local.change_weapon && !carrying_flag {
             let next_slot = 1 - active_slot;
@@ -929,10 +929,14 @@ impl NetworkDuel<'_> {
             self.pred.unacked_gswitch = 20;
         }
 
-        // 3. Melee (D-Left, or R trigger while carrying the CTF flag!)
+        // 3. Melee (D-Left, or R trigger while carrying the CTF flag or Oddball skull!)
         if (local.melee || (carrying_flag && local.fire)) && b.melee_cooldown == 0 && self.pred.melee_cd == 0 {
             if carrying_flag {
-                w.fp_weapon.on_flag_melee();
+                if w.mp_objective.is_carrying_ball(lseat) {
+                    w.fp_weapon.on_ball_melee();
+                } else {
+                    w.fp_weapon.on_flag_melee();
+                }
                 w.audio_queue.push_2d(pack_format::SoundId::FlagMelee, 0.92);
                 self.pred.melee_cd = crate::FLAG_MELEE_COOLDOWN_TICKS;
                 self.pred.unacked_melee = crate::FLAG_MELEE_COOLDOWN_TICKS + 2;
@@ -1466,7 +1470,7 @@ impl NetworkDuel<'_> {
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
-            let is_flag_melee = p.melee_cooldown > 20 || w.mp_objective.is_carrying_flag(i).is_some();
+            let is_flag_melee = p.melee_cooldown > 20 || w.mp_objective.is_carrying_objective_weapon(i);
             killer_melee[i] = melee;
             killer_shot[i] = hit || fired;
             killer_weapon[i] = p.shots.last_kind & 0x0F;
@@ -1521,7 +1525,11 @@ impl NetworkDuel<'_> {
                     if threw_grenade { w.fp_weapon.on_throw_grenade(current); }
                     if melee {
                         if is_flag_melee {
-                            w.fp_weapon.on_flag_melee();
+                            if w.mp_objective.is_carrying_ball(i) {
+                                w.fp_weapon.on_ball_melee();
+                            } else {
+                                w.fp_weapon.on_flag_melee();
+                            }
                         } else {
                             w.fp_weapon.on_melee(current);
                         }
@@ -1767,7 +1775,7 @@ impl NetworkDuel<'_> {
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
-            let is_flag_melee = p.melee_cooldown > 20 || w.mp_objective.is_carrying_flag(i).is_some();
+            let is_flag_melee = p.melee_cooldown > 20 || w.mp_objective.is_carrying_objective_weapon(i);
             killer_melee[i] = melee;
             killer_shot[i] = hit || fired;
             killer_weapon[i] = p.shots.last_kind & 0x0F;

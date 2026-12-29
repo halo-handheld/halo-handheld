@@ -23,7 +23,9 @@ use pack_format::campaign::{
 /// `PhaseReset` (kind 12), `ChatSend` (kind 13) and `Chat` (kind 14).
 /// Revision 21 expands arena lobbies and matches to 8 players (up to 4v4), widens `ArenaVehicle`
 /// seats to 4 bits (`EMPTY_SEAT = 15`), and bumps snapshot/transport MTU cap to 1344 B.
-pub const SIMULATION_REVISION: u32 = 21;
+/// Revision 22 adds Sidewinder (`SIDEWINDER_MISSION_ID = 16`, +4 B manifest digest), Oddball &
+/// Team Oddball (`ObjectiveState::Oddball`), and widens map pickups to 48 slots (`u64` mask).
+pub const SIMULATION_REVISION: u32 = 22;
 
 /// Maximum simultaneous human players supported by a dedicated arena server (up to 4v4).
 pub const MAX_ARENA_PLAYERS: usize = 8;

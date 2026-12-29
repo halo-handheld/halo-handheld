@@ -50,6 +50,7 @@ pub enum UiSpriteId {
     MpThumbChillOut = 20,
     MpThumbWizard = 21,
     MpThumbDamnation = 22,
+    MpThumbSidewinder = 23,
 }
 
 impl UiSpriteId {
@@ -79,6 +80,7 @@ impl UiSpriteId {
             13 => UiSpriteId::MpThumbChillOut,
             14 => UiSpriteId::MpThumbWizard,
             15 => UiSpriteId::MpThumbDamnation,
+            16 => UiSpriteId::MpThumbSidewinder,
             _ => UiSpriteId::MissionThumb9,
         }
     }

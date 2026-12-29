@@ -1761,6 +1761,18 @@ pub fn mp_control_point(mission_id: u8, wp: u8) -> Option<[f32; 3]> {
             [-6.57, -5.64, -0.20], // Lower Center Basin
         ];
         Some(PTS[(wp as usize) % PTS.len()])
+    } else if mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
+        const PTS: [[f32; 3]; 8] = [
+            [-0.85, -6.61, 0.16],   // Center Upper Snow Bridge
+            [2.17, 56.74, -2.06],   // North Snow Canyon Arch
+            [-40.32, 32.68, 0.16],  // West Ridge Overlook
+            [39.95, 29.08, 0.16],   // East Ridge Overlook
+            [4.16, -33.03, -3.89],  // South Tunnel East
+            [-7.20, -33.35, -3.89], // South Tunnel West
+            [-33.54, 18.87, -2.11], // West Canyon Floor
+            [32.53, -3.73, -3.36],  // East Canyon Floor
+        ];
+        Some(PTS[(wp as usize) % PTS.len()])
     } else {
         None
     }
@@ -3026,16 +3038,22 @@ impl World {
             && self.ai[idx].evade_ticks == 0
             && self.ai[idx].evade_cd == 0
         {
-            let ev_thresh = match actor_kind {
+            let tough_luck = my_team == TEAM_COVENANT
+                && self.firefight.has_skull(crate::firefight::FF_SKULL_TOUGH_LUCK);
+            let mut ev_thresh = match actor_kind {
                 ACTOR_ELITE => 1.18f32,  // Retail `elite`: agile sideways combat roll when aimed at or pressured!
                 ACTOR_JACKAL => 1.48f32,
                 ACTOR_MARINE | ACTOR_MARINE_UNARMORED | ACTOR_JOHNSON | ACTOR_CAPTAIN => 1.52f32,
                 _ => 1.75f32,
             };
+            if tough_luck {
+                ev_thresh *= 0.65;
+            }
             let elite_legacy_hit = actor_kind == ACTOR_ELITE && self.bipeds[idx].hit_flash_ticks >= 12;
             if self.ai[idx].perceived_danger > ev_thresh || elite_legacy_hit {
-                self.ai[idx].evade_ticks = if actor_kind == ACTOR_ELITE { 18 } else { 12 };
-                self.ai[idx].evade_cd = if actor_kind == ACTOR_ELITE { 92 } else { 85 };
+                self.ai[idx].evade_ticks = if actor_kind == ACTOR_ELITE { 18 } else { 14 };
+                let base_cd = if actor_kind == ACTOR_ELITE { 92 } else { 85 };
+                self.ai[idx].evade_cd = if tough_luck { (base_cd * 55) / 100 } else { base_cd };
                 self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
                 self.ai[idx].perceived_danger = 0.0;
             }
@@ -3071,6 +3089,8 @@ impl World {
                 crate::objective::BotObjectiveRole::CtfCarryHome
                     | crate::objective::BotObjectiveRole::CtfReturnDropped
                     | crate::objective::BotObjectiveRole::KothHoldHill
+                    | crate::objective::BotObjectiveRole::OddballHold
+                    | crate::objective::BotObjectiveRole::OddballChase
             ))
             || escort_defending_carrier;
         let press_cqb_finish = obj_skip_cover
@@ -3205,26 +3225,35 @@ impl World {
                     }
                 }
                 if !ally_near {
-                    let flush_chance = match self.difficulty {
+                    let catch_skull = my_team == TEAM_COVENANT
+                        && self.firefight.has_skull(crate::firefight::FF_SKULL_CATCH);
+                    let mut flush_chance = match self.difficulty {
                         pack_format::campaign::Difficulty::Easy => 5u32,
                         pack_format::campaign::Difficulty::Normal => 10u32,
                         pack_format::campaign::Difficulty::Heroic => 26u32,
                         pack_format::campaign::Difficulty::Legendary => 40u32,
                     };
+                    if catch_skull {
+                        flush_chance = (flush_chance * 2).min(75);
+                    }
                     if (self.next_rand_u32() % 100) < flush_chance {
-                        self.bipeds[idx].grenades -= 1;
-                        self.ai[idx].grenade_cd = match self.difficulty {
+                        if !catch_skull {
+                            self.bipeds[idx].grenades -= 1;
+                        }
+                        let base_gcd = match self.difficulty {
                             pack_format::campaign::Difficulty::Easy => 840,
                             pack_format::campaign::Difficulty::Normal => 680,
                             pack_format::campaign::Difficulty::Heroic => 420,
                             pack_format::campaign::Difficulty::Legendary => 280,
                         };
+                        self.ai[idx].grenade_cd = if catch_skull { base_gcd / 2 } else { base_gcd };
                         let inv_d = 1.0 / fdist.max(0.1);
                         let speed = (fdist * 1.15).clamp(4.8, 8.6);
                         let gpos = [my_eye[0] + fdx * inv_d * 0.35, my_eye[1] + fdy * inv_d * 0.35, my_eye[2] + 0.12];
                         let gvel = [fdx * inv_d * speed, fdy * inv_d * speed, (fdz * inv_d * speed) + 2.05];
                         let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
                         let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
+                        self.bipeds[idx].throw_anim_ticks = 15;
                         self.emit_sound(gpos, 10.0, my_team);
                         stats.grenades_thrown += 1;
                         self.bipeds[idx].yaw = lib_atan2(fdy, fdx);
@@ -3755,6 +3784,7 @@ impl World {
                         ProjectileKind::FragGrenade
                     };
                     let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 110);
+                    self.bipeds[idx].throw_anim_ticks = 15;
                     self.ai[idx].grenade_cd = 110;
                     stats.grenades_thrown += 1;
                 }
@@ -3799,6 +3829,8 @@ impl World {
                 crate::objective::BotObjectiveRole::CtfCarryHome
                     | crate::objective::BotObjectiveRole::CtfReturnDropped
                     | crate::objective::BotObjectiveRole::KothHoldHill
+                    | crate::objective::BotObjectiveRole::OddballHold
+                    | crate::objective::BotObjectiveRole::OddballChase
             );
         if obj_no_detour {
             boarding_veh_idx = None;
@@ -4469,6 +4501,7 @@ impl World {
                     let gvel = [dx * inv_d * speed, dy * inv_d * speed, (dz * inv_d * speed) + 1.85];
                     let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
                     let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
+                    self.bipeds[idx].throw_anim_ticks = 15;
                     self.emit_sound(gpos, 10.0, my_team);
                     stats.grenades_thrown += 1;
                     return;
@@ -4538,7 +4571,7 @@ impl World {
                 }
 
                 // 2. Melee attacks (MP Bots & Elites up to 2.05 wu; campaign Marines only point-blank desperation <= 1.45 wu!)
-                let carrying_flag = self.mp_objective.is_carrying_flag(idx).is_some();
+                let carrying_flag = self.mp_objective.is_carrying_objective_weapon(idx);
                 let melee_reach = if carrying_flag {
                     1.25f32
                 } else if is_mp_bot || actor_kind == ACTOR_ELITE {
@@ -4778,6 +4811,7 @@ impl World {
                             vz,
                         ];
                         let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, fuse);
+                        self.bipeds[idx].throw_anim_ticks = 15;
                         self.emit_sound(gpos, 10.0, my_team);
                         stats.grenades_thrown += 1;
                         return;
@@ -4908,6 +4942,7 @@ impl World {
                                 self.bipeds[idx].weapons[0].mag_ammo = load;
                                 self.bipeds[idx].weapons[0].reserve_ammo -= load;
                                 self.ai[idx].fire_cd = spec.reload_ticks.min(255) as u8;
+                                self.bipeds[idx].reload_timer = spec.reload_ticks.min(125) as u8;
                                 self.ai[idx].burst_rem = 0;
                                 self.audio_queue.push_3d(pack_format::SoundId::AssaultRifleReady, my_eye, 0.55);
                             } else {
@@ -5079,6 +5114,7 @@ impl World {
                                 self.bipeds[idx].weapons[0].mag_ammo = load;
                                 self.bipeds[idx].weapons[0].reserve_ammo -= load;
                                 self.ai[idx].fire_cd = spec.reload_ticks.min(255) as u8;
+                                self.bipeds[idx].reload_timer = spec.reload_ticks.min(125) as u8;
                                 self.ai[idx].burst_rem = 0;
                                 self.audio_queue.push_3d(pack_format::SoundId::AssaultRifleReady, muzzle, 0.55);
                             } else {

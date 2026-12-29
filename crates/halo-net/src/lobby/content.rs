@@ -2,7 +2,8 @@
 use super::{protocol::Refusal, Bots, Rules};
 use pack_format::campaign::{
     BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, CHILL_OUT_MISSION_ID,
-    DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID, WIZARD_MISSION_ID, PlayerProfile,
+    DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID, SIDEWINDER_MISSION_ID, WIZARD_MISSION_ID,
+    PlayerProfile,
 };
 
 /// Public release phase for version stamping and ordered update checks.
@@ -46,8 +47,8 @@ pub struct GameVersion {
 pub const GAME_VERSION: GameVersion = GameVersion {
     phase: ReleasePhase::Beta,
     major: 1,
-    minor: 0,
-    patch: 1,
+    minor: 1,
+    patch: 0,
 };
 
 /// Minimum game version compatible with the current `SIMULATION_REVISION`.
@@ -180,23 +181,25 @@ pub enum Map {
     ChillOut = CHILL_OUT_MISSION_ID,
     Wizard = WIZARD_MISSION_ID,
     Damnation = DAMNATION_MISSION_ID,
+    Sidewinder = SIDEWINDER_MISSION_ID,
 }
 
 impl Map {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::BattleCreek,
         Self::BloodGulch,
         Self::HangEmHigh,
         Self::ChillOut,
         Self::Wizard,
         Self::Damnation,
+        Self::Sidewinder,
     ];
 
     pub fn from_id(id: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|&map| map as u8 == id)
     }
 
-    pub const fn mask(self) -> u16 { 1 << self as u8 }
+    pub const fn mask(self) -> u32 { 1u32 << self as u8 }
 
     pub const fn next(self) -> Self {
         match self {
@@ -205,18 +208,20 @@ impl Map {
             Self::HangEmHigh => Self::ChillOut,
             Self::ChillOut => Self::Wizard,
             Self::Wizard => Self::Damnation,
-            Self::Damnation => Self::BattleCreek,
+            Self::Damnation => Self::Sidewinder,
+            Self::Sidewinder => Self::BattleCreek,
         }
     }
 
     pub const fn prev(self) -> Self {
         match self {
-            Self::BattleCreek => Self::Damnation,
+            Self::BattleCreek => Self::Sidewinder,
             Self::BloodGulch => Self::BattleCreek,
             Self::HangEmHigh => Self::BloodGulch,
             Self::ChillOut => Self::HangEmHigh,
             Self::Wizard => Self::ChillOut,
             Self::Damnation => Self::Wizard,
+            Self::Sidewinder => Self::Damnation,
         }
     }
 
@@ -230,8 +235,16 @@ impl Map {
 pub struct Maps<T>([T; Map::ALL.len()]);
 
 impl<T> Maps<T> {
-    pub const fn new(creek: T, gulch: T, hangemhigh: T, chillout: T, wizard: T, damnation: T) -> Self {
-        Self([creek, gulch, hangemhigh, chillout, wizard, damnation])
+    pub const fn new(
+        creek: T,
+        gulch: T,
+        hangemhigh: T,
+        chillout: T,
+        wizard: T,
+        damnation: T,
+        sidewinder: T,
+    ) -> Self {
+        Self([creek, gulch, hangemhigh, chillout, wizard, damnation, sidewinder])
     }
     pub fn from_fn(mut f: impl FnMut(Map) -> T) -> Self { Self(Map::ALL.map(&mut f)) }
     pub fn map<U>(self, f: impl FnMut(T) -> U) -> Maps<U> { Maps(self.0.map(f)) }
@@ -247,6 +260,7 @@ impl<T> core::ops::Index<Map> for Maps<T> {
             Map::ChillOut => 3,
             Map::Wizard => 4,
             Map::Damnation => 5,
+            Map::Sidewinder => 6,
         }]
     }
 }
@@ -279,8 +293,8 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn available(self) -> u16 {
-        Map::ALL.into_iter().filter(|&m| self.maps[m] != 0).fold(0, |mask, m| mask | m.mask())
+    pub fn available(self) -> u32 {
+        Map::ALL.into_iter().filter(|&m| self.maps[m] != 0).fold(0u32, |mask, m| mask | m.mask())
     }
 
     pub fn shared(self, remote: Self) -> Self {

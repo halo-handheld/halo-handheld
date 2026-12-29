@@ -621,8 +621,15 @@ pub unsafe fn draw_fp_weapon_rig(
     }
 
     let (bytes, hdr) = fp_slice()?;
+    let carrying_ball = world.mp_objective.is_carrying_ball(world.player_index);
     let carrying_flag = world.mp_objective.is_carrying_flag(world.player_index).is_some();
-    let wid = if carrying_flag { 8u8 } else { world.fp_weapon.visual_weapon.fp_id() };
+    let wid = if carrying_ball {
+        9u8
+    } else if carrying_flag {
+        8u8
+    } else {
+        world.fp_weapon.visual_weapon.fp_id()
+    };
     let weap = fp_weapon_by_id(bytes, hdr, wid)?;
     let nodes = fp_nodes(bytes, weap);
     let parts = fp_parts(bytes, weap);

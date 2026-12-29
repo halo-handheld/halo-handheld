@@ -54,7 +54,7 @@ pub struct Controller {
     chat_cursor: usize,
     draft: Rules,
     draft_revision: u32,
-    available_maps: u16,
+    available_maps: u32,
     last_missing_map: Option<super::Map>,
     network: Option<Manifest>,
     playable: bool,
@@ -75,7 +75,7 @@ impl Controller {
         pad.pressed(entry.buttons, entry.lx, entry.ly, true);
         Self {
             seat, pad, page: Page::Room, cursor: 0, chat_cursor: 0,
-            draft: Rules::DUEL, draft_revision: 0, available_maps: u16::MAX,
+            draft: Rules::DUEL, draft_revision: 0, available_maps: u32::MAX,
             last_missing_map: None, network: None, playable: false,
             arena_mode: false,
             warmup_open: false,
@@ -91,7 +91,7 @@ impl Controller {
         self.last_missing_map
     }
 
-    pub fn with_available_maps(mut self, mask: u16) -> Self {
+    pub fn with_available_maps(mut self, mask: u32) -> Self {
         self.available_maps = mask;
         self
     }

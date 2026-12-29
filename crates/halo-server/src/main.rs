@@ -186,13 +186,42 @@ impl Client {
     }
 }
 
+/// Default seed bot count when `--seed-bots` is enabled without an explicit count:
+/// populates 5 bot slots excluding the 1st human player (6 total = 3v3 / 6p FFA in an 8p lobby,
+/// swapping out 1-for-1 as humans join until 6+ humans make it 100% PvP).
+const DEFAULT_SEED_BOTS: usize = 5;
+
+/// Transparent bot identities (`SARGE [BOT]`, `CABOOSE [BOT]`, ...) rendered cleanly via
+/// `PlayerProfile::service_tag = "BOT"` on every client without breaking wire compatibility.
+const SEED_BOT_ROSTER: [(&[u8], u8, u8, u8); 7] = [
+    (b"SARGE", 0, 0, 0),   // Red, Mark V, Gold visor
+    (b"CABOOSE", 1, 1, 1), // Blue, EVA, Silver visor
+    (b"TUCKER", 4, 2, 2),  // Cyan, CQB, Cyan visor
+    (b"CHURCH", 5, 3, 1),  // Cobalt, Recon, Silver visor
+    (b"SIMMONS", 6, 4, 3), // Maroon, Hayabusa, Crimson visor
+    (b"GRIF", 2, 5, 0),    // Orange/Gold, Rogue, Gold visor
+    (b"DONUT", 7, 6, 4),   // Pink, Scout, Emerald visor
+];
+
+fn seed_bot_profile(idx: usize, team: u8, is_team: bool) -> PlayerProfile {
+    let (name, ffa_color, helmet, visor) = SEED_BOT_ROSTER[idx % SEED_BOT_ROSTER.len()];
+    let color = if is_team { team & 1 } else { ffa_color };
+    let mut p = PlayerProfile::from_bytes(name, color);
+    p.helmet = helmet;
+    p.visor_color = visor;
+    p.service_tag = pack_format::campaign::sanitize_service_tag(b"BOT");
+    p
+}
+
 #[derive(Clone, Copy)]
 struct Launch {
-    /// Humans loaded into the round (`1` for a solo Warmup).
+    /// Active seats loaded into the round (humans + any `--seed-bots` seats; `1` for solo Warmup).
     count: usize,
     /// Unscored Warmup round (`count` may be 1) instead of a Live match.
     warmup: bool,
     team_mask: u8,
+    /// Bitmask of AI seed-bot seats present at round launch.
+    bot_mask: u8,
     slots: [Option<usize>; MAX_PLAYERS],
     tickets: [Option<LoadTicket>; MAX_PLAYERS],
 }
@@ -266,7 +295,8 @@ struct Arena {
     countdown_started: Option<u32>,
     countdown_fast: bool,
     lobby_afk_ms: u32,
-    bot_backfill: bool,
+    /// Number of ready AI Spartan seed bots excluding the 1st human (`0` = disabled; e.g. `5` => 6 total).
+    seed_bots: usize,
     required_version: GameVersion,
     loading: bool,
     loading_slots: [Option<usize>; MAX_PLAYERS],
@@ -349,6 +379,25 @@ impl Arena {
         self.clients[..self.max_players].iter().flatten().count()
     }
 
+    /// Target total active combatants (humans + seed bots) when at least 1 human is in the room.
+    /// With `seed_bots = 5` in an 8-player lobby, populates 5 bots excluding the 1st human (6 total),
+    /// swapping 1-for-1 as humans join until 6+ humans make the match 100% PvP.
+    fn seed_target_count(&self) -> usize {
+        if self.seed_bots == 0 {
+            0
+        } else {
+            (1 + self.seed_bots).min(self.max_players)
+        }
+    }
+
+    fn desired_seed_bots(&self, humans: usize) -> usize {
+        if self.seed_bots == 0 || humans == 0 {
+            0
+        } else {
+            self.seed_target_count().saturating_sub(humans)
+        }
+    }
+
     fn lobby_team_counts(&self, exclude_slot: Option<usize>) -> (usize, usize) {
         let mut red = 0usize;
         let mut blue = 0usize;
@@ -415,7 +464,15 @@ impl Arena {
         if !self.rules.mode.is_team() {
             return true;
         }
-        let (red, blue) = self.lobby_team_counts(None);
+        let (mut red, mut blue) = self.lobby_team_counts(None);
+        let bots = self.desired_seed_bots(red + blue);
+        for _ in 0..bots {
+            if red <= blue {
+                red += 1;
+            } else {
+                blue += 1;
+            }
+        }
         red >= 1 && blue >= 1 && red.abs_diff(blue) <= 1
     }
 
@@ -458,6 +515,19 @@ impl Arena {
         true
     }
 
+    fn pick_unused_seed_bot_profile(&self, fallback_idx: usize, team: u8) -> PlayerProfile {
+        let is_team = self.rules.mode.is_team();
+        let chosen = (0..SEED_BOT_ROSTER.len())
+            .find(|&idx| {
+                let candidate = SEED_BOT_ROSTER[idx].0;
+                !self.seat_profiles[..self.max_players]
+                    .iter()
+                    .any(|p| p.as_str().as_bytes() == candidate && p.service_tag_str() == "BOT")
+            })
+            .unwrap_or(fallback_idx);
+        seed_bot_profile(chosen, team, is_team)
+    }
+
     fn disconnect(&mut self, slot: usize, game: Option<&mut Round<'_>>) {
         if !self.release_client(slot) {
             return;
@@ -469,7 +539,10 @@ impl Arena {
                 self.round_seats[r] = None;
                 let keep_going = g.drop_seat(r);
                 if keep_going {
-                    if self.bot_backfill {
+                    if (g.bot_mask() & (1 << r)) != 0 {
+                        let bteam = ((g.team_mask() >> r) & 1) as u8;
+                        self.seat_profiles[r] = self.pick_unused_seed_bot_profile(r, bteam);
+                        self.broadcast_live_roster(g, 0);
                         println!(
                             "Left seat {} mid-match (replaced by bot). {} humans / {} active remain — match continues.",
                             r + 1,
@@ -551,10 +624,12 @@ impl Arena {
             last_kills: self.last_kills,
             countdown_secs,
             in_progress: false,
-            warmup: self.warmup_enabled && self.vote.is_none(),
+            warmup: self.warmup_enabled && self.seed_bots == 0 && self.vote.is_none(),
         };
         let mut first_other = None;
         let mut others_ready = true;
+        let mut red_cnt = 0usize;
+        let mut blue_cnt = 0usize;
         for (slot, entry) in self.clients[..self.max_players].iter().enumerate() {
             let Some(c) = entry.as_ref().filter(|c| c.lobby.has_guest()) else {
                 continue;
@@ -565,8 +640,13 @@ impl Arena {
             if c.lobby.is_ready(Seat::Guest) {
                 roster.ready_mask |= 1 << idx;
             }
-            if self.rules.mode.is_team() && c.team == 1 {
-                roster.team_mask |= 1 << idx;
+            if self.rules.mode.is_team() {
+                if c.team == 1 {
+                    roster.team_mask |= 1 << idx;
+                    blue_cnt += 1;
+                } else {
+                    red_cnt += 1;
+                }
             }
             if slot == target_slot {
                 roster.local_seat = idx as u8;
@@ -577,6 +657,37 @@ impl Arena {
                 if !c.lobby.is_ready(Seat::Guest) {
                     others_ready = false;
                 }
+            }
+            roster.count += 1;
+        }
+        // Populate ready AI seed bots transparently (`SARGE [BOT]`, etc.) so a solo human sees
+        // all bots already READY and is the only player not ready yet!
+        let bots_needed = self.desired_seed_bots(roster.count as usize);
+        let is_team = self.rules.mode.is_team();
+        for b_idx in 0..bots_needed {
+            let idx = roster.count as usize;
+            if idx >= self.max_players {
+                break;
+            }
+            let bteam = if is_team {
+                if red_cnt <= blue_cnt {
+                    red_cnt += 1;
+                    0
+                } else {
+                    blue_cnt += 1;
+                    1
+                }
+            } else {
+                0
+            };
+            let prof = seed_bot_profile(b_idx, bteam, is_team);
+            roster.slots[idx] = prof;
+            roster.ready_mask |= 1 << idx;
+            if is_team && bteam == 1 {
+                roster.team_mask |= 1 << idx;
+            }
+            if first_other.is_none() {
+                first_other = Some(prof);
             }
             roster.count += 1;
         }
@@ -591,7 +702,7 @@ impl Arena {
     ) -> (ArenaRoster, PlayerProfile) {
         let mut count = g.player_count().min(self.max_players);
         let mut slots = self.seat_profiles;
-        let mut ready_mask = g.human_mask();
+        let mut ready_mask = g.human_mask() | g.bot_mask();
         let mut team_mask = g.team_mask();
         let mut local_idx = count.saturating_sub(1);
         let bot_mask = g.bot_mask();
@@ -608,7 +719,14 @@ impl Arena {
                 continue;
             };
             let idx = (0..count)
-                .find(|&s| (bot_mask & (1 << s)) != 0 && (claimed_mask & (1 << s)) == 0)
+                .find(|&s| {
+                    (bot_mask & (1 << s)) != 0
+                        && (claimed_mask & (1 << s)) == 0
+                        && (!self.rules.mode.is_team() || ((team_mask >> s) & 1) == (c.team & 1))
+                })
+                .or_else(|| {
+                    (0..count).find(|&s| (bot_mask & (1 << s)) != 0 && (claimed_mask & (1 << s)) == 0)
+                })
                 .or_else(|| {
                     (0..count).find(|&s| (human_mask & (1 << s)) == 0 && (claimed_mask & (1 << s)) == 0)
                 })
@@ -664,7 +782,7 @@ impl Arena {
             count: count as u8,
             max_players: self.max_players as u8,
             local_seat: (round_seat.min(count - 1)) as u8,
-            ready_mask: g.human_mask() & mask,
+            ready_mask: (g.human_mask() | g.bot_mask()) & mask,
             team_mask: g.team_mask() & mask,
             slots: self.seat_profiles,
             last_winner: u8::MAX,
@@ -1085,6 +1203,7 @@ impl Arena {
                         Map::ChillOut => "CHILL OUT",
                         Map::Wizard => "WIZARD",
                         Map::Damnation => "DAMNATION",
+                        Map::Sidewinder => "SIDEWINDER",
                     };
                     let text = format!("{occupied}/{} {map_str}", self.max_players);
                     let mut label = [0u8; 16];
@@ -1516,11 +1635,13 @@ impl Arena {
                     all_ready = false;
                 }
             }
-            if self.warmup_enabled && warmup_req_count >= 1 && self.vote.is_none() {
+            let bots_needed = self.desired_seed_bots(joined_count);
+            let effective_count = joined_count + bots_needed;
+            if self.warmup_enabled && self.seed_bots == 0 && warmup_req_count >= 1 && self.vote.is_none() {
                 // Opt-in Warmup Arena: only load once a player explicitly presses READY -> WARMUP.
                 launch_now = true;
                 warmup_launch = true;
-            } else if joined_count >= 2 && !any_connecting && self.lobby_teams_balanced() {
+            } else if joined_count >= 1 && effective_count >= 2 && !any_connecting && self.lobby_teams_balanced() {
                 if all_ready && ready_count == joined_count && self.vote.is_none() {
                     if self.countdown_ms == 0 {
                         launch_now = true;
@@ -1539,8 +1660,9 @@ impl Arena {
                                 self.countdown_started = Some(adjusted);
                                 self.countdown_fast = true;
                                 println!(
-                                    "All {} players ready — starting in {}s...",
-                                    ready_count,
+                                    "All {} players ready ({} bots) — starting in {}s...",
+                                    effective_count,
+                                    bots_needed,
                                     rem_ms.min(self.countdown_ms).div_ceil(1000)
                                 );
                                 adjusted
@@ -1549,8 +1671,9 @@ impl Arena {
                                 self.countdown_started = Some(now);
                                 self.countdown_fast = true;
                                 println!(
-                                    "All {} players ready — starting in {}s...",
-                                    ready_count,
+                                    "All {} players ready ({} bots) — starting in {}s...",
+                                    effective_count,
+                                    bots_needed,
                                     self.countdown_ms.div_ceil(1000)
                                 );
                                 now
@@ -1566,7 +1689,7 @@ impl Arena {
                             countdown_secs = rem_ms.div_ceil(1000).clamp(1, 60) as u8;
                         }
                     }
-                } else if self.auto_start_ms > 0 && self.vote.is_none() {
+                } else if joined_count >= 2 && self.auto_start_ms > 0 && self.vote.is_none() {
                     let started = match (self.countdown_started, self.countdown_fast) {
                         (Some(t), false) => t,
                         (Some(_), true) => {
@@ -1763,6 +1886,7 @@ impl Arena {
                 warmup: g.is_warmup(),
                 count: g.player_count(),
                 team_mask: g.team_mask(),
+                bot_mask: g.bot_mask(),
                 slots: self.round_seats,
                 tickets: g.tickets,
             });
@@ -1836,7 +1960,8 @@ impl Arena {
                 active[count] = Some(slot);
                 count += 1;
             }
-            if count >= 2 && all_ready {
+            let min_humans = if self.seed_bots > 0 { 1 } else { 2 };
+            if count >= min_humans && all_ready {
                 let mut ok = true;
                 for slot in active[..count].iter().copied().flatten() {
                     let Some(c) = self.clients[slot].as_mut() else { continue };
@@ -1852,7 +1977,15 @@ impl Arena {
                 self.loading = true;
                 self.loading_slots = active;
                 self.loading_count = count;
-                println!("Loading {:?} for {} players", self.rules.map, count);
+                let seed_n = self.desired_seed_bots(count);
+                if seed_n > 0 {
+                    println!(
+                        "Loading {:?} for {} human(s) + {} seed bot(s)",
+                        self.rules.map, count, seed_n
+                    );
+                } else {
+                    println!("Loading {:?} for {} players", self.rules.map, count);
+                }
                 println!(
                     "[STATS] match_start map={:?} mode={:?} players={}",
                     self.rules.map, self.rules.mode, count
@@ -1864,7 +1997,8 @@ impl Arena {
         }
 
         let count = self.loading_count;
-        if count < if self.loading_warmup { 1 } else { 2 } {
+        let min_load = if self.loading_warmup || self.seed_bots > 0 { 1 } else { 2 };
+        if count < min_load {
             self.reset();
             return None;
         }
@@ -1888,27 +2022,61 @@ impl Arena {
         if statuses[..count].iter().all(|s| s.is_some_and(|st| st.confirmed)) {
             let mut tickets = [None; MAX_PLAYERS];
             let mut team_mask = 0u8;
+            let mut bot_mask = 0u8;
+            let mut red_cnt = 0usize;
+            let mut blue_cnt = 0usize;
             self.seat_profiles = [PlayerProfile::DEFAULT; MAX_PLAYERS];
             for r in 0..count {
                 tickets[r] = Some(statuses[r].unwrap().ticket);
                 if let Some(slot) = self.loading_slots[r] {
                     if let Some(c) = self.clients[slot].as_ref() {
                         self.seat_profiles[r] = c.lobby.profile(Seat::Guest);
-                        if self.rules.mode.is_team() && c.team == 1 {
-                            team_mask |= 1 << r;
+                        if self.rules.mode.is_team() {
+                            if c.team == 1 {
+                                team_mask |= 1 << r;
+                                blue_cnt += 1;
+                            } else {
+                                red_cnt += 1;
+                            }
                         }
                     }
                 }
+            }
+            let warmup = core::mem::take(&mut self.loading_warmup);
+            let bots_needed = if warmup { 0 } else { self.desired_seed_bots(count) };
+            let total_count = (count + bots_needed).min(self.max_players);
+            let is_team = self.rules.mode.is_team();
+            for b_idx in 0..bots_needed {
+                let r = count + b_idx;
+                if r >= total_count {
+                    break;
+                }
+                bot_mask |= 1 << r;
+                let bteam = if is_team {
+                    if red_cnt <= blue_cnt {
+                        red_cnt += 1;
+                        0
+                    } else {
+                        blue_cnt += 1;
+                        1
+                    }
+                } else {
+                    0
+                };
+                if is_team && bteam == 1 {
+                    team_mask |= 1 << r;
+                }
+                self.seat_profiles[r] = seed_bot_profile(b_idx, bteam, is_team);
             }
             self.round_seats = self.loading_slots;
             self.loading = false;
             self.loading_slots = [None; MAX_PLAYERS];
             self.loading_count = 0;
-            let warmup = core::mem::take(&mut self.loading_warmup);
             return Some(Launch {
                 warmup,
-                count,
+                count: total_count,
                 team_mask,
+                bot_mask,
                 slots: self.round_seats,
                 tickets,
             });
@@ -1949,6 +2117,7 @@ struct ServerConfig {
     max_players: usize,
     countdown_secs: u8,
     bot_backfill: bool,
+    seed_bots: usize,
     required_version: GameVersion,
     banlist: Option<PathBuf>,
     password: Option<Vec<u8>>,
@@ -2032,13 +2201,14 @@ fn run() -> Result<(), String> {
         max_players: MAX_PLAYERS,
         countdown_secs: 5,
         bot_backfill: false,
+        seed_bots: 0,
         required_version: MIN_COMPAT_VERSION,
         banlist: None,
         password: None,
         warmup: true,
     };
     let mut password_flag: Option<String> = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(k) = args.next() {
         if k == "--no-discovery" {
             discover = false;
@@ -2046,6 +2216,19 @@ fn run() -> Result<(), String> {
         }
         if k == "--bot-backfill" {
             cfg.bot_backfill = true;
+            continue;
+        }
+        if k == "--seed-bots" {
+            let n = if args.peek().is_some_and(|next| !next.starts_with('-')) {
+                let raw = args.next().unwrap();
+                raw.parse::<usize>().map_err(|_| "Invalid --seed-bots count (0..=7)")?
+            } else {
+                DEFAULT_SEED_BOTS
+            };
+            if n >= MAX_PLAYERS {
+                return Err(format!("--seed-bots must be between 0 and {}", MAX_PLAYERS - 1));
+            }
+            cfg.seed_bots = n;
             continue;
         }
         if k == "--no-warmup" {
@@ -2061,7 +2244,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         let v = args.next().ok_or(
-            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=8, --mode ffa|team|ctf|koth|crazy, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --no-warmup, --friendly-fire, --no-friendly-fire, --require-version BETA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery (skip public --master registration; LAN/direct Ping replies stay on)",
+            "Expected --bind IP:PORT, --packs DIR, --map NAME, --limit 15|25|50, --max-players 2..=8, --mode ffa|team|ctf|koth|crazy|oddball|team-oddball, --variant classic|shotty-snipers|rockets|pistols|swat, --countdown-secs 0..=10, --bot-backfill, --seed-bots [N], --no-warmup, --friendly-fire, --no-friendly-fire, --require-version BETA:1.0.0, --banlist FILE, --password SECRET, --master HOST:PORT, --name NAME, --region REGION, or --no-discovery (skip public --master registration; LAN/direct Ping replies stay on)",
         )?;
         match k.as_str() {
             "--master" => master = Some(v),
@@ -2111,7 +2294,9 @@ fn run() -> Result<(), String> {
                     "ctf" | "flag" => MpMode::CaptureTheFlag,
                     "koth" | "hill" | "king" => MpMode::KingOfTheHill,
                     "crazy" | "crazyking" | "crazy-king" | "ckoth" => MpMode::CrazyKing,
-                    _ => return Err("Mode must be ffa, team, ctf, koth, or crazy".into()),
+                    "oddball" | "ball" => MpMode::Oddball,
+                    "team-oddball" | "teamoddball" | "tball" => MpMode::TeamOddball,
+                    _ => return Err("Mode must be ffa, team, ctf, koth, crazy, oddball, or team-oddball".into()),
                 };
                 if !cfg.rules.mode.valid_score_limit(cfg.rules.score_limit) {
                     cfg.rules.score_limit = cfg.rules.mode.default_score_limit();
@@ -2168,6 +2353,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         max_players,
         countdown_secs,
         bot_backfill,
+        seed_bots,
         required_version,
         banlist,
         password,
@@ -2249,7 +2435,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         countdown_started: None,
         countdown_fast: false,
         lobby_afk_ms: DEFAULT_LOBBY_AFK_MS,
-        bot_backfill,
+        seed_bots: seed_bots.min(max_players.saturating_sub(1)),
         required_version,
         loading: false,
         loading_slots: [None; MAX_PLAYERS],
@@ -2285,13 +2471,14 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
     let mut ver_buf = [0u8; 20];
     let mut gver_buf = [0u8; 20];
     println!(
-        "Listening {bind} {:?} {:?} rotation={:?} max_players={max_players} first to {} countdown={}s bot_backfill={} ff={} ver={} sim={} min_ver={} digest={:08x}",
+        "Listening {bind} {:?} {:?} rotation={:?} max_players={max_players} first to {} countdown={}s bot_backfill={} seed_bots={} ff={} ver={} sim={} min_ver={} digest={:08x}",
         rules.map,
         rules.mode,
         playlist,
         rules.score_limit,
         countdown_secs,
         bot_backfill,
+        arena.seed_bots,
         if rules.friendly_fire { "on" } else { "off" },
         GAME_VERSION.format_str(&mut gver_buf),
         simulation,
@@ -2332,6 +2519,7 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     Map::ChillOut => "CHILL OUT",
                     Map::Wizard => "WIZARD",
                     Map::Damnation => "DAMNATION",
+                    Map::Sidewinder => "SIDEWINDER",
                 };
                 arena.broadcast_system_chat(&format!("NEXT MAP: {map_label}"));
                 println!("Map vote winner -> {winner:?}");
@@ -2368,15 +2556,17 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
             let mut visors = [0u8; MAX_PLAYERS];
             let mut parts = [pack_format::campaign::Armor::STOCK; MAX_PLAYERS];
             for r in 0..launch.count {
-                if let Some(slot) = launch.slots[r] {
-                    if let Some(c) = arena.clients[slot].as_ref() {
-                        let p = c.lobby.profile(Seat::Guest);
-                        colors[r] = p.ffa_color;
-                        helmets[r] = p.helmet;
-                        visors[r] = p.visor_color;
-                        parts[r] = p.armor;
-                    }
-                }
+                let p = if let Some(slot) = launch.slots[r] {
+                    arena.clients[slot]
+                        .as_ref()
+                        .map_or(arena.seat_profiles[r], |c| c.lobby.profile(Seat::Guest))
+                } else {
+                    arena.seat_profiles[r]
+                };
+                colors[r] = p.ffa_color;
+                helmets[r] = p.helmet;
+                visors[r] = p.visor_color;
+                parts[r] = p.armor;
             }
             duel.set_arena_armor_colors(colors);
             duel.set_arena_helmets(helmets);
@@ -2403,12 +2593,14 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     nonce,
                 )
             } else {
-                Round::new(
+                Round::new_seeded(
                     duel,
                     nav,
                     max_players,
                     launch.count,
                     launch.team_mask,
+                    launch.bot_mask,
+                    arena.seed_target_count(),
                     bot_backfill,
                     launch.tickets,
                     nonce,
@@ -2431,12 +2623,21 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
         let step_out = g.step(now);
         // Reconcile any seat that timed out silently inside Round::step so its client slot reopens for JIP.
         let hmask = g.human_mask();
+        let mut timed_out_backfilled = false;
         for r in 0..g.player_count() {
             if (hmask & (1 << r)) == 0 {
                 if let Some(slot) = arena.round_seats[r].take() {
                     arena.release_client(slot);
+                    if (g.bot_mask() & (1 << r)) != 0 {
+                        let bteam = ((g.team_mask() >> r) & 1) as u8;
+                        arena.seat_profiles[r] = arena.pick_unused_seed_bot_profile(r, bteam);
+                        timed_out_backfilled = true;
+                    }
                 }
             }
+        }
+        if timed_out_backfilled {
+            arena.broadcast_live_roster(g, now);
         }
         match step_out {
             Step::Send(packets) => {
@@ -2646,7 +2847,7 @@ mod tests {
             advertiser: None,
             socket,
             manifest: Manifest {
-                maps: Maps::new(123, 0, 0, 0, 0, 0),
+                maps: Maps::new(123, 0, 0, 0, 0, 0, 0),
                 simulation: SIMULATION_REVISION,
                 capabilities: Capabilities::ARENA,
                 profile: PlayerProfile::DEFAULT,
@@ -2658,7 +2859,7 @@ mod tests {
             countdown_started: None,
             countdown_fast: false,
             lobby_afk_ms: DEFAULT_LOBBY_AFK_MS,
-            bot_backfill: false,
+            seed_bots: 0,
             required_version: MIN_COMPAT_VERSION,
             loading: false,
             loading_slots: [None; MAX_PLAYERS],
@@ -3971,6 +4172,262 @@ mod tests {
             let t_active = g.team_mask() & 0b00011;
             let waiting_blues = (r1.team_mask >> 2).count_ones();
             assert_eq!(waiting_blues, if t_active.count_ones() <= 1 { 2 } else { 1 });
+        }
+    }
+
+    mod seed_bots_tests {
+        use super::*;
+        use crate::round::Round;
+        use halo_sim::{multiplayer::Duel, World};
+        use pack_format::campaign::MpMode;
+        use protocol::Message::{Accept, Hello, Progress, Ready};
+
+        fn seeded_arena(max_players: usize, seed_bots: usize, mode: MpMode) -> Arena {
+            let mut s = arena_with_max(max_players);
+            s.rules.mode = mode;
+            s.seed_bots = seed_bots;
+            s.warmup_enabled = true; // Verify seed_bots supersedes solo empty warmup.
+            s.countdown_ms = 0;
+            s
+        }
+
+        fn join_human(s: &mut Arena, id: u32, port: u16, name: &str, ready: bool) -> (usize, u32) {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            s.join(id, addr, 0, false);
+            let slot = s
+                .clients
+                .iter()
+                .position(|c| c.as_ref().is_some_and(|c| c.id == id))
+                .unwrap();
+            let team = s.balanced_team_for_join(slot);
+            let mut m = s.manifest;
+            m.profile = PlayerProfile::from_str_with_color(name, 0);
+            let c = s.clients[slot].as_mut().unwrap();
+            let offer = submit(c, 1, 0, 0, Hello(m));
+            submit(c, 2, 1, offer.session, Accept);
+            c.joined = Some(c.lobby.profile(Seat::Guest));
+            c.team = team;
+            if ready {
+                submit(c, 3, 2, offer.session, Ready(true));
+            }
+            (slot, offer.session)
+        }
+
+        fn fake_ticket(i: usize, rules: Rules) -> LoadTicket {
+            LoadTicket {
+                session: i as u32 + 100,
+                attempt: 1,
+                revision: 1,
+                round: 1,
+                digest: 1,
+                rules,
+                seat: Seat::Host,
+            }
+        }
+
+        fn packs() -> Option<(Vec<u8>, Vec<u8>)> {
+            let dir = std::env::var("HALO_TEST_PACKS")
+                .ok()
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .map(|h| format!("{h}/.config/ppsspp/PSP/GAME/HALO/packs"))
+                })?;
+            let bsp = std::fs::read(format!("{dir}/beavercreek/bsp0.hpak")).ok()?;
+            let props = std::fs::read(format!("{dir}/beavercreek/props.hpak")).ok()?;
+            Some((bsp, props))
+        }
+
+        #[test]
+        fn solo_join_populates_five_ready_bots_and_keeps_honest_human_count() {
+            let mut s = seeded_arena(8, DEFAULT_SEED_BOTS, MpMode::TeamSlayer);
+            join_human(&mut s, 101, 34101, "CHIEF", false);
+
+            // Server browser / directory always reports real humans ONLY (1/8, never 6/8).
+            assert_eq!(s.occupied_count(), 1);
+            assert_eq!(s.seed_target_count(), 6);
+            assert_eq!(s.desired_seed_bots(1), 5);
+
+            // Roster has 1 unready human + 5 READY [BOT] seats in an 8-player lobby (3v3 balanced).
+            let (roster, _other_prof, other_ready) = s.build_roster_for(0, 0);
+            assert_eq!(roster.max_players, 8);
+            assert_eq!(roster.count, 6);
+            assert_eq!(roster.local_seat, 0);
+            assert!(!roster.warmup);
+            assert!(other_ready, "all 5 seed bots are already READY");
+            assert_eq!(roster.ready_mask, 0b0011_1110, "only the real player is not ready");
+            assert_eq!(roster.slots[0].as_str(), "CHIEF");
+            assert_eq!(roster.team_mask.count_ones(), 3, "balanced 3v3 teams");
+            let expected_names = ["SARGE", "CABOOSE", "TUCKER", "CHURCH", "SIMMONS"];
+            for (i, expected) in expected_names.iter().enumerate() {
+                let p = roster.slots[1 + i];
+                assert_eq!(p.as_str(), *expected);
+                assert_eq!(p.service_tag_str(), "BOT");
+            }
+
+            // Unready solo player waits in the lobby (never auto-launched without pressing READY).
+            assert!(s.poll(1_000, None).is_none());
+            assert!(!s.loading);
+
+            // Joining a 2nd human swaps 1 bot out in the lobby (still 6 combatants = 2H + 4B, 3v3).
+            join_human(&mut s, 102, 34102, "ARBITER", false);
+            assert_eq!(s.occupied_count(), 2);
+            let (r2, _, _) = s.build_roster_for(0, 0);
+            assert_eq!(r2.count, 6);
+            assert_eq!(r2.ready_mask, 0b0011_1100, "both humans unready, 4 remaining bots READY");
+            assert_eq!(r2.team_mask.count_ones(), 3);
+        }
+
+        #[test]
+        fn solo_ready_launches_six_seat_seeded_match_and_jip_swaps_one_for_one() {
+            let mut s = seeded_arena(8, DEFAULT_SEED_BOTS, MpMode::TeamSlayer);
+            let (slot0, sess0) = join_human(&mut s, 201, 34201, "CHIEF", true);
+            assert_eq!(slot0, 0);
+
+            // Poll syncs Seat::Host = READY (bots are ready) and immediately starts loading.
+            assert!(s.poll(100, None).is_none());
+            assert!(s.loading, "solo READY human with 5 ready bots launches immediately");
+            assert!(!s.loading_warmup, "seeded match launches Live, not empty Warmup");
+            assert_eq!(s.loading_count, 1);
+
+            // Simulate client confirming map load via Progress(Loaded) + Progress(Confirmed).
+            let t = s.clients[0].as_ref().unwrap().lobby.load_status().unwrap().ticket;
+            submit(
+                s.clients[0].as_mut().unwrap(),
+                4,
+                150,
+                sess0,
+                Progress {
+                    round: t.round,
+                    digest: t.digest,
+                    stage: LoadStage::Loaded,
+                },
+            );
+            assert!(s.poll(160, None).is_none());
+            submit(
+                s.clients[0].as_mut().unwrap(),
+                5,
+                170,
+                sess0,
+                Progress {
+                    round: t.round,
+                    digest: t.digest,
+                    stage: LoadStage::Confirmed,
+                },
+            );
+            let launch = s.poll(180, None).expect("Launch ready");
+            assert!(!launch.warmup);
+            assert_eq!(launch.count, 6);
+            assert_eq!(launch.bot_mask, 0b0011_1110);
+            assert_eq!(launch.team_mask.count_ones(), 3);
+            assert_eq!(s.seat_profiles[0].as_str(), "CHIEF");
+            for r in 1..6 {
+                assert_eq!(s.seat_profiles[r].service_tag_str(), "BOT");
+            }
+
+            // Test live Round JIP 1-for-1 bot swap + disconnect backfill on real cooked BSP.
+            let Some((bsp, props)) = packs() else {
+                return;
+            };
+            let mut world = World::new([0.; 3], 0.);
+            let duel =
+                Duel::from_map_arena(&mut world, s.rules, launch.count, 0, launch.team_mask, &bsp, &props)
+                    .unwrap();
+            let mut g = Round::new_seeded(
+                duel,
+                &[],
+                8,
+                launch.count,
+                launch.team_mask,
+                launch.bot_mask,
+                s.seed_target_count(),
+                false,
+                launch.tickets,
+                777,
+            );
+            assert_eq!(g.player_count(), 6);
+            assert_eq!(g.human_count(), 1);
+            assert_eq!(g.bot_mask(), 0b0011_1110);
+            assert!(g.can_continue());
+
+            // Advance past the initial 3s countdown (echoing seat 0's beacons like a real client,
+            // and exercising live seed-bot AI stepping too).
+            let mut now_ms = 1_000u32;
+            for _ in 0..160 {
+                if let crate::round::Step::Send(pkts) = g.step(now_ms) {
+                    if let Some(pkt) = pkts[0] {
+                        if matches!(pkt.body, halo_net::play::Body::ArenaCountdown { .. }) {
+                            let mut buf = [0u8; halo_net::play::MAX_BYTES];
+                            let echo = halo_net::play::Packet {
+                                start: pkt.start,
+                                tick: pkt.tick,
+                                body: halo_net::play::Body::Ack,
+                            }
+                            .encode(launch.tickets[0].unwrap(), &mut buf)
+                            .unwrap();
+                            g.receive(0, echo, now_ms + 10);
+                        }
+                    }
+                }
+                now_ms += 34;
+                if g.accepts_jip() {
+                    break;
+                }
+            }
+            assert!(g.accepts_jip(), "seeded round opens for JIP right after countdown");
+            assert_eq!(g.human_count(), 1);
+            assert_eq!(g.bot_mask(), 0b0011_1110);
+
+            // 5 more humans JIP in one by one -> each replaces a bot 1-for-1 until 6/6 humans = 100% PvP!
+            for idx in 1..=5usize {
+                let name = format!("HUMAN{idx}");
+                let (slot, _) = join_human(&mut s, 210 + idx as u32, 34210 + idx as u16, &name, true);
+                let prof = s.clients[slot].as_ref().unwrap().lobby.profile(Seat::Guest);
+                let r = g
+                    .join_in_progress(fake_ticket(idx, s.rules), prof, 2_000 + idx as u32 * 50)
+                    .expect("JIP replaces bot");
+                s.round_seats[r] = Some(slot);
+                s.seat_profiles[r] = prof;
+                assert_eq!(g.player_count(), 6, "1-for-1 swap keeps 6 total seats");
+                assert_eq!(g.human_count(), 1 + idx);
+                assert_eq!(g.bot_mask().count_ones() as usize, 5 - idx);
+                assert_eq!(s.occupied_count(), 1 + idx, "directory count tracks real humans only");
+            }
+            assert_eq!(g.bot_mask(), 0, "at 6 humans the match is 100% PvP");
+
+            // 7th human JIPs in -> expands cleanly into seat 6 (7 humans, 0 bots).
+            let (slot6, _) = join_human(&mut s, 220, 34220, "HUMAN6", true);
+            let prof7 = s.clients[slot6].as_ref().unwrap().lobby.profile(Seat::Guest);
+            let r7 = g
+                .join_in_progress(fake_ticket(6, s.rules), prof7, 2_500)
+                .expect("7th human expands");
+            s.round_seats[r7] = Some(slot6);
+            s.seat_profiles[r7] = prof7;
+            assert_eq!(g.player_count(), 7);
+            assert_eq!(g.human_count(), 7);
+            assert_eq!(g.bot_mask(), 0);
+
+            // Dropping from 7 humans -> 6 humans stays 100% PvP (no bot added above seed target).
+            s.disconnect(slot6, Some(&mut g));
+            assert_eq!(g.human_count(), 6);
+            assert_eq!(g.bot_mask(), 0);
+
+            // Dropping from 6 humans -> 5 humans backfills the departed seat with a [BOT] keeping 6 active.
+            s.disconnect(5, Some(&mut g));
+            assert_eq!(g.human_count(), 5);
+            assert_eq!(g.bot_mask().count_ones(), 1);
+            let bot_seat = g.bot_mask().trailing_zeros() as usize;
+            assert_eq!(s.seat_profiles[bot_seat].service_tag_str(), "BOT");
+
+            // Remaining humans leave one by one -> last human stops round cleanly.
+            for slot in 1..5 {
+                s.disconnect(slot, Some(&mut g));
+                assert!(g.can_continue());
+            }
+            assert_eq!(g.human_count(), 1);
+            s.disconnect(0, Some(&mut g));
+            assert!(!g.can_continue(), "last human leaving aborts seeded round cleanly");
+            assert_eq!(s.occupied_count(), 0);
         }
     }
 }

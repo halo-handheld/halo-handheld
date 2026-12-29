@@ -622,6 +622,7 @@ mod phase9_campaign_timing_tests {
             pack_format::campaign::CHILL_OUT_MISSION_ID,
             pack_format::campaign::WIZARD_MISSION_ID,
             pack_format::campaign::DAMNATION_MISSION_ID,
+            pack_format::campaign::SIDEWINDER_MISSION_ID,
         ] {
             let mut w = World::new([0.0, 0.0, 0.1], 0.0);
             w.script_vm.mission_id = mid;

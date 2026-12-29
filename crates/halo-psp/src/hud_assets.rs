@@ -284,6 +284,62 @@ pub unsafe fn draw_sprite_oriented(
     );
 }
 
+/// Draw a HUD atlas sprite centered at `(cx, cy)` oriented along unit outward normal `(ux, uy)`
+/// (`(0, 1)` = bottom, `(1, 0)` = right, `(0, -1)` = top, `(-1, 0)` = left) in one 2-tri 2D GE call.
+pub unsafe fn draw_sprite_rotated(
+    id: HudSpriteId,
+    cx: f32,
+    cy: f32,
+    half_len: f32,
+    half_thick: f32,
+    ux: f32,
+    uy: f32,
+    color_abgr: u32,
+) {
+    let Some(rc) = sprite_rect(id) else {
+        return;
+    };
+    let u0 = rc.u as i16;
+    let v0 = rc.v as i16;
+    let u1 = (rc.u + rc.w) as i16;
+    let v1 = (rc.v + rc.h) as i16;
+
+    let verts = sys::sceGuGetMemory((6 * core::mem::size_of::<HudSpriteVert>()) as i32)
+        as *mut HudSpriteVert;
+    if verts.is_null() {
+        return;
+    }
+    let tx = uy * half_len;
+    let ty = -ux * half_len;
+    let nx = ux * half_thick;
+    let ny = uy * half_thick;
+    let p0 = ((cx - tx - nx + 0.5) as i16, (cy - ty - ny + 0.5) as i16);
+    let p1 = ((cx + tx - nx + 0.5) as i16, (cy + ty - ny + 0.5) as i16);
+    let p2 = ((cx + tx + nx + 0.5) as i16, (cy + ty + ny + 0.5) as i16);
+    let p3 = ((cx - tx + nx + 0.5) as i16, (cy - ty + ny + 0.5) as i16);
+
+    let v_tl = HudSpriteVert { u: u0, v: v0, color: color_abgr, x: p0.0, y: p0.1, z: 0, _pad: 0 };
+    let v_tr = HudSpriteVert { u: u1, v: v0, color: color_abgr, x: p1.0, y: p1.1, z: 0, _pad: 0 };
+    let v_br = HudSpriteVert { u: u1, v: v1, color: color_abgr, x: p2.0, y: p2.1, z: 0, _pad: 0 };
+    let v_bl = HudSpriteVert { u: u0, v: v1, color: color_abgr, x: p3.0, y: p3.1, z: 0, _pad: 0 };
+    verts.add(0).write(v_tl);
+    verts.add(1).write(v_tr);
+    verts.add(2).write(v_br);
+    verts.add(3).write(v_tl);
+    verts.add(4).write(v_br);
+    verts.add(5).write(v_bl);
+    sys::sceGuDrawArray(
+        GuPrimitive::Triangles,
+        VertexType::TEXTURE_16BIT
+            | VertexType::COLOR_8888
+            | VertexType::VERTEX_16BIT
+            | VertexType::TRANSFORM_2D,
+        6,
+        ptr::null(),
+        verts as *const c_void,
+    );
+}
+
 #[inline]
 unsafe fn draw_uv_quad(
     u0: i16,

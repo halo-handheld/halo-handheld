@@ -12,12 +12,23 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
-
-### Bug fixes:
+*`SIMULATION_REVISION = 22` (breaking wire/sim cut; requires updating `EBOOT.PBP` and re-running the installer to refresh `packs/`)*
 
 ### New features:
+- Added **Sidewinder**, the iconic snowy horseshoe canyon multiplayer map with Warthogs, Ghosts, Scorpions, teleporters, full Capture the Flag / King of the Hill / Oddball support, and retail map preview art.
+- Added **Oddball** and **Team Oddball** multiplayer game modes (offline bots, Ad Hoc LAN, and online servers) featuring the authentic 1st- and 3rd-person skull models, 80-damage melee bash, drop/toss and 40-second untouched reset, carrier/escort/intercept bot AI, Jeff Steitzer announcer lines, and live hold-time HUD & scoreboard tracking.
+- Added **Instant-Action Seed Bots** (`--seed-bots [N]`, default `5` bots in 8-player lobbies) on `halo-server`: when a solo player joins a seeded lobby, 5 clearly labeled `[BOT]` Spartans (`SARGE [BOT]`, `CABOOSE [BOT]`, `TUCKER [BOT]`, `CHURCH [BOT]`, `SIMMONS [BOT]`) populate ready seats immediately so the human player is the only one not ready; real humans joining swap out bots 1-for-1 until 6+ humans make the match 100% PvP, Server Browser player counts always reflect real humans only (`1/8`, never `6/8`), and seed bot aim/burst tuning is gently softened for fun solo drop-in matches (works server-only with existing `BETA 1.0.0` / `1.0.1` clients too).
 
 ### Improvements:
+- Upgraded classic Halo CE reticle targeting feedback: reticle now turns red when aiming at occupied enemy vehicles (Warthogs, Ghosts, Scorpions, Banshees) and Rocket Launcher targets within range, and turns green when aiming over friendly teammates (0 FPS cost).
+- Added per-map atmospheric fog and sky color grading (crisp icy-blue snow haze on Sidewinder, warm sunlit canyon haze on Blood Gulch, and deep violet-teal / purple-indigo depth fog on Damnation, Chill Out, and Hang 'Em High) with zero extra draw calls.
+- Added offline mipmap sharpening and gentle lightmap contrast tuning in `halo-cook` so level textures and lighting look noticeably crisper on PSP with zero runtime FPS cost.
+- Upgraded the shield-break / low-health HUD warning with smooth color pulsing and replaced the 4-way hit indicator with a smooth 360-degree directional hit arc with impact flash and ease-out fade.
+- Overhauled 3rd-person Spartan animations for bots and multiplayer players using the full retail Halo CE animation set (4-way directional running/strafing/backpedaling, turn-in-place footwork, jump/airborne & soft/hard landing recovery, real articulated crouch for rifles/pistols/rockets, Pistol & Rocket stances, retail upper-body reload, melee/flag/oddball bash, weapon swap/ready, and running grenade-throw clips, Scorpion driver & Warthog passenger weapon poses with steering/turret pitch, upper-body hit flinch, varied death collapses, smooth clip crossfading, and a fix preventing running Spartans from freezing their legs while firing).
+
+### Bug fixes:
+- Fixed mission availability masks from 16-bit to 32-bit so Sidewinder and future multiplayer maps above mission ID 15 are properly discovered, synced, and playable online and offline.
+- Expanded multiplayer pickup networking capacity (`32 -> 48` map pickups) so large vehicle maps like Sidewinder synchronize all 37 retail pickups cleanly inside the standard UDP packet budget.
 
 ---
 

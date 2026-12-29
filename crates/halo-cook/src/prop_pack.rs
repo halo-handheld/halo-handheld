@@ -299,8 +299,29 @@ fn build_pack_gameplay(map: &HaloMap) -> (PackGameplayGlobals, PackStartingProfi
 }
 
 pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), String> {
+    cook_props_pack_inner(map, None)
+}
+
+/// Cook a sliced, campaign-free `props.hpak` for standalone Firefight arenas:
+/// keeps ONLY skybox + natural arena scenery (trees, rocks, Forerunner props) inside `slice_xy`,
+/// strips campaign escape pods/wrecks/doors/pickups, and pre-cooks Firefight pickup models!
+pub fn cook_firefight_props_pack(
+    map: &HaloMap,
+    slice_xy: ([f32; 2], [f32; 2]),
+) -> Result<(Vec<u8>, CookedPropStats), String> {
+    cook_props_pack_inner(map, Some(slice_xy))
+}
+
+fn cook_props_pack_inner(
+    map: &HaloMap,
+    ff_slice: Option<([f32; 2], [f32; 2])>,
+) -> Result<(Vec<u8>, CookedPropStats), String> {
     let (gameplay, starting_profile) = build_pack_gameplay(map);
-    let raw_names = extract_object_names(map);
+    let raw_names = if ff_slice.is_some() {
+        Vec::new()
+    } else {
+        extract_object_names(map)
+    };
     let placed = extract_placed_objects(map);
 
     // Pre-compute gameplay BSP AABBs so each placement gets an accurate `bsp_mask`!
@@ -1563,6 +1584,35 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
     let mut variant_cache: std::collections::HashMap<String, Vec<i16>> = std::collections::HashMap::new();
     let mut variant_seq: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for obj in &placed {
+        if let Some(([xmin, xmax], [ymin, ymax])) = ff_slice {
+            // Standalone Firefight arena: ONLY keep natural scenery inside the arena slice;
+            // drop ALL campaign machines/doors, campaign weapon/equipment placements, and Bumblebee crash wreckage!
+            if !matches!(obj.kind, PlacedObjectKind::Scenery) {
+                continue;
+            }
+            if obj.pos[0] < xmin || obj.pos[0] > xmax || obj.pos[1] < ymin || obj.pos[1] > ymax {
+                continue;
+            }
+            // Strip floating sky-level campaign objects (z > 76) and named campaign HaloScript props!
+            if obj.pos[2] > 76.0 || obj.name_index >= 0 {
+                continue;
+            }
+            let tlow = obj.tag_path.to_ascii_lowercase();
+            if tlow.contains("lifeboat")
+                || tlow.contains("bumblebee")
+                || tlow.contains("escape")
+                || tlow.contains("pelican")
+                || tlow.contains("corpse")
+                || tlow.contains("marine")
+                || tlow.contains("crewman")
+                || tlow.contains("warthog")
+                || tlow.contains("c_dropship")
+                || tlow.contains("banshee")
+                || tlow.contains("pod")
+            {
+                continue;
+            }
+        }
         let (kind, subtype, extra_flags) = match obj.kind {
             PlacedObjectKind::Scenery => (PROP_KIND_SCENERY, 0u8, 0u16),
             PlacedObjectKind::Machine => {
@@ -1702,7 +1752,7 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
         "weapons\\pistol\\pistol",
         "weapons\\plasma rifle\\plasma rifle",
         "weapons\\plasma pistol\\plasma pistol",
-        "powerups\\health pack\\healthpack",
+        "powerups\\healthpack\\healthpack",
         "powerups\\over shield\\over shield",
         "weapons\\frag grenade\\frag grenade",
         "powerups\\assault rifle ammo\\assault rifle ammo",
@@ -1710,8 +1760,53 @@ pub fn cook_props_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedPropStats), Stri
     ];
     let mut pickup_model_idx = [u16::MAX; 9];
     for (di, dp) in drop_paths.iter().enumerate() {
-        if let Some(midx) = cook_model(dp, 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
+        let midx = cook_model(dp, 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys)
+            .or_else(|| {
+                if di == 4 {
+                    cook_model("powerups\\health pack\\healthpack", 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys)
+                } else {
+                    None
+                }
+            });
+        if let Some(midx) = midx {
             pickup_model_idx[di] = midx;
+        }
+    }
+    // For standalone Firefight arenas, also pre-cook Sniper Rifle 3P model so fort weapon racks render cleanly!
+    if ff_slice.is_some() {
+        if let Some(midx) = cook_model("weapons\\sniper rifle\\sniper rifle", 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
+            placements.push(PackPropPlacement {
+                kind: PROP_KIND_WEAPON,
+                subtype: WEAP_SUB_SNIPER,
+                model_index: midx,
+                name_index: -1,
+                bsp_mask: 0,
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                radius: models[midx as usize].radius,
+                transition_ticks: 0,
+                open_hold_ticks: 0,
+                flags: PROP_FLAG_NOT_PLACED_AUTO,
+                power_group: -1,
+                pos_group: -1,
+            });
+        }
+        if pickup_model_idx[4] != u16::MAX {
+            placements.push(PackPropPlacement {
+                kind: PROP_KIND_EQUIPMENT,
+                subtype: EQIP_SUB_HEALTH_PACK,
+                model_index: pickup_model_idx[4],
+                name_index: -1,
+                bsp_mask: 0,
+                pos: [0.0; 3],
+                rot: [0.0; 3],
+                radius: models[pickup_model_idx[4] as usize].radius,
+                transition_ticks: 0,
+                open_hold_ticks: 0,
+                flags: PROP_FLAG_NOT_PLACED_AUTO,
+                power_group: -1,
+                pos_group: -1,
+            });
         }
     }
     // Always cook 3P Needler model on maps that contain `weapons\needler\needler` so Needler Grunts/Elites

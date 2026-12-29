@@ -141,7 +141,7 @@ Want to run a private room for friends or a public community lobby? Build `halo-
 
 - **Private / Direct IP only:** Add `--no-discovery`, forward **UDP `27400`**, and have friends press **`[SELECT]`** inside **Multiplayer → Server Browser** to enter your IP/port.
 - **Public Server Browser:** Add `--master master.pocketce.win:27450 --name "MY SERVER" --region us-east` (or host your own `halo-directory`).
-- **Modes & Variants:** `--mode ffa|team|ctf|koth`, `--variant classic|shotty-snipers|rockets|pistols|swat`, `--bot-backfill`, `--banlist /path/to/banlist.txt`, `--require-version ALPHA:2.1.0`.
+- **Modes & Variants:** `--mode ffa|team|ctf|koth|crazy|oddball|team-oddball`, `--variant classic|shotty-snipers|rockets|pistols|swat`, `--seed-bots [N]` (default 5 ready `[BOT]` seats, 1-for-1 human JIP swap, honest human player count), `--bot-backfill`, `--banlist /path/to/banlist.txt`, `--require-version BETA:1.0.0`.
 
 Full walkthrough, flag table, example playlists, and LAN/VPS tips: **[docs/dedicated-server.md](docs/dedicated-server.md)**.
 

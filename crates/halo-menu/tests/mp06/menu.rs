@@ -24,7 +24,7 @@ struct Console<'a> {
 impl<'a> Console<'a> {
     fn new(scratch: &'a mut Scratch) -> Self {
         install(None);
-        let mut menu = MenuState::new(MenuScreen::MultiplayerHome, u16::MAX, false);
+        let mut menu = MenuState::new(MenuScreen::MultiplayerHome, u32::MAX, false);
         let network = Network::attach(&mut menu, Platform::new(scratch));
         let font = std::env::var_os("HALO_TEST_PACKS")
             .map(|dir| std::fs::read(std::path::Path::new(&dir).join("ui/ui.hpak")).unwrap());
@@ -267,6 +267,7 @@ fn mp06d_map_failures_and_wlan_off_return_an_actionable_message() {
         c.files.remove("chillout/props.hpak");
         c.files.remove("wizard/props.hpak");
         c.files.remove("damnation/props.hpak");
+        c.files.remove("sidewinder/props.hpak");
     });
     ui.tap(DOWN);
     ui.tap(DOWN);
@@ -333,7 +334,7 @@ fn mp06d_host_restricts_drafts_to_shared_maps_and_paged_rooms_preserve_focus() {
     let mut scratch = Scratch::new();
     let mut ui = Console::new(&mut scratch);
     let mut remote = content();
-    remote.maps = halo_net::lobby::Maps::new(remote.maps[halo_net::lobby::Map::BattleCreek], 0, 0, 0, 0, 0);
+    remote.maps = halo_net::lobby::Maps::new(remote.maps[halo_net::lobby::Map::BattleCreek], 0, 0, 0, 0, 0, 0);
     let mut guest = Guest::new(LOCAL, remote, 1, 0).unwrap();
     ui.start(true);
     receive(guest.poll(&mut Lobby::new(), ui.now).unwrap());
@@ -386,7 +387,7 @@ fn mp08e_playable_lobby_starts_load_cancels_and_restarts_with_fresh_ticket() {
     let _guard = setup();
     let mut scratch = Scratch::new();
     install(None);
-    let mut menu = MenuState::new(MenuScreen::MultiplayerHome, u16::MAX, false);
+    let mut menu = MenuState::new(MenuScreen::MultiplayerHome, u32::MAX, false);
     let mut network = Network::attach(&mut menu, Platform::new(&mut scratch));
     network = network.with_play(&mut menu);
     let font = std::env::var_os("HALO_TEST_PACKS")
@@ -459,7 +460,7 @@ fn mp08e_playable_guest_one_click_join_skips_peer_and_offer_screens() {
     let _guard = setup();
     let mut scratch = Scratch::new();
     install(None);
-    let mut menu = MenuState::new(MenuScreen::MultiplayerHome, u16::MAX, false);
+    let mut menu = MenuState::new(MenuScreen::MultiplayerHome, u32::MAX, false);
     let mut network = Network::attach(&mut menu, Platform::new(&mut scratch));
     network = network.with_play(&mut menu);
     let mut ui = Console { menu, network, now: 0, font: None };

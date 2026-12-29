@@ -30,6 +30,7 @@ const MP_MAPS: &[&str] = &[
     "chillout",
     "wizard",
     "damnation",
+    "sidewinder",
 ];
 /// `a30.map` is included in MP mode because Blood Gulch extracts the retail Xbox Banshee from it.
 const REQUIRED_MAPS_MP: &[&str] = &[
@@ -41,6 +42,7 @@ const REQUIRED_MAPS_MP: &[&str] = &[
     "chillout",
     "wizard",
     "damnation",
+    "sidewinder",
 ];
 const USER_SAVE_MARKERS: &[&str] = &["profile.bin", "stats.bin", "controls.bin", "server.txt"];
 
@@ -895,6 +897,23 @@ fn build_worker(
             run_self_cook(&state, &[s(m)?, "--props".into(), "--out".into(), m_out.to_string_lossy().into_owned()])?;
         }
 
+        // 3b. Auto-cook standalone sliced Firefight arena (`packs/ff_halo/`) whenever `a30.map` is present
+        if let Ok(a30_src) = s("a30") {
+            let ff_out = packs_dir.join("ff_halo");
+            fs::create_dir_all(&ff_out)
+                .map_err(|e| format!("Could not create {}: {}", ff_out.display(), e))?;
+            advance(&state, &mut step_idx, "Building Firefight arena (ff_halo)...".to_string());
+            run_self_cook(
+                &state,
+                &[
+                    a30_src,
+                    "--firefight-halo".into(),
+                    "--out".into(),
+                    ff_out.to_string_lossy().into_owned(),
+                ],
+            )?;
+        }
+
         // 4. Copy EBOOT.PBP + ERROR_CODES.txt
         if !packs_only {
             advance(&state, &mut step_idx, "Packaging EBOOT.PBP...".to_string());
@@ -1453,10 +1472,15 @@ fn handle_client(mut stream: TcpStream, token: &str, state: &Arc<Mutex<BuildStat
             cfg.last_target_mode = target_mode;
             save_config(&cfg);
 
-            // Step counts: (1 if ISO) + 3 (ui, hud, fp) + 6 (MP maps) + (1 if EBOOT) + (1 if install)
+            let has_a30 = match &source {
+                MapSource::Folder { files, .. } => files.contains_key("a30"),
+                MapSource::Iso { entries, .. } => entries.contains_key("a30"),
+            };
+            // Step counts: (1 if ISO) + 3 (ui, hud, fp) + 6 (MP maps) + (1 if ff_halo) + (1 if EBOOT) + (1 if install)
             let total_steps = (if matches!(source, MapSource::Iso { .. }) { 1 } else { 0 })
                 + 3
                 + MP_MAPS.len()
+                + (if has_a30 { 1 } else { 0 })
                 + (if packs_only { 0 } else { 1 })
                 + (if install_target.is_some() { 1 } else { 0 });
 

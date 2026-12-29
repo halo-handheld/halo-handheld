@@ -392,6 +392,14 @@ pub fn cook_ui_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedUiStats), String> {
             dst_h: 128,
             fmt: UI_FMT_RGB565,
         },
+        SpriteJob {
+            id: UiSpriteId::MpThumbSidewinder,
+            path: "ui\\shell\\bitmaps\\mp_map_grafix",
+            sub: 1,
+            dst_w: 128,
+            dst_h: 128,
+            fmt: UI_FMT_RGB565,
+        },
     ];
 
     let mut sprite_descs: Vec<UiSpriteDesc> = Vec::new();
@@ -417,7 +425,8 @@ pub fn cook_ui_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedUiStats), String> {
             | UiSpriteId::MpThumbHangEmHigh
             | UiSpriteId::MpThumbChillOut
             | UiSpriteId::MpThumbWizard
-            | UiSpriteId::MpThumbDamnation => crop_bitmap_bounds(&raw_bm, false, 0),
+            | UiSpriteId::MpThumbDamnation
+            | UiSpriteId::MpThumbSidewinder => crop_bitmap_bounds(&raw_bm, false, 0),
             _ => raw_bm,
         };
         let rgba = resample_rgba(&bm, job.dst_w, job.dst_h);

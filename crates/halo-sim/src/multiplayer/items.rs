@@ -37,7 +37,10 @@ pub(super) struct Items {
 // paths into fallback subtypes. Audited against supplied Xbox maps.
 fn placement(p: &PackPropPlacement, hdr: &PropPackHeader, map: u8) -> Option<(u8, u16)> {
     if p.flags & PROP_FLAG_NOT_PLACED_AUTO != 0 || p.bsp_mask & 1 == 0 { return None; }
-    let gulch = map == pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+    let big_map = matches!(
+        map,
+        pack_format::campaign::BLOOD_GULCH_MISSION_ID | pack_format::campaign::SIDEWINDER_MISSION_ID
+    );
     let mut sub = p.subtype;
     let seconds = match (p.kind, sub) {
         (PROP_KIND_WEAPON, WEAP_SUB_AR) if p.model_index != hdr.pickup_model_idx[0] => return None,
@@ -47,8 +50,8 @@ fn placement(p: &PackPropPlacement, hdr: &PropPackHeader, map: u8) -> Option<(u8
             180
         }
         (PROP_KIND_EQUIPMENT, EQIP_SUB_OVERSHIELD | EQIP_SUB_ACTIVE_CAMO) => 60,
-        (PROP_KIND_WEAPON, WEAP_SUB_SNIPER) if gulch => 120,
-        (PROP_KIND_WEAPON, WEAP_SUB_ROCKET) => if gulch { 90 } else { 120 },
+        (PROP_KIND_WEAPON, WEAP_SUB_SNIPER) if big_map => 120,
+        (PROP_KIND_WEAPON, WEAP_SUB_ROCKET) => if big_map { 90 } else { 120 },
         (PROP_KIND_WEAPON, 0..=WEAP_SUB_SHOTGUN)
         | (PROP_KIND_EQUIPMENT, 0..=EQIP_SUB_ACTIVE_CAMO) => 30,
         _ => return None,

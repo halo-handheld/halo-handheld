@@ -3,7 +3,7 @@ use crate::lobby::{Lobby, Seat};
 
 const BUILD: Manifest = Manifest {
     simulation: 7,
-    maps: Maps::new(11, 10, 12, 13, 14, 15),
+    maps: Maps::new(11, 10, 12, 13, 14, 15, 16),
     capabilities: Capabilities::ALL,
     profile: PlayerProfile::DEFAULT,
 };
@@ -65,9 +65,18 @@ fn golden_bytes_round_trip_and_reject_every_truncation() {
         mode: MpMode::CrazyKing, score_limit: 120,
         bots: Bots::One(Difficulty::Heroic), ..Rules::DUEL
     };
+    let oddball = Rules {
+        mode: MpMode::Oddball, score_limit: 120,
+        bots: Bots::Off, map: Map::Sidewinder, ..Rules::DUEL
+    };
+    let team_oddball = Rules {
+        mode: MpMode::TeamOddball, score_limit: 180,
+        bots: Bots::Two(Difficulty::Normal), map: Map::Sidewinder, ..Rules::DUEL
+    };
     for message in [
         Message::Hello(BUILD), Message::Offer(Rules::DUEL), Message::Offer(teams),
         Message::Offer(teams_ff), Message::Offer(classic_koth), Message::Offer(crazy_king),
+        Message::Offer(oddball), Message::Offer(team_oddball),
         Message::Accept, Message::Ready(false), Message::Leave,
         Message::State {
             rules: teams,
@@ -128,7 +137,7 @@ fn strict_rules_and_reserved_bits() {
     buf[27] = 1;
     assert_eq!(Packet::decode(&buf[..len]), Err(Error::Rules));
     let hlen = hello().encode(&mut buf).unwrap().len();
-    buf[24 + 28] = 4;
+    buf[24 + 32] = 4;
     assert_eq!(Packet::decode(&buf[..hlen]), Err(Error::Fields));
 }
 
@@ -158,14 +167,14 @@ fn incompatible_peers_do_not_reserve_the_seat() {
     let mut room = Lobby::new();
     for (manifest, reason) in [
         (Manifest { simulation: 8, ..BUILD }, Refusal::Simulation),
-        (Manifest { maps: Maps::new(0, 10, 12, 13, 14, 15), ..BUILD }, Refusal::Map),
-        (Manifest { maps: Maps::new(88, 10, 12, 13, 14, 15), ..BUILD }, Refusal::Map),
+        (Manifest { maps: Maps::new(0, 10, 12, 13, 14, 15, 16), ..BUILD }, Refusal::Map),
+        (Manifest { maps: Maps::new(88, 10, 12, 13, 14, 15, 16), ..BUILD }, Refusal::Map),
     ] {
         let p = Packet { message: Message::Hello(manifest), ..hello() };
         let refusal = send(&mut host, &mut room, B, 0, p).unwrap().unwrap();
         assert_eq!(refusal.message, Message::Reject(reason));
     }
-    let limited = Manifest { capabilities: Capabilities::DUEL, maps: Maps::new(11, 0, 0, 0, 0, 0), ..BUILD };
+    let limited = Manifest { capabilities: Capabilities::DUEL, maps: Maps::new(11, 0, 0, 0, 0, 0, 0), ..BUILD };
     let pkt = Packet { message: Message::Hello(limited), ..hello() };
     send(&mut host, &mut room, A, 1, pkt).unwrap();
     assert_eq!(host.check_rules(Rules::DUEL), Ok(()));
@@ -448,7 +457,7 @@ fn password_token_is_salted_by_attempt_and_plaintext_never_hits_the_wire() {
     assert_eq!(ta, password_token(SECRET, 5));
     let mut buf = [0; MAX_PACKET];
     let bytes = a.encode(&mut buf).unwrap();
-    assert_eq!(bytes.len(), HEADER + 59);
+    assert_eq!(bytes.len(), HEADER + HELLO_LOCKED_LEN);
     assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET));
     assert!(!bytes.windows(4).any(|w| w == b"MOSS"));
     // A token captured for one attempt cannot be replayed under another attempt id.
@@ -482,20 +491,20 @@ fn service_tags_ride_hello_hello_locked_state_and_roster_at_exact_offsets() {
     assert_eq!(tagged.service_tag_str(), "S06");
     let mut buf = [0u8; MAX_PACKET];
 
-    // Hello: 29 manifest bytes + 22-byte tagged profile = 51; tag at payload 47..51.
+    // Hello: 33 manifest bytes + 22-byte tagged profile = 55; tag at payload 51..55.
     let build = Manifest { profile: tagged, ..BUILD };
     let pkt = Packet { message: Message::Hello(build), ..hello() };
     let wire = pkt.encode(&mut buf).unwrap();
-    assert_eq!(wire.len(), HEADER + 51);
-    assert_eq!(&wire[HEADER + 29..HEADER + 51], &tagged.to_wire_tagged());
-    assert_eq!(&wire[HEADER + 47..HEADER + 51], b"S06\0");
+    assert_eq!(wire.len(), HEADER + 55);
+    assert_eq!(&wire[HEADER + 33..HEADER + 55], &tagged.to_wire_tagged());
+    assert_eq!(&wire[HEADER + 51..HEADER + 55], b"S06\0");
     assert_eq!(Packet::decode(wire), Ok(pkt));
 
-    // HelloLocked: Hello + u64 token at payload 51..59.
+    // HelloLocked: Hello + u64 token at payload 55..63.
     let locked = Packet { message: Message::HelloLocked { manifest: build, token: 0x0102_0304_0506_0708 }, ..hello() };
     let wire = locked.encode(&mut buf).unwrap();
-    assert_eq!(wire.len(), HEADER + 59);
-    assert_eq!(&wire[HEADER + 51..HEADER + 59], &0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(wire.len(), HEADER + 63);
+    assert_eq!(&wire[HEADER + 55..HEADER + 63], &0x0102_0304_0506_0708u64.to_le_bytes());
     assert_eq!(Packet::decode(wire), Ok(locked));
 
     // State: rules(5) + ready(1) + host profile 6..28 + guest profile 28..50.

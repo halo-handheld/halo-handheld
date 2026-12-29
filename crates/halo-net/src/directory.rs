@@ -153,18 +153,28 @@ impl Info {
         core::str::from_utf8(&self.name).unwrap_or("").trim_end()
     }
     fn write(&self, out: &mut [u8]) {
+        use pack_format::campaign::MpMode;
+        let (mode_team, mode_obj, mode_hi) = match self.mode {
+            MpMode::SlayerFfa => (0u8, 0u8, 0u8),
+            MpMode::TeamSlayer => (1, 0, 0),
+            MpMode::CaptureTheFlag => (1, 1, 0),
+            MpMode::KingOfTheHill => (0, 1, 0),
+            MpMode::CrazyKing => (0, 1, 1),
+            MpMode::Oddball => (0, 0, 1),
+            MpMode::TeamOddball => (1, 0, 1),
+        };
         out[..16].copy_from_slice(&self.name);
         out[16..21].copy_from_slice(&[
             self.region | ((self.locked as u8) << 7),
             self.map as u8,
             self.players,
             self.capacity,
-            (self.mode.is_team() as u8)
+            mode_team
                 | ((self.playing as u8) << 1)
                 | ((self.open as u8) << 2)
-                | ((self.mode.is_objective() as u8) << 3)
+                | (mode_obj << 3)
                 | ((self.variant as u8) << 4)
-                | ((self.mode.hill_moves() as u8) << 7),
+                | (mode_hi << 7),
         ]);
         out[21..25].copy_from_slice(&self.minimum.to_wire());
         out[25..29].copy_from_slice(&self.simulation.to_be_bytes());
@@ -184,13 +194,15 @@ impl Info {
         }
         let team = flags & 1 != 0;
         let objective = flags & 8 != 0;
-        let moving_hill = flags & 0x80 != 0;
-        let mode = match (team, objective, moving_hill) {
+        let hi_bit = flags & 0x80 != 0;
+        let mode = match (team, objective, hi_bit) {
             (false, false, false) => MpMode::SlayerFfa,
             (true, false, false) => MpMode::TeamSlayer,
             (true, true, false) => MpMode::CaptureTheFlag,
             (false, true, false) => MpMode::KingOfTheHill,
             (false, true, true) => MpMode::CrazyKing,
+            (false, false, true) => MpMode::Oddball,
+            (true, false, true) => MpMode::TeamOddball,
             _ => return None,
         };
         Some(Self {

@@ -31,7 +31,7 @@ fn mp08c_frames_bind_peer_direction_round_and_exact_length() {
         (Seat::Host, Seat::Guest, Body::Countdown, 32),
         (Seat::Guest, Seat::Host, Body::Ack, 32),
         (Seat::Guest, Seat::Host, Body::Input { count: 3, samples: [m, m.held(), m] }, 50),
-        (Seat::Host, Seat::Guest, snapshot(Some(u32::MAX), players()), 227),
+        (Seat::Host, Seat::Guest, snapshot(Some(u32::MAX), players()), 231),
     ] {
         let packet = frame(body);
         let mut buf = [0; MAX_BYTES];
@@ -162,32 +162,32 @@ fn mp08d_pickup_snapshot_is_sparse_and_bounded_even_with_a_full_drop_pool() {
             item: InventorySlot { kind: 1, magazine: 8, reserve: 116 } });
     }
     let mut actors = players();
-    actors[0].pickup = PickupView { grenades: 3, plasma: 2, charge: 8, prompt: Some(39),
+    actors[0].pickup = PickupView { grenades: 3, plasma: 2, charge: 8, prompt: Some((MAP_ITEMS + DROPS - 1) as u8),
         notice: 65535, kind: 6, subtype: 8, ticks: 53 };
     let packet = frame(Body::Snapshot { effects: Default::default(), projectiles: Default::default(), accepted: None, players: actors, pickups: state });
     let mut buf = [0; halo_net::play::MAX_BYTES];
     let data = packet.encode(ticket(Seat::Host), &mut buf).unwrap();
-    assert_eq!(data.len(), 459);
+    assert_eq!(data.len(), 495);
     assert!(data.len() <= halo_net::transport::RECEIVE_CAP);
     let receiver = ticket(Seat::Guest);
     assert_eq!(Packet::decode(receiver, data), Some(packet));
-    for n in 221..data.len() {
+    for n in 225..data.len() {
         let mut bad = data[..n].to_vec();
         bad[6..8].copy_from_slice(&((n - 32) as u16).to_le_bytes());
         assert!(Packet::decode(receiver, &bad).is_none());
     }
     // Count, sparse masks, zero delay, invalid ID and non-finite position.
-    for (at, value) in [(215, 31), (215, 33), (216, 0), (220, 3), (301, 8),
-                        (118, 5), (119, 46), (120, 40), (121, 8), (122, 11), (123, 91)] {
+    for (at, value) in [(215, (MAP_ITEMS - 1) as u8), (215, (MAP_ITEMS + 1) as u8), (216, 0), (224, 3), (337, 8),
+                        (118, 5), (119, 46), (120, (MAP_ITEMS + DROPS) as u8), (121, 8), (122, 11), (123, 91)] {
         let mut bad = data.to_vec();
         bad[at] = value;
         assert!(Packet::decode(receiver, &bad).is_none(), "offset {at}");
     }
     let mut bad = data.to_vec();
-    bad[221..223].fill(0);
+    bad[225..227].fill(0);
     assert!(Packet::decode(receiver, &bad).is_none());
     let mut bad = data.to_vec();
-    bad[285..289].copy_from_slice(&f32::NAN.to_le_bytes());
+    bad[321..325].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(Packet::decode(receiver, &bad).is_none());
 
     // Maximum item pressure and active flights must fit together.
@@ -199,7 +199,7 @@ fn mp08d_pickup_snapshot_is_sparse_and_bounded_even_with_a_full_drop_pool() {
     })));
     let packet = frame(Body::Snapshot { effects: Default::default(), projectiles, accepted: None, players: actors, pickups: state });
     let data = packet.encode(ticket(Seat::Host), &mut buf).unwrap();
-    assert_eq!(data.len(), 1187);
+    assert_eq!(data.len(), 1223);
     assert_eq!(MAX_BYTES, 1344);
     assert_eq!(Packet::decode(receiver, data), Some(packet));
 
@@ -240,23 +240,23 @@ fn mp08d_projectile_wire_rejects_invalid_masks_timers_and_nonfinite_values() {
     let (host, guest) = (ticket(Seat::Host), ticket(Seat::Guest));
     let mut buf = [0; MAX_BYTES];
     let data = make(f).encode(host, &mut buf).unwrap();
-    assert_eq!(data.len(), 253);
-    assert_eq!(data[221..226], [0, 0, 0, 8, 122]);
+    assert_eq!(data.len(), 257);
+    assert_eq!(data[225..230], [0, 0, 0, 8, 122]);
     let decoded = Packet::decode(guest, data).unwrap();
     assert_eq!(decoded, make(f));
     assert_eq!(decoded.encode(host, &mut [0; MAX_BYTES]).unwrap(), data);
 
-    for n in 221..data.len() {
+    for n in 225..data.len() {
         let mut bad = data[..n].to_vec();
         bad[6..8].copy_from_slice(&((n - 32) as u16).to_le_bytes());
         assert!(Packet::decode(guest, &bad).is_none());
     }
-    for (at, value) in [(221, 1), (224, 0), (224, 16), (225, 125), (225, 10), (225, 138), (226, 128)] {
+    for (at, value) in [(225, 1), (228, 0), (228, 16), (229, 125), (229, 10), (229, 138), (230, 128)] {
         let mut bad = data.to_vec();
         bad[at] = value;
         assert!(Packet::decode(guest, &bad).is_none(), "offset {at}");
     }
-    for (at, value) in [(227, f32::NAN), (239, f32::INFINITY), (247, -1025.)] {
+    for (at, value) in [(231, f32::NAN), (243, f32::INFINITY), (251, -1025.)] {
         let mut bad = data.to_vec();
         bad[at..at+4].copy_from_slice(&value.to_le_bytes());
         assert!(Packet::decode(guest, &bad).is_none());
@@ -280,21 +280,21 @@ fn mp08d_effect_roundtrip_rejects_invalid_event_history_and_wrong_round() {
     let guest = ticket(Seat::Guest);
     let mut buf = [0; MAX_BYTES];
     let wire = packet.encode(ticket(Seat::Host), &mut buf).unwrap();
-    assert_eq!(wire.len(), 227 + 25 + 13);
+    assert_eq!(wire.len(), 231 + 25 + 13);
     assert_eq!(Packet::decode(guest, wire), Some(packet));
     assert_eq!(Packet::decode(LoadTicket { round: guest.round + 1, ..guest }, wire), None);
     assert_eq!(Packet::decode(ticket(Seat::Host), wire), None);
-    for n in 225..wire.len() {
+    for n in 229..wire.len() {
         let mut short = wire[..n].to_vec();
         short[6..8].copy_from_slice(&((n - 32) as u16).to_le_bytes());
         assert_eq!(Packet::decode(guest, &short), None);
     }
-    for (at, value) in [(225, 0), (225, 15), (227, 31), (227, 2 << 5), (252, 6 << 5)] {
+    for (at, value) in [(229, 0), (229, 15), (231, 31), (231, 2 << 5), (256, 6 << 5)] {
         let mut bad = wire.to_vec();
         bad[at] = value;
         assert!(Packet::decode(guest, &bad).is_none(), "offset {at}");
     }
-    for (at, value) in [(228, f32::NAN), (240, 0.), (244, f32::INFINITY), (253, 65537.)] {
+    for (at, value) in [(232, f32::NAN), (244, 0.), (248, f32::INFINITY), (257, 65537.)] {
         let mut bad = wire.to_vec();
         bad[at..at+4].copy_from_slice(&value.to_le_bytes());
         assert!(Packet::decode(guest, &bad).is_none(), "offset {at}");
@@ -466,6 +466,29 @@ fn arena_six_player_countdown_snapshot_and_result_ack_fit_in_1200_bytes() {
         panic!("expected ArenaSnapshot");
     };
     assert!(matches!(dec_obj, halo_net::play::objective::ObjectiveState::Ctf { scores: [2, 1], .. }));
+
+    // Verify Oddball ObjectiveState round-trip too (17 bytes <= MAX_BYTES = 20)
+    let mut oddball_snap = snap;
+    if let Body::ArenaSnapshot { ref mut objective, .. } = oddball_snap.body {
+        *objective = halo_net::play::objective::ObjectiveState::Oddball {
+            ball: halo_net::play::objective::WireFlag {
+                state: halo_net::play::objective::FLAG_CARRIED,
+                carrier_or_reset: 5,
+                pos: [-0.625, -5.875, 0.125],
+            },
+            scores: [12, 45, 0, 88, 3, 102, 7, 19],
+        };
+    }
+    let ob_wire = oddball_snap.encode(host, &mut buf).unwrap();
+    assert!(ob_wire.len() <= MAX_BYTES);
+    let ob_dec = Packet::decode(guest, ob_wire).expect("Oddball snapshot must decode");
+    if let Body::ArenaSnapshot { objective: halo_net::play::objective::ObjectiveState::Oddball { ball, scores }, .. } = ob_dec.body {
+        assert_eq!(ball.state, halo_net::play::objective::FLAG_CARRIED);
+        assert_eq!(ball.carrier_or_reset, 5);
+        assert_eq!(scores[5], 102);
+    } else {
+        panic!("expected Oddball objective");
+    }
     assert_eq!((local_seat, player_count, bot_mask), (2, 8, 0b1000_0000));
     assert_eq!(pings, [24, 65, 112, 240, 1000, 88, 42, u16::MAX]);
     assert_eq!(event.kind, halo_net::play::ARENA_EVENT_LEFT_BOT);

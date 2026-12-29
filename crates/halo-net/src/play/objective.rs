@@ -86,6 +86,12 @@ pub enum ObjectiveState {
         /// Per-seat accumulated hill control seconds (`0..=255`).
         scores: [u8; MAX_PLAYERS],
     },
+    Oddball {
+        /// Skull state (`FLAG_AT_BASE` = freshly spawned, `FLAG_CARRIED`, `FLAG_DROPPED`).
+        ball: WireFlag,
+        /// Per-seat accumulated skull carry seconds (`0..=255`).
+        scores: [u8; MAX_PLAYERS],
+    },
 }
 
 impl ObjectiveState {
@@ -100,6 +106,7 @@ impl ObjectiveState {
                         || owner == HILL_CONTESTED
                         || (owner >= 0 && (owner as usize) < MAX_PLAYERS))
             }
+            Self::Oddball { ball, .. } => ball.valid(),
         }
     }
 
@@ -132,6 +139,14 @@ impl ObjectiveState {
                 dst[4..len].copy_from_slice(&scores);
                 Some(len)
             }
+            Self::Oddball { ball, scores } => {
+                let len = 9 + MAX_PLAYERS;
+                if dst.len() < len { return None; }
+                dst[0] = 3;
+                ball.write(&mut dst[1..9]);
+                dst[9..len].copy_from_slice(&scores);
+                Some(len)
+            }
         }
     }
 
@@ -158,6 +173,15 @@ impl ObjectiveState {
                     owner: src[3] as i8,
                     scores,
                 };
+                st.valid().then_some((st, &src[len..]))
+            }
+            3 => {
+                let len = 9 + MAX_PLAYERS;
+                if src.len() < len { return None; }
+                let ball = WireFlag::read(&src[1..9])?;
+                let mut scores = [0u8; MAX_PLAYERS];
+                scores.copy_from_slice(&src[9..len]);
+                let st = Self::Oddball { ball, scores };
                 st.valid().then_some((st, &src[len..]))
             }
             _ => None,

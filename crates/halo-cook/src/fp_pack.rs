@@ -373,8 +373,8 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
         }
     }
 
-    // Cook all 8 iconic Halo CE FP weapons + CTF Flag pole (`wid=8`) merged with Master Chief's hands!
-    let specs: [(u8, &str, &str); 9] = [
+    // Cook all 8 iconic Halo CE FP weapons + CTF Flag pole (`wid=8`) + Oddball Skull (`wid=9`) merged with Master Chief's hands!
+    let specs: [(u8, &str, &str); 10] = [
         (0, "AssaultRifle", "weapons\\assault rifle\\fp\\fp"),
         (1, "Pistol", "weapons\\pistol\\fp\\fp"),
         (2, "PlasmaRifle", "weapons\\plasma rifle\\fp\\fp"),
@@ -384,6 +384,7 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
         (6, "RocketLauncher", "weapons\\rocket launcher\\fp\\fp"),
         (7, "Shotgun", "weapons\\shotgun\\fp\\fp"),
         (8, "Flag", "weapons\\flag\\fp\\fp"),
+        (9, "Oddball", "weapons\\ball\\fp\\fp"),
     ];
 
     let mut weapon_entries: Vec<FpWeaponEntry> = Vec::new();
@@ -536,6 +537,14 @@ pub fn cook_fp_weapons_pack(map: &HaloMap) -> Result<(Vec<u8>, CookedFpStats), S
                         px[0] = ((px[0] as f32 * 1.35 + 14.0).min(255.0)) as u8;
                         px[1] = ((px[1] as f32 * 1.36 + 15.0).min(255.0)) as u8;
                         px[2] = ((px[2] as f32 * 1.42 + 18.0).min(255.0)) as u8;
+                        px[3] = 255;
+                    }
+                } else if wid == 9 {
+                    // Iconic Halo CE Oddball bone-ivory skull sheen
+                    for px in rgba.chunks_exact_mut(4) {
+                        px[0] = ((px[0] as f32 * 1.28 + 18.0).min(255.0)) as u8;
+                        px[1] = ((px[1] as f32 * 1.24 + 16.0).min(255.0)) as u8;
+                        px[2] = ((px[2] as f32 * 1.15 + 12.0).min(255.0)) as u8;
                         px[3] = 255;
                     }
                 } else if wid == 2 && (low.contains("gun") || low.contains("dull")) {

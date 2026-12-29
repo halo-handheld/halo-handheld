@@ -307,6 +307,50 @@ pub fn cook_texture_clut8_mipmapped(
                 next_rgba[dst + 1] = g;
                 next_rgba[dst + 2] = b;
                 next_rgba[dst + 3] = a;
+            }
+        }
+
+        // Offline mild mip unsharp mask (strength 0.22, ±18 clamp, non-compounding): keeps mid-to-far
+        // PSP terrain/metal textures crisp at 0 FPS runtime cost without haloing or aliasing shimmer.
+        for y in 0..nh {
+            let ym = (y + nh - 1) % nh;
+            let yp = (y + 1) % nh;
+            for x in 0..nw {
+                let xm = (x + nw - 1) % nw;
+                let xp = (x + 1) % nw;
+                let c = (y * nw + x) * 4;
+                let a = next_rgba[c + 3];
+                let (r, g, b) = if alpha_cutout && a < 128 {
+                    (next_rgba[c], next_rgba[c + 1], next_rgba[c + 2])
+                } else {
+                    let nb = [
+                        (y * nw + xm) * 4,
+                        (y * nw + xp) * 4,
+                        (ym * nw + x) * 4,
+                        (yp * nw + x) * 4,
+                    ];
+                    let mut out_rgb = [next_rgba[c], next_rgba[c + 1], next_rgba[c + 2]];
+                    let mut n_sum = [0.0f32; 3];
+                    let mut n_cnt = 0.0f32;
+                    for &ni in &nb {
+                        if !alpha_cutout || next_rgba[ni + 3] >= 128 {
+                            n_sum[0] += next_rgba[ni] as f32;
+                            n_sum[1] += next_rgba[ni + 1] as f32;
+                            n_sum[2] += next_rgba[ni + 2] as f32;
+                            n_cnt += 1.0;
+                        }
+                    }
+                    if n_cnt > 0.0 {
+                        let inv = 1.0 / n_cnt;
+                        for ch in 0..3 {
+                            let cv = next_rgba[c + ch] as f32;
+                            let avg = n_sum[ch] * inv;
+                            let delta = ((cv - avg) * 0.22).clamp(-18.0, 18.0);
+                            out_rgb[ch] = (cv + delta).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    (out_rgb[0], out_rgb[1], out_rgb[2])
+                };
 
                 // Map to nearest entry in the shared 256-color CLUT
                 let mut best_i = 0u8;
@@ -329,6 +373,7 @@ pub fn cook_texture_clut8_mipmapped(
         }
         let swiz = swizzle_psp_bytes(&linear, nw, nh);
         swizzled_all.extend_from_slice(&swiz);
+        // Feed unsharpened box mip into the next level so sharpening never compounds across levels.
         cur_rgba = next_rgba;
         cur_w = nw;
         cur_h = nh;

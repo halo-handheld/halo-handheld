@@ -1,4 +1,4 @@
-use halo_cook::{audio::{cook_mission_audio_with_extra, cook_ui_audio_with_mp}, cook_bsp_with_pathfinding, shared_pack::cook_shared_pack_with_extra, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack_with_extras, prop_pack::{cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
+use halo_cook::{audio::{cook_firefight_audio, cook_mission_audio_with_extra, cook_ui_audio_with_mp}, cook_bsp_with_pathfinding, shared_pack::{cook_firefight_shared_pack, cook_shared_pack_with_extra}, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack_with_extras, prop_pack::{cook_firefight_props_pack, cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -107,6 +107,7 @@ fn main() {
     let mut props_only = false;
     let mut scripts_only = false;
     let mut dump_gameplay = false;
+    let mut firefight_halo = false;
     let mut opts = CookOptions::default();
 
     let mut i = 0;
@@ -129,6 +130,7 @@ fn main() {
             "--props" => props_only = true,
             "--scripts" => scripts_only = true,
             "--dump-gameplay" => dump_gameplay = true,
+            "--firefight-halo" => firefight_halo = true,
             p if !p.starts_with("--") => map_path = Some(p.to_string()),
             other => {
                 eprintln!("Unknown arg: {}", other);
@@ -162,6 +164,97 @@ fn main() {
         .unwrap_or(ViewConfig::PILLAR_OF_AUTUMN);
 
     // Phase 10C: Cook unified Master Chief FP hands + weapon skeletal pack (`fp_weapons.hpak`)
+    if firefight_halo {
+        let out_dir = out_dir.unwrap_or_else(|| "ff_halo".to_string());
+        fs::create_dir_all(&out_dir).expect("create ff_halo out dir");
+
+        // Visual terrain slice keeps surrounding valley hills seamless (zero sky-gap edges behind barriers),
+        // while collision & navmesh stay tightly clipped around the [-25..35, 13.5..66.5] containment bowl!
+        let bsp_slice = ([-66.0f32, 64.0], [-14.0f32, 96.0]);
+        let col_slice = ([-30.0f32, 40.0], [9.0f32, 71.0]);
+        let prop_slice = ([-46.0f32, 54.0], [-2.0f32, 84.0]);
+
+        let bsps = map.extract_bsps().expect("extract a30 bsps");
+        let pf = extract_pathfinding(&map, 0);
+        let mut ff_opts = CookOptions::default();
+        ff_opts.spawn_pos = [4.80, 34.50, 63.95];
+        ff_opts.spawn_facing = 2.75;
+        ff_opts.view_config = ViewConfig::HALO_OUTDOOR;
+        ff_opts.slice_xy = Some(bsp_slice);
+        ff_opts.col_slice_xy = Some(col_slice);
+
+        let (bsp_bytes, bsp_st) = cook_bsp_with_pathfinding(&bsps[0], &ff_opts, pf.ok().as_ref())
+            .expect("cook sliced ff_halo bsp0");
+        let bsp_path = Path::new(&out_dir).join("bsp0.hpak");
+        fs::write(&bsp_path, &bsp_bytes).expect("write ff_halo bsp0.hpak");
+        println!(
+            "Cooked Firefight BSP -> {} ({:.1} KB) | clusters={} tris={}->{} col={} nav={} tex={} ({} KB VRAM)",
+            bsp_path.display(),
+            bsp_st.pack_bytes as f64 / 1024.0,
+            bsp_st.clusters,
+            bsp_st.input_triangles,
+            bsp_st.output_triangles,
+            bsp_st.collision_tris,
+            bsp_st.nav_nodes,
+            bsp_st.texture_count,
+            bsp_st.texture_vram_bytes / 1024,
+        );
+
+        let (sh_bytes, sh_st) = cook_firefight_shared_pack(&map);
+        let sh_path = Path::new(&out_dir).join("shared.hpak");
+        fs::write(&sh_path, &sh_bytes).expect("write ff_halo shared.hpak");
+        println!(
+            "Cooked Firefight shared -> {} ({:.1} KB) | models={} textures={} ({} KB VRAM) | ZERO soldiers/encounters/scripts",
+            sh_path.display(),
+            sh_st.pack_bytes as f64 / 1024.0,
+            sh_st.model_count,
+            sh_st.texture_count,
+            sh_st.texture_vram_bytes / 1024,
+        );
+        for (name, parts, tris) in &sh_st.model_summary {
+            println!("    model {:38} parts={:2} tris={}", name, parts, tris);
+        }
+
+        let (prop_bytes, prop_st) = cook_firefight_props_pack(&map, prop_slice)
+            .expect("cook ff_halo props.hpak");
+        let prop_path = Path::new(&out_dir).join("props.hpak");
+        fs::write(&prop_path, &prop_bytes).expect("write ff_halo props.hpak");
+        println!(
+            "Cooked Firefight props -> {} ({:.1} KB) | models={} textures={} placements={}",
+            prop_path.display(),
+            prop_st.pack_bytes as f64 / 1024.0,
+            prop_st.model_count,
+            prop_st.tex_count,
+            prop_st.placement_count,
+        );
+
+        let sibling_mp_map = Path::new(&map_path).parent().and_then(|parent| {
+            ["bloodgulch.map", "beavercreek.map", "chillout.map", "hangemhigh.map"]
+                .iter()
+                .map(|n| parent.join(n))
+                .find(|p| p.exists())
+                .and_then(|p| HaloMap::open(&p).ok())
+        });
+        if let Some(ref mp) = sibling_mp_map {
+            println!("Loaded sibling {}.map for Jeff Steitzer Firefight announcer & respawn audio", mp.header.name);
+        }
+        let cooked_audio = cook_firefight_audio(&map, sibling_mp_map.as_ref())
+            .expect("cook ff_halo sounds.hbnk");
+        let bank_path = Path::new(&out_dir).join("sounds.hbnk");
+        fs::write(&bank_path, &cooked_audio.bank_bytes).expect("write ff_halo sounds.hbnk");
+        for st in &cooked_audio.streams {
+            fs::write(Path::new(&out_dir).join(&st.filename), &st.bytes).expect("write stream");
+        }
+        println!(
+            "Cooked Firefight audio -> {} ({:.1} KB) | sfx={} streams={} | ZERO Cortana campaign dialog",
+            bank_path.display(),
+            cooked_audio.stats.bank_bytes as f64 / 1024.0,
+            cooked_audio.stats.resident_count,
+            cooked_audio.stats.stream_count,
+        );
+        return;
+    }
+
     if dump_gameplay {
         dump_gameplay_report(&map);
         return;
@@ -262,7 +355,7 @@ fn main() {
                 None
             } else {
                 Path::new(&map_path).parent().and_then(|parent| {
-                    ["bloodgulch.map", "beavercreek.map", "hangemhigh.map", "chillout.map", "wizard.map", "damnation.map"]
+                    ["bloodgulch.map", "beavercreek.map", "hangemhigh.map", "chillout.map", "wizard.map", "damnation.map", "sidewinder.map"]
                         .iter()
                         .map(|n| parent.join(n))
                         .find(|p| p.exists())
@@ -314,7 +407,7 @@ fn main() {
                 ui_stats.camera_count,
             );
             let sibling_mp = Path::new(&map_path).parent().and_then(|parent| {
-                ["bloodgulch.map", "beavercreek.map", "hangemhigh.map", "chillout.map", "wizard.map", "damnation.map"]
+                ["bloodgulch.map", "beavercreek.map", "hangemhigh.map", "chillout.map", "wizard.map", "damnation.map", "sidewinder.map"]
                     .iter()
                     .map(|n| parent.join(n))
                     .find(|p| p.exists())

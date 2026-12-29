@@ -46,6 +46,11 @@ pub struct CookOptions {
     pub spawn_pos: [f32; 3],
     pub spawn_facing: f32,
     pub view_config: ViewConfig,
+    /// Optional XY arena slice `([xmin, xmax], [ymin, ymax])` for standalone Firefight arenas:
+    /// discards all BSP visual geometry outside the sliced arena for massive PSP speedup!
+    pub slice_xy: Option<([f32; 2], [f32; 2])>,
+    /// Optional tighter XY slice for collision & navmesh inside a standalone Firefight arena.
+    pub col_slice_xy: Option<([f32; 2], [f32; 2])>,
 }
 
 impl Default for CookOptions {
@@ -60,6 +65,8 @@ impl Default for CookOptions {
             spawn_pos: [0.0, 0.0, 1.0],
             spawn_facing: 0.0,
             view_config: ViewConfig::SILENT_CARTOGRAPHER_OUTDOOR,
+            slice_xy: None,
+            col_slice_xy: None,
         }
     }
 }
@@ -199,13 +206,17 @@ pub fn is_floor_triangle(p: &[[f32; 3]; 3]) -> bool {
 }
 
 /// Bake a single vertex's color by sampling the lightmap bitmap at `lm_uv` and multiplying by `albedo`.
+/// Applies a gentle monotonic contrast S-curve offline so shadows read richer and sunlit faces pop
+/// on the PSP 16-bit vertex color ramp with zero runtime cost.
 pub fn bake_vertex_lightmap(lm: Option<&DecodedBitmap>, lm_uv: [f32; 2], albedo: [u8; 3]) -> [u8; 3] {
     let light = match lm {
         Some(bm) if bm.width > 0 && bm.height > 0 => bm.sample_rgb(lm_uv[0], lm_uv[1]),
         _ => [205, 205, 205],
     };
     let mul = |a: u8, l: u8| -> u8 {
-        let v = ((a as f32 / 255.0) * (l as f32 / 255.0) * 1.45 * 255.0).clamp(0.0, 255.0);
+        let lf = l as f32 / 255.0;
+        let contrasted = (lf + 0.14 * (lf - 0.35) * (1.0 - lf)).clamp(0.0, 1.0);
+        let v = ((a as f32 / 255.0) * contrasted * 1.48 * 255.0).clamp(0.0, 255.0);
         v as u8
     };
     [mul(albedo[0], light[0]), mul(albedo[1], light[1]), mul(albedo[2], light[2])]
@@ -661,6 +672,11 @@ pub fn cook_bsp_with_pathfinding(
         let v1 = mat.vertices[i1 as usize];
         let v2 = mat.vertices[i2 as usize];
         let p = [v0.pos, v1.pos, v2.pos];
+        if let Some(([xmin, xmax], [ymin, ymax])) = opts.slice_xy {
+            if !p.iter().any(|v| v[0] >= xmin && v[0] <= xmax && v[1] >= ymin && v[1] <= ymax) {
+                return;
+            }
+        }
         let lm_bm = if mat.lightmap_index >= 0 {
             bsp.lightmap_bitmaps.get(mat.lightmap_index as usize)
         } else {
@@ -726,7 +742,13 @@ pub fn cook_bsp_with_pathfinding(
         // Solid opaque & alpha-test surfaces go into the collision mesh (Step 2.3).
         // Skip deep abyssal `underwater` ocean floor (-1200..+1200 wu on b30) so the 16x16 CollisionGrid stays tight on playable terrain!
         let sh_col_low = mat.shader_path.to_ascii_lowercase();
-        if preset <= SurfacePreset::AlphaTest as u8 && !sh_col_low.contains("underwater") {
+        let col_in_slice = match opts.col_slice_xy.or(opts.slice_xy) {
+            Some(([xmin, xmax], [ymin, ymax])) => {
+                p.iter().any(|v| v[0] >= xmin && v[0] <= xmax && v[1] >= ymin && v[1] <= ymax)
+            }
+            None => true,
+        };
+        if col_in_slice && preset <= SurfacePreset::AlphaTest as u8 && !sh_col_low.contains("underwater") {
             let n_raw = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
             let l = len3(n_raw);
             if l > 1e-5 {
@@ -778,7 +800,8 @@ pub fn cook_bsp_with_pathfinding(
             texture_index: pack_tex,
             preset,
         };
-        let target_vec = if preset == SurfacePreset::Opaque as u8
+        let target_vec = if opts.slice_xy.is_none()
+            && preset == SurfacePreset::Opaque as u8
             && is_outdoor_terrain_shader(&mat.shader_path)
         {
             terrain_out
@@ -1457,6 +1480,36 @@ pub fn cook_bsp_with_pathfinding(
                         neighbors: n.neighbors,
                     })
                     .collect()
+            };
+            let p_nodes: Vec<PackNavNode> = if let Some(([xmin, xmax], [ymin, ymax])) = opts.col_slice_xy.or(opts.slice_xy) {
+                let mut old_to_new = vec![u16::MAX; p_nodes.len()];
+                let mut kept = Vec::new();
+                for (oi, n) in p_nodes.iter().enumerate() {
+                    if n.centroid[0] >= xmin
+                        && n.centroid[0] <= xmax
+                        && n.centroid[1] >= ymin
+                        && n.centroid[1] <= ymax
+                    {
+                        old_to_new[oi] = kept.len() as u16;
+                        kept.push(*n);
+                    }
+                }
+                for n in &mut kept {
+                    let mut out_nb = [u16::MAX; 4];
+                    let mut nc = 0u8;
+                    for k in 0..(n.neighbor_count as usize).min(4) {
+                        let nb = n.neighbors[k] as usize;
+                        if nb < old_to_new.len() && old_to_new[nb] != u16::MAX {
+                            out_nb[nc as usize] = old_to_new[nb];
+                            nc += 1;
+                        }
+                    }
+                    n.neighbors = out_nb;
+                    n.neighbor_count = nc;
+                }
+                kept
+            } else {
+                p_nodes
             };
             buf.extend_from_slice(bytemuck::cast_slice(&p_nodes));
 

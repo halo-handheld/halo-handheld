@@ -1128,8 +1128,8 @@ mod warmup_tests {
     }
 
     #[test]
-    fn arena_8p_wire_is_revision_21() {
-        assert_eq!(SIMULATION_REVISION, 21);
+    fn arena_8p_wire_is_revision_22() {
+        assert_eq!(SIMULATION_REVISION, 22);
         assert_eq!(MAX_PLAYERS, 8);
     }
 

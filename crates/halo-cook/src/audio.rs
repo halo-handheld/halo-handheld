@@ -129,6 +129,9 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::FuelRodFire => (&[r"sound\sfx\weapons\fuel rod gun\fire", r"sound\sfx\weapons\plasma rifle\chargefire"], false, false),
         SoundId::FlagMelee => (&[r"sound\sfx\weapons\weapon_anims\flag_melee", r"sound\sfx\impulse\melee\assault_impact"], false, false),
         SoundId::FlagReady => (&[r"sound\sfx\weapons\weapon_anims\flag_ready", r"sound\sfx\weapons\assault rifle\weapon ready"], false, false),
+        SoundId::AnnOddball => (&[r"sound\dialog\multiplayer1\oddball"], false, false),
+        SoundId::AnnTeamOddball => (&[r"sound\dialog\multiplayer1\team_oddball", r"sound\dialog\multiplayer1\oddball"], false, false),
+        SoundId::AnnPlayBall => (&[r"sound\dialog\multiplayer1\play_ball"], false, false),
     }
 }
 
@@ -282,13 +285,33 @@ pub fn cook_mission_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
 }
 
 /// Cook mission audio with optional sibling `extra_map` (e.g. Xbox `a30.map` Banshee engine + Fuel Rod
+/// Cook standalone Firefight audio bank (`sounds.hbnk`):
+/// Strips Cortana campaign dialog & Marine/Pelican/Warthog campaign sounds, while pulling
+/// Jeff Steitzer MP Announcer + Respawn chimes from `mp_map` (`bloodgulch.map`/`beavercreek.map`)!
+pub fn cook_firefight_audio(
+    map: &HaloMap,
+    mp_map: Option<&HaloMap>,
+) -> Result<CookedAudioMission, String> {
+    cook_mission_audio_inner(map, mp_map, true)
+}
+
+/// Cook the mission's audio bank (`sounds.hbnk`) and any stream files (`*.hstr`), optionally
+/// falling back to `extra_map` for cross-map retail vehicle/weapon sounds (e.g. `a30.map` Banshee
 /// sound tags when cooking `bloodgulch.map`).
 pub fn cook_mission_audio_with_extra(
     map: &HaloMap,
     extra_map: Option<&HaloMap>,
 ) -> Result<CookedAudioMission, String> {
+    cook_mission_audio_inner(map, extra_map, false)
+}
+
+fn cook_mission_audio_inner(
+    map: &HaloMap,
+    extra_map: Option<&HaloMap>,
+    firefight_mode: bool,
+) -> Result<CookedAudioMission, String> {
     let length_limit_ms = DEFAULT_STREAM_LENGTH_LIMIT_MS;
-    let has_subtitles = has_dialogue_subtitles(map);
+    let has_subtitles = if firefight_mode { false } else { has_dialogue_subtitles(map) };
 
     let mut entries: Vec<PackSoundEntry> = Vec::new();
     let mut resident_payload: Vec<u8> = Vec::new();
@@ -297,6 +320,27 @@ pub fn cook_mission_audio_with_extra(
 
     for raw_id in 0..SoundId::COUNT {
         let id = SoundId::from_u16(raw_id as u16).unwrap();
+        if firefight_mode
+            && matches!(
+                id,
+                SoundId::DialogIntro
+                    | SoundId::DialogCombat
+                    | SoundId::MarinePain
+                    | SoundId::PelicanEngine
+                    | SoundId::WarthogEngine
+                    | SoundId::WarthogChaingun
+                    | SoundId::WarthogEnter
+                    | SoundId::WarthogExit
+                    | SoundId::WarthogSkid
+                    | SoundId::WarthogSuspension
+                    | SoundId::WarthogImpact
+                    | SoundId::BansheeEngine
+                    | SoundId::GhostEngine
+                    | SoundId::MusicLoop
+            )
+        {
+            continue;
+        }
         let (queries, chain_all, is_looping) = sound_queries(id);
         let mut extracted: Option<ExtractedSound> = None;
         for q in queries {
@@ -304,7 +348,12 @@ pub fn cook_mission_audio_with_extra(
                 extracted = Some(s);
                 break;
             }
-            if matches!(id, SoundId::BansheeEngine | SoundId::FuelRodFire) {
+            let allow_extra = if firefight_mode {
+                true
+            } else {
+                matches!(id, SoundId::BansheeEngine | SoundId::FuelRodFire)
+            };
+            if allow_extra {
                 if let Some(em) = extra_map {
                     if let Some(s) = extract_sound_by_name(em, q, chain_all) {
                         extracted = Some(s);

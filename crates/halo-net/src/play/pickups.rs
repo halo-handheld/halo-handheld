@@ -2,10 +2,10 @@
 //! quantities, respawn timers and the small pool of dropped items go on wire.
 use super::{valid_kind, InventorySlot};
 
-pub const MAP_ITEMS: usize = 32;
+pub const MAP_ITEMS: usize = 48;
 pub const DROPS: usize = 8;
 const DROP_BYTES: usize = 21;
-pub(super) const MAX_BYTES: usize = 6 + 2 * MAP_ITEMS + DROP_BYTES * DROPS;
+pub(super) const MAX_BYTES: usize = 10 + 2 * MAP_ITEMS + DROP_BYTES * DROPS;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum Availability {
@@ -22,11 +22,21 @@ pub struct Drop {
     pub item: InventorySlot,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pickups {
     pub count: u8,
     pub map: [Availability; MAP_ITEMS],
     pub drops: [Option<Drop>; DROPS],
+}
+
+impl Default for Pickups {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            map: [Availability::Ready; MAP_ITEMS],
+            drops: [None; DROPS],
+        }
+    }
 }
 
 /// The prompt references a map or drop slot. Notice numbers count completed
@@ -89,16 +99,16 @@ impl Pickups {
 
     pub(super) fn write(&self, dst: &mut [u8]) -> Option<usize> {
         if !self.valid() { return None; }
-        let mut map_mask = 0u32;
+        let mut map_mask = 0u64;
         let mut drops = 0u8;
-        let mut offset = 6;
+        let mut offset = 10;
         for (i, state) in self.map.iter().enumerate() {
             let value = match *state {
                 Availability::Ready => continue,
                 Availability::Waiting(t) => t,
                 Availability::Remaining(n) => 0x8000 | n,
             };
-            map_mask |= 1 << i;
+            map_mask |= 1u64 << i;
             dst[offset..offset+2].copy_from_slice(&value.to_le_bytes());
             offset += 2;
         }
@@ -113,20 +123,21 @@ impl Pickups {
             offset += 5;
         }
         dst[0] = self.count;
-        dst[1..5].copy_from_slice(&map_mask.to_le_bytes());
-        dst[5] = drops;
+        dst[1..9].copy_from_slice(&map_mask.to_le_bytes());
+        dst[9] = drops;
         Some(offset)
     }
 
     pub(super) fn read_prefix(src: &[u8]) -> Option<(Self, &[u8])> {
         let mut state = Self { count: *src.first()?, ..Self::default() };
-        let mask = u32::from_le_bytes(src.get(1..5)?.try_into().ok()?);
-        let drops = *src.get(5)?;
-        let size = 6 + 2 * mask.count_ones() as usize + DROP_BYTES * drops.count_ones() as usize;
+        let mask = u64::from_le_bytes(src.get(1..9)?.try_into().ok()?);
+        if (mask >> MAP_ITEMS) != 0 { return None; }
+        let drops = *src.get(9)?;
+        let size = 10 + 2 * mask.count_ones() as usize + DROP_BYTES * drops.count_ones() as usize;
         let (src, rest) = src.split_at_checked(size)?;
-        let mut offset = 6;
+        let mut offset = 10;
         for (i, value) in state.map.iter_mut().enumerate() {
-            if mask & (1 << i) == 0 { continue; }
+            if mask & (1u64 << i) == 0 { continue; }
             let n = u16::from_le_bytes([src[offset], src[offset+1]]);
             *value = if n & 0x8000 == 0 { Availability::Waiting(n) }
                      else { Availability::Remaining(n & 0x7fff) };

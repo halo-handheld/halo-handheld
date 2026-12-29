@@ -248,6 +248,173 @@ static mut BIPED_POSE_CACHE: [CachedBipedPose; 32] = [CachedBipedPose::EMPTY; 32
 /// Visual-only 30 FPS smoother for 3rd-person melee swings over 15 Hz online snapshots: `(last_cd, smooth_cd)`.
 static mut BIPED_MELEE_VIS: [(u8, f32); 64] = [(0, 0.0); 64];
 
+/// Per-biped visual 3P animation state for Spartans (`ncnt == 19`):
+/// drives directional strafing/backpedaling, jump/land recovery, real crouch, weapon stances,
+/// grenade throw & reload overlays, firing recoil, varied deaths, and 5-tick skeletal crossfading
+/// for BOTH offline bots and online multiplayer players (0 extra wire bytes, 0 extra draw calls).
+#[derive(Clone, Copy)]
+struct BipedAnimVis {
+    last_tick: u32,
+    prev_pos: [f32; 3],
+    prev_yaw: f32,
+    smooth_vx: f32,
+    smooth_vy: f32,
+    smooth_vyaw: f32,
+    move_phase: f32,
+    air_phase: f32,
+    max_air_phase: f32,
+    was_airborne: bool,
+    land_ticks: u8,
+    land_hard: bool,
+    throw_vis: u8,
+    last_sim_throw: u8,
+    reload_max: u8,
+    last_fire_cd: u8,
+    fire_vis: f32,
+    last_wkind: u8,
+    swap_vis: u8,
+    death_clip: u8,
+    was_dead: bool,
+    evade_vis: u8,
+    evade_clip: u8,
+    berserk_vis: u8,
+    was_berserk: bool,
+    flinch_vis: u8,
+    flinch_clip: u8,
+    last_hit_flash: u8,
+    last_clip: u8,
+    blend_rem: u8,
+    blend_len: u8,
+    has_prev_local: bool,
+    prev_local: [RigidPose; 28],
+}
+
+impl BipedAnimVis {
+    const EMPTY: Self = Self {
+        last_tick: 0,
+        prev_pos: [0.0; 3],
+        prev_yaw: 0.0,
+        smooth_vx: 0.0,
+        smooth_vy: 0.0,
+        smooth_vyaw: 0.0,
+        move_phase: 0.0,
+        air_phase: 0.0,
+        max_air_phase: 0.0,
+        was_airborne: false,
+        land_ticks: 0,
+        land_hard: false,
+        throw_vis: 0,
+        last_sim_throw: 0,
+        reload_max: 0,
+        last_fire_cd: 0,
+        fire_vis: 0.0,
+        last_wkind: 255,
+        swap_vis: 0,
+        death_clip: pack_format::ANIM_CLIP_DIE,
+        was_dead: false,
+        evade_vis: 0,
+        evade_clip: pack_format::ANIM_CLIP_EVADE_LEFT,
+        berserk_vis: 0,
+        was_berserk: false,
+        flinch_vis: 0,
+        flinch_clip: pack_format::ANIM_CLIP_FLINCH_FRONT,
+        last_hit_flash: 0,
+        last_clip: pack_format::ANIM_CLIP_IDLE,
+        blend_rem: 0,
+        blend_len: 5,
+        has_prev_local: false,
+        prev_local: [RigidPose::IDENTITY; 28],
+    };
+}
+
+static mut BIPED_ANIM_VIS: [BipedAnimVis; 32] = [BipedAnimVis::EMPTY; 32];
+/// Animated world-space Jackal `frame shield` (`node 26`) positions (`[x, y, z, valid]`) synced from live bone poses.
+static mut JACKAL_SHIELD_WORLD: [[f32; 4]; 32] = [[0.0; 4]; 32];
+
+/// Sample local bone poses (`0..ncnt`) from one `PackAnimClip` at `phase_s` seconds.
+/// When `upper_mask != 0`, only nodes whose bit is set in `upper_mask` are written.
+#[inline]
+unsafe fn sample_clip_local_poses(
+    bytes: &[u8],
+    clip: &pack_format::PackAnimClip,
+    phase_s: f32,
+    ncnt: usize,
+    do_interp: bool,
+    quantize_15hz: bool,
+    bind_l: &[RigidPose; MAX_SKEL_NODES],
+    out_local: &mut [RigidPose; MAX_SKEL_NODES],
+    upper_mask: u32,
+) {
+    let Some(poses) = anim_clip_poses(bytes, clip) else {
+        return;
+    };
+    let fcnt = clip.frame_count as usize;
+    let c_ncnt = clip.node_count as usize;
+    if fcnt == 0 || c_ncnt == 0 {
+        return;
+    }
+    let fps = (clip.fps as f32).max(1.0);
+    let raw_f = (phase_s * fps).max(0.0);
+    let (f0, f1, frac) = if fcnt <= 1 {
+        (0, 0, 0.0)
+    } else if clip.looping != 0 {
+        let f_mod = raw_f % (fcnt as f32);
+        let i0 = (f_mod as usize) % fcnt;
+        let i1 = (i0 + 1) % fcnt;
+        (i0, i1, f_mod - (i0 as f32))
+    } else {
+        let max_f = (fcnt - 1) as f32;
+        let clamped = raw_f.min(max_f);
+        let i0 = (clamped as usize).min(fcnt - 1);
+        let i1 = (i0 + 1).min(fcnt - 1);
+        (i0, i1, clamped - (i0 as f32))
+    };
+    let interp = do_interp && f0 != f1 && frac > 1e-4;
+    let eff_f0 = if !interp && quantize_15hz && fcnt > 4 {
+        f0 & !1usize
+    } else {
+        f0
+    };
+    let p0_base = eff_f0 * c_ncnt;
+    let p1_base = f1 * c_ncnt;
+    const INV_32767: f32 = 1.0 / 32767.0;
+    for n in 0..ncnt {
+        if upper_mask != 0 && (n >= 32 || ((upper_mask >> n) & 1) == 0) {
+            continue;
+        }
+        out_local[n] = if n < c_ncnt {
+            let p0 = &poses[p0_base + n];
+            let q0 = q_conj([
+                p0.rot[0] as f32 * INV_32767,
+                p0.rot[1] as f32 * INV_32767,
+                p0.rot[2] as f32 * INV_32767,
+                p0.rot[3] as f32 * INV_32767,
+            ]);
+            if !interp {
+                RigidPose { rot: q0, pos: p0.pos }
+            } else {
+                let p1 = &poses[p1_base + n];
+                let q1 = q_conj([
+                    p1.rot[0] as f32 * INV_32767,
+                    p1.rot[1] as f32 * INV_32767,
+                    p1.rot[2] as f32 * INV_32767,
+                    p1.rot[3] as f32 * INV_32767,
+                ]);
+                RigidPose {
+                    rot: q_nlerp(q0, q1, frac),
+                    pos: [
+                        p0.pos[0] + (p1.pos[0] - p0.pos[0]) * frac,
+                        p0.pos[1] + (p1.pos[1] - p0.pos[1]) * frac,
+                        p0.pos[2] + (p1.pos[2] - p0.pos[2]) * frac,
+                    ],
+                }
+            }
+        } else {
+            bind_l[n]
+        };
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BipedRunMeta {
     dyn_tint: u32,
@@ -3443,6 +3610,7 @@ impl SharedAssets {
         let pelican_m = self.find_model(ModelId::Pelican);
         let spirit_m = self.find_model(ModelId::CovenantDropship);
         let scorpion_m = self.find_model(ModelId::Scorpion);
+        let ball_m = self.find_model(ModelId::Oddball);
 
         // 0. Phase 6 + Wave 4: Draw active vehicles (Warthog, Ghost, Banshee, Scorpion, Dropships) + blob shadows!
         update_banshee_fx_state(world);
@@ -3936,6 +4104,7 @@ impl SharedAssets {
             8_000
         } else if world.script_vm.mission_id == pack_format::campaign::BLOOD_GULCH_MISSION_ID
             || world.script_vm.mission_id == pack_format::campaign::BATTLE_CREEK_MISSION_ID
+            || world.script_vm.mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID
         {
             5_800
         } else if world.script_vm.mission_id == 1 || world.script_vm.mission_id == 3 {
@@ -4161,14 +4330,24 @@ impl SharedAssets {
                             | halo_sim::vehicle::VehicleKind::Ghost
                     ) {
                         let vl = v.left();
-                        // Retail `G-driver` / `W-driver` / `W-gunner` seat animations already place pelvis at `(0,0,0)`!
+                        // Retail `G-driver` / `W-driver` / `W-gunner` / `W-passenger` / `B-driver` seat animations already place pelvis at `(0,0,0)`!
                         let has_seat_anim = anims.iter().any(|c| match (v.kind, seat) {
                             (halo_sim::vehicle::VehicleKind::Ghost, _) => c.clip_kind == pack_format::ANIM_CLIP_SEAT_GHOST,
-                            (halo_sim::vehicle::VehicleKind::Warthog | halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => {
+                            (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Driver) => {
                                 c.clip_kind == pack_format::ANIM_CLIP_SEAT_WARTHOG
+                            }
+                            (halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => {
+                                c.clip_kind == pack_format::ANIM_CLIP_SEAT_SCORPION
+                                    || c.clip_kind == pack_format::ANIM_CLIP_SEAT_WARTHOG
                             }
                             (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => {
                                 c.clip_kind == pack_format::ANIM_CLIP_SEAT_GUNNER
+                            }
+                            (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Passenger) => {
+                                c.clip_kind == pack_format::ANIM_CLIP_SEAT_PASSENGER
+                            }
+                            (halo_sim::vehicle::VehicleKind::Banshee, _) => {
+                                c.clip_kind == pack_format::ANIM_CLIP_SEAT_BANSHEE
                             }
                             _ => false,
                         });
@@ -4179,7 +4358,9 @@ impl SharedAssets {
                             (halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => (0.42f32, 0.0f32, 0.14f32),
                             (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Driver) if has_seat_anim => (-0.14f32, 0.0f32, 0.0f32),
                             (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) if has_seat_anim => (-0.18f32, 0.0f32, 0.0f32),
+                            (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Passenger) if has_seat_anim => (-0.12f32, 0.0f32, 0.0f32),
                             (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => (0.12f32, 0.0f32, 0.14f32),
+                            (halo_sim::vehicle::VehicleKind::Banshee, _) if has_seat_anim => (0.10f32, 0.04f32, 0.0f32),
                             (halo_sim::vehicle::VehicleKind::Banshee, _) => (0.24f32, 0.08f32, 0.92f32),
                             _ => (0.18f32, 0.0f32, 0.14f32),
                         };
@@ -4214,7 +4395,13 @@ impl SharedAssets {
                     Mat4::from_translation(Vec3::new(bpos[0], bpos[1], draw_z))
                         .mul(&Mat4::from_rotation_z(draw_yaw))
                 };
-                let crouch_z = if bcrouch && b.health > 0.0 && seated_info.is_none() {
+                let has_real_crouch = anims
+                    .iter()
+                    .any(|c| c.clip_kind == pack_format::ANIM_CLIP_CROUCH_IDLE);
+                let has_real_flinch = anims
+                    .iter()
+                    .any(|c| c.clip_kind == pack_format::ANIM_CLIP_FLINCH_FRONT || c.clip_kind == pack_format::ANIM_CLIP_FLINCH_HAND);
+                let crouch_z = if bcrouch && b.health > 0.0 && seated_info.is_none() && !has_real_crouch {
                     mw = mw.mul(&Mat4::from_scale(Vec3::new(1.0, 1.0, 0.78)));
                     0.78f32
                 } else {
@@ -4224,7 +4411,8 @@ impl SharedAssets {
                     let (fs, fc) = psp_math::sin_cos_approx(b.anim_phase * 7.5);
                     mw = mw.mul(&Mat4::from_rotation_y(-0.58 - 0.16 * fs))
                         .mul(&Mat4::from_rotation_x(0.18 * fc));
-                } else if flinch != 0.0 {
+                } else if flinch != 0.0 && ncnt != 19 && !has_real_flinch {
+                    // Only fallback bipeds without real `h-ping` clips tip whole-body; Spartans/Covenant/Marines keep feet planted!
                     mw = mw.mul(&Mat4::from_rotation_y(flinch));
                 }
                 run_mats[slot] = mat4_to_psp_m(mw.mul(&m_norm));
@@ -4324,7 +4512,562 @@ impl SharedAssets {
                     head_mat: IDENT_PSP_MAT,
                 };
 
-                let (draw_clip, draw_phase) = if b.health <= 0.0 {
+                let has_clip = |k: u8| -> bool { anims.iter().any(|c| c.clip_kind == k) };
+                let pick_clip = |want: u8, fallback: u8| -> u8 {
+                    if has_clip(want) { want } else { fallback }
+                };
+                let clip_dur = |k: u8| -> f32 {
+                    anims
+                        .iter()
+                        .find(|c| c.clip_kind == k)
+                        .map(|c| ((c.frame_count.saturating_sub(1)) as f32) / (c.fps as f32).max(1.0))
+                        .unwrap_or(1.0)
+                };
+                let is_cyborg = ncnt == 19;
+                let is_covenant = matches!(key_mid, 3 | 4 | 11) && ncnt <= 28 && anims.len() > 8;
+                let is_marine = matches!(key_mid, 5 | 13 | 17) && ncnt == 20 && anims.len() > 8;
+                let is_ai_rich = is_covenant || is_marine;
+                let rich_anim = is_cyborg || is_ai_rich;
+                let actor_upper_mask: u32 = match ncnt {
+                    19 => (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
+                        | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18),
+                    17 => (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
+                        | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16),
+                    20 => (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
+                        | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19),
+                    26 => (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 13)
+                        | (1 << 14) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
+                        | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25),
+                    27 => (1 << 3) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15)
+                        | (1 << 17) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23)
+                        | (1 << 24) | (1 << 25) | (1 << 26),
+                    _ => 0,
+                };
+                let wkind_anim = if is_mp {
+                    b.weapons[(b.active_weapon as usize).min(1)].kind as u8
+                } else {
+                    world.ai[i].weapon_kind
+                };
+                let avis = &mut (&mut *(&raw mut BIPED_ANIM_VIS))[i & 31];
+                let mut upper_clip_opt: Option<(u8, f32)> = None;
+                let mut cyborg_fire_kick = 0.0f32;
+                let mut cyborg_reload_u: Option<f32> = None;
+                let mut cyborg_using_retail_melee = false;
+                let mut cyborg_using_retail_reload = false;
+                let mut cyborg_blending = false;
+
+                let (draw_clip, draw_phase) = if rich_anim {
+                    // Advance per-biped 3P visual animation state once per sim tick (Spartans + Covenant AI!)
+                    let dt_ticks = world.tick_count.wrapping_sub(avis.last_tick);
+                    let jump_dist2 = {
+                        let dx = bpos[0] - avis.prev_pos[0];
+                        let dy = bpos[1] - avis.prev_pos[1];
+                        let dz = bpos[2] - avis.prev_pos[2];
+                        dx * dx + dy * dy + dz * dz
+                    };
+                    if avis.last_tick == 0 || dt_ticks > 10 || jump_dist2 > 9.0 {
+                        avis.prev_pos = bpos;
+                        avis.prev_yaw = draw_yaw;
+                        avis.smooth_vx = b.vel[0];
+                        avis.smooth_vy = b.vel[1];
+                        avis.smooth_vyaw = 0.0;
+                        avis.has_prev_local = false;
+                        avis.blend_rem = 0;
+                        avis.land_ticks = 0;
+                        avis.land_hard = false;
+                        avis.was_airborne = false;
+                        avis.max_air_phase = 0.0;
+                        avis.throw_vis = 0;
+                        avis.last_sim_throw = b.throw_anim_ticks;
+                        avis.reload_max = b.reload_timer;
+                        avis.last_fire_cd = b.fire_anim_ticks;
+                        avis.fire_vis = 0.0;
+                        avis.last_wkind = wkind_anim;
+                        avis.swap_vis = 0;
+                        avis.evade_vis = 0;
+                        avis.berserk_vis = 0;
+                        avis.was_berserk = b.berserk;
+                        avis.flinch_vis = 0;
+                        avis.last_hit_flash = b.hit_flash_ticks;
+                        avis.last_tick = world.tick_count;
+                    } else if dt_ticks > 0 {
+                        let dt_f = (dt_ticks as f32).min(4.0);
+                        let dt_s = dt_f * (1.0 / 30.0);
+                        let is_remote = overrides.and_then(|o| o.remote(i)).is_some();
+                        let (raw_vx, raw_vy) = if is_remote {
+                            let inv_dt = 30.0 / dt_f;
+                            let dvx = (bpos[0] - avis.prev_pos[0]) * inv_dt;
+                            let dvy = (bpos[1] - avis.prev_pos[1]) * inv_dt;
+                            (dvx * 0.65 + b.vel[0] * 0.35, dvy * 0.65 + b.vel[1] * 0.35)
+                        } else {
+                            (b.vel[0], b.vel[1])
+                        };
+                        avis.smooth_vx += (raw_vx - avis.smooth_vx) * 0.55;
+                        avis.smooth_vy += (raw_vy - avis.smooth_vy) * 0.55;
+                        let mut dyaw = draw_yaw - avis.prev_yaw;
+                        while dyaw > core::f32::consts::PI { dyaw -= core::f32::consts::TAU; }
+                        while dyaw < -core::f32::consts::PI { dyaw += core::f32::consts::TAU; }
+                        let raw_vyaw = dyaw / dt_s.max(1e-3);
+                        avis.smooth_vyaw += (raw_vyaw - avis.smooth_vyaw) * 0.45;
+                        let spd = psp_math::sqrtf_approx(
+                            avis.smooth_vx * avis.smooth_vx + avis.smooth_vy * avis.smooth_vy,
+                        );
+                        if spd > 0.30 {
+                            avis.move_phase += dt_s * (spd * 0.58).clamp(0.65, 1.85);
+                            if avis.move_phase > 1000.0 {
+                                avis.move_phase -= 1000.0;
+                            }
+                        }
+                        let airborne_now = b.health > 0.0
+                            && seated_info.is_none()
+                            && (!b.on_ground || (is_remote && (bpos[2] - avis.prev_pos[2]).abs() > 0.14));
+                        if airborne_now {
+                            avis.air_phase += dt_s;
+                            if avis.air_phase > avis.max_air_phase {
+                                avis.max_air_phase = avis.air_phase;
+                            }
+                            avis.was_airborne = true;
+                            avis.land_ticks = 0;
+                        } else {
+                            if avis.was_airborne && b.health > 0.0 && seated_info.is_none() {
+                                avis.land_hard = avis.max_air_phase >= 0.62;
+                                avis.land_ticks = if avis.land_hard { 14 } else { 8 };
+                            } else {
+                                avis.land_ticks = avis.land_ticks.saturating_sub(dt_ticks as u8);
+                            }
+                            avis.was_airborne = false;
+                            avis.air_phase = 0.0;
+                            avis.max_air_phase = 0.0;
+                        }
+                        if b.throw_anim_ticks > avis.last_sim_throw
+                            || (b.throw_anim_ticks > 0 && avis.throw_vis == 0)
+                        {
+                            avis.throw_vis = 22;
+                        } else {
+                            avis.throw_vis = avis.throw_vis.saturating_sub(dt_ticks as u8);
+                        }
+                        avis.last_sim_throw = b.throw_anim_ticks;
+                        if b.reload_timer == 0 {
+                            avis.reload_max = 0;
+                        } else if b.reload_timer > avis.reload_max {
+                            avis.reload_max = b.reload_timer;
+                        }
+                        if b.fire_anim_ticks > avis.last_fire_cd
+                            || (b.fire_anim_ticks > 0 && avis.fire_vis < 0.05)
+                        {
+                            avis.fire_vis = 1.0;
+                        } else {
+                            avis.fire_vis = (avis.fire_vis - 0.18 * dt_f).max(0.0);
+                        }
+                        avis.last_fire_cd = b.fire_anim_ticks;
+                        if (b.swap_anim_ticks > 0 && avis.swap_vis == 0)
+                            || (avis.last_wkind != 255 && wkind_anim != avis.last_wkind)
+                        {
+                            avis.swap_vis = 15;
+                        } else {
+                            avis.swap_vis = avis.swap_vis.saturating_sub(dt_ticks as u8);
+                        }
+                        avis.last_wkind = wkind_anim;
+                        if is_ai_rich {
+                            // Elite berserk roar on shield-break / rage trigger
+                            if b.berserk && !avis.was_berserk && has_clip(pack_format::ANIM_CLIP_BERSERK) {
+                                avis.berserk_vis = 36;
+                            } else {
+                                avis.berserk_vis = avis.berserk_vis.saturating_sub(dt_ticks as u8);
+                            }
+                            avis.was_berserk = b.berserk;
+                            // Covenant & Marine sideways combat evade roll / grenade dive
+                            let ai_ev = world.ai[i].evade_ticks;
+                            if ai_ev > 0 && avis.evade_vis == 0 {
+                                let (sy_e, cy_e) = psp_math::sin_cos_approx(draw_yaw);
+                                let vl_e = -b.vel[0] * sy_e + b.vel[1] * cy_e;
+                                let vf_e = b.vel[0] * cy_e + b.vel[1] * sy_e;
+                                avis.evade_clip = if vf_e.abs() > vl_e.abs() * 1.4 && vf_e > 0.5 && has_clip(pack_format::ANIM_CLIP_DIVE_FRONT) {
+                                    pack_format::ANIM_CLIP_DIVE_FRONT
+                                } else if vl_e >= 0.0 {
+                                    pick_clip(pack_format::ANIM_CLIP_EVADE_LEFT, pack_format::ANIM_CLIP_EVADE_RIGHT)
+                                } else {
+                                    pick_clip(pack_format::ANIM_CLIP_EVADE_RIGHT, pack_format::ANIM_CLIP_EVADE_LEFT)
+                                };
+                                avis.evade_vis = 24;
+                            } else {
+                                avis.evade_vis = avis.evade_vis.saturating_sub(dt_ticks as u8);
+                            }
+                            // Jackal shield-knockback (`h-ping front r-hand`) & Grunt/Elite/Marine hit stagger (`h-ping front gut`)
+                            let flinch_trig = (b.flinch_ticks > 0 && avis.flinch_vis == 0)
+                                || (b.hit_flash_ticks > avis.last_hit_flash && b.shield <= 0.0 && avis.flinch_vis == 0 && (world.tick_count & 3) == 0);
+                            if flinch_trig {
+                                avis.flinch_clip = if (key_mid == 11 && b.flinch_ticks > 0) || ((i as u32 + world.tick_count) & 1) == 0 {
+                                    pick_clip(pack_format::ANIM_CLIP_FLINCH_HAND, pack_format::ANIM_CLIP_FLINCH_FRONT)
+                                } else {
+                                    pick_clip(pack_format::ANIM_CLIP_FLINCH_FRONT, pack_format::ANIM_CLIP_FLINCH_HAND)
+                                };
+                                avis.flinch_vis = if b.flinch_ticks > 0 { 22 } else { 15 };
+                            } else {
+                                avis.flinch_vis = avis.flinch_vis.saturating_sub(dt_ticks as u8);
+                            }
+                            avis.last_hit_flash = b.hit_flash_ticks;
+                        }
+                        if avis.blend_rem > 0 {
+                            avis.blend_rem = avis.blend_rem.saturating_sub(dt_ticks as u8);
+                        }
+                        avis.prev_pos = bpos;
+                        avis.prev_yaw = draw_yaw;
+                        avis.last_tick = world.tick_count;
+                    }
+
+                    if b.health <= 0.0 {
+                        if !avis.was_dead {
+                            avis.was_dead = true;
+                            let variants = [
+                                pack_format::ANIM_CLIP_DIE,
+                                pack_format::ANIM_CLIP_DIE_GUT,
+                                pack_format::ANIM_CLIP_DIE_HEAD,
+                                pack_format::ANIM_CLIP_DIE_BACK,
+                                pack_format::ANIM_CLIP_DIE_LEFT,
+                            ];
+                            let pick = variants[(world.tick_count.wrapping_add((i as u32) * 7) as usize) % variants.len()];
+                            avis.death_clip = pick_clip(pick, pack_format::ANIM_CLIP_DIE);
+                        }
+                        if b.death_flying {
+                            (pack_format::ANIM_CLIP_AIRBORNE_DEAD, b.anim_phase * 1.35)
+                        } else {
+                            (avis.death_clip, b.anim_phase)
+                        }
+                    } else if is_ai_rich {
+                        // Full retail Halo CE Covenant & Marine state machine (Elites, Grunts, Jackals, Marines)
+                        avis.was_dead = false;
+                        if let Some((vi, seat)) = seated_info {
+                            let v = &world.vehicles[vi];
+                            let seat_clip = match (v.kind, seat) {
+                                (halo_sim::vehicle::VehicleKind::Ghost, _) => {
+                                    pick_clip(pack_format::ANIM_CLIP_SEAT_GHOST, pack_format::ANIM_CLIP_IDLE)
+                                }
+                                (halo_sim::vehicle::VehicleKind::Banshee, _) => {
+                                    pick_clip(pack_format::ANIM_CLIP_SEAT_BANSHEE, pack_format::ANIM_CLIP_IDLE)
+                                }
+                                (halo_sim::vehicle::VehicleKind::Warthog | halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => {
+                                    pick_clip(pack_format::ANIM_CLIP_SEAT_WARTHOG, pack_format::ANIM_CLIP_IDLE)
+                                }
+                                (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => {
+                                    pick_clip(pack_format::ANIM_CLIP_SEAT_GUNNER, pack_format::ANIM_CLIP_IDLE)
+                                }
+                                (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Passenger) => {
+                                    pick_clip(pack_format::ANIM_CLIP_SEAT_PASSENGER, pack_format::ANIM_CLIP_SEAT_WARTHOG)
+                                }
+                                _ => pack_format::ANIM_CLIP_IDLE,
+                            };
+                            (seat_clip, b.anim_phase)
+                        } else if avis.berserk_vis > 0 && has_clip(pack_format::ANIM_CLIP_BERSERK) {
+                            // Elite iconic arms-out jaws-flared berserk roar (exact cooked clip duration)!
+                            let u = ((36 - avis.berserk_vis) as f32 / 36.0).clamp(0.0, 1.0);
+                            (pack_format::ANIM_CLIP_BERSERK, u * clip_dur(pack_format::ANIM_CLIP_BERSERK))
+                        } else if avis.evade_vis > 0 && has_clip(avis.evade_clip) {
+                            // Elite / Grunt / Jackal / Marine sideways combat roll or grenade dive (exact duration)!
+                            let u = ((24 - avis.evade_vis) as f32 / 24.0).clamp(0.0, 1.0);
+                            (avis.evade_clip, u * clip_dur(avis.evade_clip))
+                        } else if avis.flinch_vis > 0 && has_clip(avis.flinch_clip) {
+                            // Jackal hand-shot shield knockback (`h-ping front r-hand`) or Grunt/Elite/Marine hit stagger!
+                            let total = if b.flinch_ticks > 0 { 22.0 } else { 15.0 };
+                            let u = ((total - avis.flinch_vis as f32) / total).clamp(0.0, 1.0);
+                            (avis.flinch_clip, u * clip_dur(avis.flinch_clip))
+                        } else if b.melee_cooldown > 0 && has_clip(pack_format::ANIM_CLIP_MELEE_RIFLE) {
+                            // Elite close-quarters melee swipe (`stand pistol melee`, exact duration)!
+                            let u = ((20.0 - (b.melee_cooldown as f32).min(20.0)) / 20.0).clamp(0.0, 1.0);
+                            (pack_format::ANIM_CLIP_MELEE_RIFLE, u * clip_dur(pack_format::ANIM_CLIP_MELEE_RIFLE))
+                        } else if avis.throw_vis > 0 && has_clip(pack_format::ANIM_CLIP_THROW_GRENADE) {
+                            // Grunt / Elite / Marine grenade throw (`throw-grenade`, exact duration)!
+                            let u = ((22 - avis.throw_vis) as f32 / 22.0).clamp(0.0, 1.0);
+                            (pack_format::ANIM_CLIP_THROW_GRENADE, u * clip_dur(pack_format::ANIM_CLIP_THROW_GRENADE))
+                        } else {
+                            let (sy, cy) = psp_math::sin_cos_approx(draw_yaw);
+                            let v_fwd = avis.smooth_vx * cy + avis.smooth_vy * sy;
+                            let v_left = -avis.smooth_vx * sy + avis.smooth_vy * cy;
+                            let spd = psp_math::sqrtf_approx(v_fwd * v_fwd + v_left * v_left);
+                            let fleeing = world.ai[i].flee_ticks > 0;
+                            let (base_clip, base_phase) = if !b.on_ground {
+                                (pick_clip(pack_format::ANIM_CLIP_AIRBORNE, pack_format::ANIM_CLIP_IDLE), avis.air_phase)
+                            } else if fleeing && spd > 0.25 && has_clip(pack_format::ANIM_CLIP_FLEE) {
+                                // Grunt waving-arms panic sprint, Jackal shield-shattered flee & Marine retreat!
+                                (pack_format::ANIM_CLIP_FLEE, avis.move_phase * 1.28)
+                            } else if bcrouch {
+                                if spd > 0.28 {
+                                    let cc = if v_fwd.abs() >= v_left.abs() * 0.85 {
+                                        if v_fwd >= 0.0 {
+                                            pick_clip(pack_format::ANIM_CLIP_CROUCH_FRONT, pack_format::ANIM_CLIP_WALK)
+                                        } else {
+                                            pick_clip(pack_format::ANIM_CLIP_CROUCH_BACK, pack_format::ANIM_CLIP_CROUCH_FRONT)
+                                        }
+                                    } else if v_left >= 0.0 {
+                                        pick_clip(pack_format::ANIM_CLIP_CROUCH_LEFT, pack_format::ANIM_CLIP_CROUCH_FRONT)
+                                    } else {
+                                        pick_clip(pack_format::ANIM_CLIP_CROUCH_RIGHT, pack_format::ANIM_CLIP_CROUCH_FRONT)
+                                    };
+                                    (cc, avis.move_phase * 1.05)
+                                } else {
+                                    (pick_clip(pack_format::ANIM_CLIP_CROUCH_IDLE, pack_format::ANIM_CLIP_IDLE), b.anim_phase)
+                                }
+                            } else if avis.land_ticks > 0 && spd < 1.25 {
+                                if avis.land_hard && has_clip(pack_format::ANIM_CLIP_LAND_HARD) {
+                                    let u = ((14 - avis.land_ticks) as f32 / 14.0).clamp(0.0, 1.0);
+                                    (pack_format::ANIM_CLIP_LAND_HARD, u * clip_dur(pack_format::ANIM_CLIP_LAND_HARD))
+                                } else if has_clip(pack_format::ANIM_CLIP_LAND_SOFT) {
+                                    let u = ((8 - avis.land_ticks.min(8)) as f32 / 8.0).clamp(0.0, 1.0);
+                                    (pack_format::ANIM_CLIP_LAND_SOFT, u * clip_dur(pack_format::ANIM_CLIP_LAND_SOFT))
+                                } else {
+                                    (pack_format::ANIM_CLIP_IDLE, b.anim_phase)
+                                }
+                            } else if spd > 0.28 {
+                                let mc = if v_fwd.abs() >= v_left.abs() * 0.85 {
+                                    if v_fwd >= 0.0 {
+                                        pack_format::ANIM_CLIP_WALK
+                                    } else {
+                                        pick_clip(pack_format::ANIM_CLIP_MOVE_BACK, pack_format::ANIM_CLIP_WALK)
+                                    }
+                                } else if v_left >= 0.0 {
+                                    pick_clip(pack_format::ANIM_CLIP_MOVE_LEFT, pack_format::ANIM_CLIP_WALK)
+                                } else {
+                                    pick_clip(pack_format::ANIM_CLIP_MOVE_RIGHT, pack_format::ANIM_CLIP_WALK)
+                                };
+                                (mc, avis.move_phase)
+                            } else if avis.smooth_vyaw > 1.15 && has_clip(pack_format::ANIM_CLIP_TURN_LEFT) {
+                                (pack_format::ANIM_CLIP_TURN_LEFT, b.anim_phase * 1.35)
+                            } else if avis.smooth_vyaw < -1.15 && has_clip(pack_format::ANIM_CLIP_TURN_RIGHT) {
+                                (pack_format::ANIM_CLIP_TURN_RIGHT, b.anim_phase * 1.35)
+                            } else if b.fire_anim_ticks > 0 && has_clip(pack_format::ANIM_CLIP_FIRE) {
+                                // Retail composed `fire-1` weapon recoil clip!
+                                (pack_format::ANIM_CLIP_FIRE, ((1.0 - avis.fire_vis).clamp(0.0, 1.0)) * clip_dur(pack_format::ANIM_CLIP_FIRE))
+                            } else {
+                                (pack_format::ANIM_CLIP_IDLE, b.anim_phase)
+                            };
+                            // Upper-body reload or on-the-move firing recoil split (`actor_upper_mask`)
+                            if b.reload_timer > 0 && avis.reload_max > 0 {
+                                let want_rel = if is_marine {
+                                    pick_clip(pack_format::ANIM_CLIP_RELOAD_RIFLE, pack_format::ANIM_CLIP_RELOAD_PISTOL)
+                                } else {
+                                    pack_format::ANIM_CLIP_RELOAD_PISTOL
+                                };
+                                if has_clip(want_rel) {
+                                    let u = (1.0 - (b.reload_timer as f32 / avis.reload_max.max(1) as f32)).clamp(0.0, 1.0);
+                                    upper_clip_opt = Some((want_rel, u * clip_dur(want_rel)));
+                                }
+                            } else if b.fire_anim_ticks > 0
+                                && !fleeing
+                                && base_clip != pack_format::ANIM_CLIP_FIRE
+                                && has_clip(pack_format::ANIM_CLIP_FIRE)
+                            {
+                                // Layer retail `fire-1` upper-body recoil while Covenant/Marines walk or strafe!
+                                upper_clip_opt = Some((
+                                    pack_format::ANIM_CLIP_FIRE,
+                                    ((1.0 - avis.fire_vis).clamp(0.0, 1.0)) * clip_dur(pack_format::ANIM_CLIP_FIRE),
+                                ));
+                            }
+                            (base_clip, base_phase)
+                        }
+                    } else {
+                        avis.was_dead = false;
+                        if let Some((vi, seat)) = seated_info {
+                            let v = &world.vehicles[vi];
+                            let is_pistol_st = matches!(wkind_anim, 1 | 3 | 5);
+                            let is_missile_st = wkind_anim == 6;
+                            let seat_clip = match (v.kind, seat) {
+                                (halo_sim::vehicle::VehicleKind::Ghost, _) => pack_format::ANIM_CLIP_SEAT_GHOST,
+                                (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Driver) => {
+                                    pack_format::ANIM_CLIP_SEAT_WARTHOG
+                                }
+                                (halo_sim::vehicle::VehicleKind::Scorpion, halo_sim::vehicle::SeatRole::Driver) => {
+                                    pick_clip(pack_format::ANIM_CLIP_SEAT_SCORPION, pack_format::ANIM_CLIP_SEAT_WARTHOG)
+                                }
+                                (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => {
+                                    pack_format::ANIM_CLIP_SEAT_GUNNER
+                                }
+                                (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Passenger) => {
+                                    if is_pistol_st {
+                                        pick_clip(pack_format::ANIM_CLIP_SEAT_PASSENGER_PISTOL, pack_format::ANIM_CLIP_SEAT_PASSENGER)
+                                    } else if is_missile_st {
+                                        pick_clip(pack_format::ANIM_CLIP_SEAT_PASSENGER_MISSILE, pack_format::ANIM_CLIP_SEAT_PASSENGER)
+                                    } else {
+                                        pick_clip(pack_format::ANIM_CLIP_SEAT_PASSENGER, pack_format::ANIM_CLIP_SEAT_WARTHOG)
+                                    }
+                                }
+                                (halo_sim::vehicle::VehicleKind::Banshee, _) => {
+                                    pick_clip(pack_format::ANIM_CLIP_SEAT_BANSHEE, pack_format::ANIM_CLIP_SEAT_GHOST)
+                                }
+                                _ => pack_format::ANIM_CLIP_IDLE,
+                            };
+                            (seat_clip, b.anim_phase)
+                        } else {
+                            let is_carrying_ball = world.mp_objective.is_carrying_ball(i);
+                            let is_carrying_flag = world.mp_objective.is_carrying_flag(i).is_some();
+                            let is_obj_carry = is_carrying_ball || is_carrying_flag;
+                            let is_pistol_st = !is_obj_carry && matches!(wkind_anim, 1 | 3 | 5);
+                            let is_missile_st = !is_obj_carry && wkind_anim == 6;
+                            let (sy, cy) = psp_math::sin_cos_approx(draw_yaw);
+                            let v_fwd = avis.smooth_vx * cy + avis.smooth_vy * sy;
+                            let v_left = -avis.smooth_vx * sy + avis.smooth_vy * cy;
+                            let spd = psp_math::sqrtf_approx(v_fwd * v_fwd + v_left * v_left);
+                            let (base_clip, base_phase) = if !b.on_ground {
+                                let air_c = if bcrouch {
+                                    pick_clip(
+                                        pack_format::ANIM_CLIP_CROUCH_AIRBORNE,
+                                        pick_clip(pack_format::ANIM_CLIP_AIRBORNE, pack_format::ANIM_CLIP_IDLE),
+                                    )
+                                } else {
+                                    pick_clip(pack_format::ANIM_CLIP_AIRBORNE, pack_format::ANIM_CLIP_IDLE)
+                                };
+                                (air_c, avis.air_phase)
+                            } else if bcrouch {
+                                if spd > 0.30 {
+                                    let cc = if v_fwd.abs() >= v_left.abs() * 0.85 {
+                                        if v_fwd >= 0.0 {
+                                            pick_clip(pack_format::ANIM_CLIP_CROUCH_FRONT, pack_format::ANIM_CLIP_WALK)
+                                        } else {
+                                            pick_clip(pack_format::ANIM_CLIP_CROUCH_BACK, pack_format::ANIM_CLIP_WALK)
+                                        }
+                                    } else if v_left >= 0.0 {
+                                        pick_clip(pack_format::ANIM_CLIP_CROUCH_LEFT, pack_format::ANIM_CLIP_WALK)
+                                    } else {
+                                        pick_clip(pack_format::ANIM_CLIP_CROUCH_RIGHT, pack_format::ANIM_CLIP_WALK)
+                                    };
+                                    (cc, avis.move_phase * 1.12)
+                                } else {
+                                    let ci = if is_pistol_st {
+                                        pick_clip(pack_format::ANIM_CLIP_CROUCH_PISTOL_IDLE, pack_format::ANIM_CLIP_CROUCH_IDLE)
+                                    } else if is_missile_st {
+                                        pick_clip(pack_format::ANIM_CLIP_CROUCH_MISSILE_IDLE, pack_format::ANIM_CLIP_CROUCH_IDLE)
+                                    } else {
+                                        pick_clip(pack_format::ANIM_CLIP_CROUCH_IDLE, pack_format::ANIM_CLIP_IDLE)
+                                    };
+                                    (ci, b.anim_phase)
+                                }
+                            } else if avis.land_ticks > 0 && spd < 1.25 {
+                                if avis.land_hard && has_clip(pack_format::ANIM_CLIP_LAND_HARD) {
+                                    (pack_format::ANIM_CLIP_LAND_HARD, ((14 - avis.land_ticks) as f32) * (1.0 / 24.0))
+                                } else if has_clip(pack_format::ANIM_CLIP_LAND_SOFT) {
+                                    (pack_format::ANIM_CLIP_LAND_SOFT, ((8 - avis.land_ticks.min(8)) as f32) * (1.0 / 24.0))
+                                } else {
+                                    (pack_format::ANIM_CLIP_IDLE, b.anim_phase)
+                                }
+                            } else if spd > 0.30 {
+                                let mc = if v_fwd.abs() >= v_left.abs() * 0.85 {
+                                    if v_fwd >= 0.0 {
+                                        if is_pistol_st {
+                                            pick_clip(pack_format::ANIM_CLIP_PISTOL_MOVE, pack_format::ANIM_CLIP_WALK)
+                                        } else if is_missile_st {
+                                            pick_clip(pack_format::ANIM_CLIP_MISSILE_MOVE, pack_format::ANIM_CLIP_WALK)
+                                        } else {
+                                            pack_format::ANIM_CLIP_WALK
+                                        }
+                                    } else {
+                                        pick_clip(pack_format::ANIM_CLIP_MOVE_BACK, pack_format::ANIM_CLIP_WALK)
+                                    }
+                                } else if v_left >= 0.0 {
+                                    pick_clip(pack_format::ANIM_CLIP_MOVE_LEFT, pack_format::ANIM_CLIP_WALK)
+                                } else {
+                                    pick_clip(pack_format::ANIM_CLIP_MOVE_RIGHT, pack_format::ANIM_CLIP_WALK)
+                                };
+                                (mc, avis.move_phase)
+                            } else if avis.smooth_vyaw > 1.15 && has_clip(pack_format::ANIM_CLIP_TURN_LEFT) {
+                                (pack_format::ANIM_CLIP_TURN_LEFT, b.anim_phase * 1.35)
+                            } else if avis.smooth_vyaw < -1.15 && has_clip(pack_format::ANIM_CLIP_TURN_RIGHT) {
+                                (pack_format::ANIM_CLIP_TURN_RIGHT, b.anim_phase * 1.35)
+                            } else {
+                                let ic = if is_pistol_st {
+                                    pick_clip(pack_format::ANIM_CLIP_PISTOL_IDLE, pack_format::ANIM_CLIP_IDLE)
+                                } else if is_missile_st {
+                                    pick_clip(pack_format::ANIM_CLIP_MISSILE_IDLE, pack_format::ANIM_CLIP_IDLE)
+                                } else {
+                                    pack_format::ANIM_CLIP_IDLE
+                                };
+                                (ic, b.anim_phase)
+                            };
+
+                            // Priority upper-body split (`UPPER_MASK`, nodes 3,6,7,9,10,12..18):
+                            // 1. Real Bungie retail 3P melee (`stand rifle ar/f melee`, `stand pistol hp/b melee`)
+                            // 2. Real Bungie retail 3P grenade throw (`stand rifle throw-grenade`)
+                            // 3. Real Bungie retail 3P reload (`stand rifle/pistol/missile reload-1`)
+                            // 4. Real Bungie retail 3P weapon ready/swap (`stand rifle ready`)
+                            // 5. Pistol / Rocket stance preserved while strafing, backpedaling, jumping, turning, or crouch-moving!
+                            if b.melee_cooldown > 0 {
+                                let want_melee = if is_carrying_ball {
+                                    pack_format::ANIM_CLIP_MELEE_BALL
+                                } else if is_carrying_flag || b.melee_cooldown > 20 {
+                                    pack_format::ANIM_CLIP_MELEE_FLAG
+                                } else if is_pistol_st {
+                                    pack_format::ANIM_CLIP_MELEE_PISTOL
+                                } else {
+                                    pack_format::ANIM_CLIP_MELEE_RIFLE
+                                };
+                                if let Some(mclip) = anims.iter().find(|c| c.clip_kind == want_melee) {
+                                    let total_t = if is_obj_carry || b.melee_cooldown > 20 {
+                                        halo_sim::FLAG_MELEE_COOLDOWN_TICKS as f32
+                                    } else {
+                                        20.0f32
+                                    };
+                                    let u = ((total_t - b.melee_cooldown as f32) / total_t).clamp(0.0, 1.0);
+                                    let dur_s = ((mclip.frame_count.saturating_sub(1)) as f32)
+                                        / (mclip.fps as f32).max(1.0);
+                                    upper_clip_opt = Some((want_melee, u * dur_s));
+                                    cyborg_using_retail_melee = true;
+                                }
+                            } else if avis.throw_vis > 0 && has_clip(pack_format::ANIM_CLIP_THROW_GRENADE) {
+                                let t_ph = ((22 - avis.throw_vis) as f32) * (1.0 / 19.0);
+                                upper_clip_opt = Some((pack_format::ANIM_CLIP_THROW_GRENADE, t_ph));
+                            } else if b.reload_timer > 0 && avis.reload_max > 0 {
+                                let u = (1.0 - (b.reload_timer as f32 / avis.reload_max.max(1) as f32))
+                                    .clamp(0.0, 1.0);
+                                let want_rel = if is_missile_st {
+                                    pack_format::ANIM_CLIP_RELOAD_MISSILE
+                                } else if is_pistol_st {
+                                    pack_format::ANIM_CLIP_RELOAD_PISTOL
+                                } else {
+                                    pack_format::ANIM_CLIP_RELOAD_RIFLE
+                                };
+                                if let Some(rclip) = anims.iter().find(|c| c.clip_kind == want_rel) {
+                                    let dur_s = ((rclip.frame_count.saturating_sub(1)) as f32)
+                                        / (rclip.fps as f32).max(1.0);
+                                    upper_clip_opt = Some((want_rel, u * dur_s));
+                                    cyborg_using_retail_reload = true;
+                                } else {
+                                    cyborg_reload_u = Some(u);
+                                }
+                            } else if avis.swap_vis > 0 && has_clip(pack_format::ANIM_CLIP_WEAPON_READY) {
+                                if let Some(sclip) = anims.iter().find(|c| c.clip_kind == pack_format::ANIM_CLIP_WEAPON_READY) {
+                                    let u = ((15 - avis.swap_vis) as f32 / 15.0).clamp(0.0, 1.0);
+                                    let dur_s = ((sclip.frame_count.saturating_sub(1)) as f32)
+                                        / (sclip.fps as f32).max(1.0);
+                                    upper_clip_opt = Some((pack_format::ANIM_CLIP_WEAPON_READY, u * dur_s));
+                                }
+                            } else if bcrouch && spd > 0.30 {
+                                if is_pistol_st && has_clip(pack_format::ANIM_CLIP_CROUCH_PISTOL_IDLE) {
+                                    upper_clip_opt = Some((pack_format::ANIM_CLIP_CROUCH_PISTOL_IDLE, b.anim_phase));
+                                } else if is_missile_st && has_clip(pack_format::ANIM_CLIP_CROUCH_MISSILE_IDLE) {
+                                    upper_clip_opt = Some((pack_format::ANIM_CLIP_CROUCH_MISSILE_IDLE, b.anim_phase));
+                                }
+                            } else if !bcrouch
+                                && matches!(
+                                    base_clip,
+                                    pack_format::ANIM_CLIP_MOVE_BACK
+                                        | pack_format::ANIM_CLIP_MOVE_LEFT
+                                        | pack_format::ANIM_CLIP_MOVE_RIGHT
+                                        | pack_format::ANIM_CLIP_AIRBORNE
+                                        | pack_format::ANIM_CLIP_TURN_LEFT
+                                        | pack_format::ANIM_CLIP_TURN_RIGHT
+                                )
+                            {
+                                if is_pistol_st && has_clip(pack_format::ANIM_CLIP_PISTOL_IDLE) {
+                                    upper_clip_opt = Some((pack_format::ANIM_CLIP_PISTOL_IDLE, b.anim_phase));
+                                } else if is_missile_st && has_clip(pack_format::ANIM_CLIP_MISSILE_IDLE) {
+                                    upper_clip_opt = Some((pack_format::ANIM_CLIP_MISSILE_IDLE, b.anim_phase));
+                                }
+                            }
+                            if avis.throw_vis == 0 && b.melee_cooldown == 0 && b.reload_timer == 0 && avis.fire_vis > 0.02 {
+                                cyborg_fire_kick = avis.fire_vis;
+                            }
+                            (base_clip, base_phase)
+                        }
+                    }
+                } else if b.health <= 0.0 {
                     if b.death_flying {
                         (pack_format::ANIM_CLIP_AIRBORNE_DEAD, b.anim_phase * 1.35)
                     } else {
@@ -4347,53 +5090,68 @@ impl SharedAssets {
                     (b.anim_clip, b.anim_phase)
                 };
 
+                if rich_anim {
+                    if draw_clip != avis.last_clip && avis.has_prev_local {
+                        avis.blend_len = if b.health <= 0.0 { 3 } else if is_covenant { 4 } else { 5 };
+                        avis.blend_rem = avis.blend_len;
+                    }
+                    avis.last_clip = draw_clip;
+                    cyborg_blending = avis.blend_rem > 0 && avis.has_prev_local && d2 <= 22.0 * 22.0;
+                }
+
+                let is_hog_passenger = matches!(
+                    seated_info,
+                    Some((vi, halo_sim::vehicle::SeatRole::Passenger))
+                        if world.vehicles[vi].kind == halo_sim::vehicle::VehicleKind::Warthog
+                );
                 let wants_weapon = b.health > 0.0
-                    && seated_info.is_none()
+                    && (seated_info.is_none() || is_hog_passenger)
                     && (b.active_camo_ticks == 0 || b.fire_anim_ticks > 0)
                     && d2 <= 58.0 * 58.0
                     && i != world.player_index
                     && key_mid != 12
                     && (is_mp || world.ai[i].enabled || key_mid == 5 || key_mid == 13 || key_mid == 17 || key_mid == 3 || key_mid == 4 || key_mid == 11);
 
+                if key_mid == 11 {
+                    (&mut *(&raw mut JACKAL_SHIELD_WORLD))[i & 31][3] = 0.0;
+                }
                 // Evaluate per-biped animated bone matrices using shared precomputed `bind_inv`!
                 let mut hand_local = RigidPose::IDENTITY;
                 let mut has_hand = false;
                 let mut head_local = RigidPose::IDENTITY;
                 if ncnt > 0 && !anims.is_empty() {
                     let clip = anims.iter().find(|c| c.clip_kind == draw_clip).unwrap_or(&anims[0]);
-                    if let Some(poses) = anim_clip_poses(bytes, clip) {
+                    if anim_clip_poses(bytes, clip).is_some() {
                         let fcnt = clip.frame_count as usize;
                         let fps = (clip.fps as f32).max(1.0);
                         let raw_f = (draw_phase * fps).max(0.0);
-                        let (f0, f1, frac) = if fcnt <= 1 {
-                            (0, 0, 0.0)
+                        let f0 = if fcnt <= 1 {
+                            0
                         } else if clip.looping != 0 {
-                            let f_mod = raw_f % (fcnt as f32);
-                            let i0 = (f_mod as usize) % fcnt;
-                            let i1 = (i0 + 1) % fcnt;
-                            (i0, i1, f_mod - (i0 as f32))
+                            (raw_f as usize) % fcnt
                         } else {
-                            let max_f = (fcnt - 1) as f32;
-                            let clamped = raw_f.min(max_f);
-                            let i0 = (clamped as usize).min(fcnt - 1);
-                            let i1 = (i0 + 1).min(fcnt - 1);
-                            (i0, i1, clamped - (i0 as f32))
+                            (raw_f.min((fcnt - 1) as f32) as usize).min(fcnt - 1)
                         };
                         let mut anim_g = [RigidPose::IDENTITY; MAX_SKEL_NODES];
-                        let c_ncnt = clip.node_count as usize;
                         let gb = &mut run_bones[slot];
-                        const INV_32767: f32 = 1.0 / 32767.0;
-                        // Halo CE `antr` clips are already 30 Hz: distant/LOD1 bipeds snap cleanly to `f0`
-                        // without per-bone `q_nlerp` + `1/sqrt`, and distant LOD1 bipeds (`>18 wu`) quantize
-                        // to 15 Hz (`f0 & !1`) + hit `BIPED_POSE_CACHE`, slashing ~60% of beach character CPU!
-                        let do_interp = !key_lod1 && d2 <= 14.0 * 14.0 && f0 != f1 && frac > 1e-4;
-                        let eff_f0 = if !do_interp && key_lod1 && d2 > 18.0 * 18.0 && fcnt > 4 {
-                            f0 & !1usize
-                        } else {
-                            f0
-                        };
-                        let has_cyborg_pitch = ncnt == 19 && b.health > 0.0 && seated_info.is_none() && bpitch.abs() > 0.01;
-                        let has_cyborg_melee = ncnt == 19 && b.health > 0.0 && seated_info.is_none() && b.melee_cooldown > 0;
+                        // Halo CE `antr` clips are already 30 Hz: nearby bipeds (`<=18 wu`) smoothly interpolate
+                        // sub-frames, while distant LOD1 bipeds (`>18 wu`) quantize to 15 Hz + hit `BIPED_POSE_CACHE`!
+                        let do_interp = !key_lod1 && d2 <= 18.0 * 18.0;
+                        let quantize_15hz = !do_interp && key_lod1 && d2 > 18.0 * 18.0;
+                        let eff_f0 = if quantize_15hz && fcnt > 4 { f0 & !1usize } else { f0 };
+                        let has_cyborg_pitch = is_cyborg && b.health > 0.0 && (seated_info.is_none() || is_hog_passenger) && bpitch.abs() > 0.01;
+                        let has_ai_pitch = is_ai_rich
+                            && b.health > 0.0
+                            && seated_info.is_none()
+                            && avis.evade_vis == 0
+                            && avis.berserk_vis == 0
+                            && avis.flinch_vis == 0
+                            && bpitch.abs() > 0.03;
+                        let has_cyborg_melee = is_cyborg && b.health > 0.0 && seated_info.is_none() && b.melee_cooldown > 0 && !cyborg_using_retail_melee;
+                        let has_cyborg_reload = is_cyborg && !has_cyborg_melee && !cyborg_using_retail_reload && cyborg_reload_u.is_some();
+                        let has_cyborg_recoil = is_cyborg && !has_cyborg_melee && !cyborg_using_retail_melee && !has_cyborg_reload && !cyborg_using_retail_reload && cyborg_fire_kick > 0.02;
+                        let has_cyborg_flinch = is_cyborg && b.health > 0.0 && seated_info.is_none() && flinch.abs() > 0.01;
+                        let has_cyborg_seat_pose = is_cyborg && b.health > 0.0 && seated_info.is_some();
                         let melee_vis = &mut (&mut *(&raw mut BIPED_MELEE_VIS))[i & 63];
                         let smooth_melee_cd = if has_cyborg_melee {
                             if b.melee_cooldown != melee_vis.0 {
@@ -4408,7 +5166,17 @@ impl SharedAssets {
                             *melee_vis = (0, 0.0);
                             0.0
                         };
-                        let cache_eligible = !do_interp && !has_cyborg_pitch && !has_cyborg_melee;
+                        let cache_eligible = !do_interp
+                            && !has_cyborg_pitch
+                            && !has_ai_pitch
+                            && !has_cyborg_melee
+                            && !has_cyborg_reload
+                            && !has_cyborg_recoil
+                            && !has_cyborg_flinch
+                            && !has_cyborg_seat_pose
+                            && upper_clip_opt.is_none()
+                            && !cyborg_blending
+                            && key_mid != 11;
                         let cache_key: u64 = if cache_eligible {
                             1u64
                                 | ((key_mid as u64) << 1)
@@ -4427,40 +5195,59 @@ impl SharedAssets {
                             has_hand = pcache.has_hand;
                             head_local = pcache.head_local;
                         } else {
-                            let p0_base = eff_f0 * c_ncnt;
-                            let p1_base = f1 * c_ncnt;
+                            let mut cur_local = [RigidPose::IDENTITY; MAX_SKEL_NODES];
+                            sample_clip_local_poses(
+                                bytes,
+                                clip,
+                                draw_phase,
+                                ncnt,
+                                do_interp,
+                                quantize_15hz,
+                                &bind_l,
+                                &mut cur_local,
+                                0,
+                            );
+                            if let Some((uclip_id, u_phase)) = upper_clip_opt {
+                                if let Some(uclip) = anims.iter().find(|c| c.clip_kind == uclip_id) {
+                                    sample_clip_local_poses(
+                                        bytes,
+                                        uclip,
+                                        u_phase,
+                                        ncnt,
+                                        do_interp,
+                                        quantize_15hz,
+                                        &bind_l,
+                                        &mut cur_local,
+                                        actor_upper_mask,
+                                    );
+                                }
+                            }
+                            if rich_anim {
+                                let blend_n = ncnt.min(28);
+                                if cyborg_blending {
+                                    let alpha = (1.0 - (avis.blend_rem as f32) / ((avis.blend_len as f32) + 1.0))
+                                        .clamp(0.15, 0.90);
+                                    for n in 0..blend_n {
+                                        let pl = avis.prev_local[n];
+                                        let cl = cur_local[n];
+                                        cur_local[n] = RigidPose {
+                                            rot: q_nlerp(pl.rot, cl.rot, alpha),
+                                            pos: [
+                                                pl.pos[0] + (cl.pos[0] - pl.pos[0]) * alpha,
+                                                pl.pos[1] + (cl.pos[1] - pl.pos[1]) * alpha,
+                                                pl.pos[2] + (cl.pos[2] - pl.pos[2]) * alpha,
+                                            ],
+                                        };
+                                    }
+                                }
+                                for n in 0..blend_n {
+                                    avis.prev_local[n] = cur_local[n];
+                                }
+                                avis.has_prev_local = true;
+                            }
                             for n in 0..ncnt {
                                 let bn = &nodes[n];
-                                let al = if n < c_ncnt {
-                                    let p0 = &poses[p0_base + n];
-                                    let q0 = q_conj([
-                                        p0.rot[0] as f32 * INV_32767,
-                                        p0.rot[1] as f32 * INV_32767,
-                                        p0.rot[2] as f32 * INV_32767,
-                                        p0.rot[3] as f32 * INV_32767,
-                                    ]);
-                                    if !do_interp {
-                                        RigidPose { rot: q0, pos: p0.pos }
-                                    } else {
-                                        let p1 = &poses[p1_base + n];
-                                        let q1 = q_conj([
-                                            p1.rot[0] as f32 * INV_32767,
-                                            p1.rot[1] as f32 * INV_32767,
-                                            p1.rot[2] as f32 * INV_32767,
-                                            p1.rot[3] as f32 * INV_32767,
-                                        ]);
-                                        RigidPose {
-                                            rot: q_nlerp(q0, q1, frac),
-                                            pos: [
-                                                p0.pos[0] + (p1.pos[0] - p0.pos[0]) * frac,
-                                                p0.pos[1] + (p1.pos[1] - p0.pos[1]) * frac,
-                                                p0.pos[2] + (p1.pos[2] - p0.pos[2]) * frac,
-                                            ],
-                                        }
-                                    }
-                                } else {
-                                    bind_l[n]
-                                };
+                                let al = cur_local[n];
                                 anim_g[n] = if bn.parent >= 0 && (bn.parent as usize) < n {
                                     pose_mul(anim_g[bn.parent as usize], al)
                                 } else {
@@ -4471,13 +5258,101 @@ impl SharedAssets {
                                     gb[n] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
                                 }
                             }
-                            // Authentic 3P melee swing & vertical aim pitch for Spartans (`characters\cyborg\cyborg`, 19 nodes):
-                            // Applies upper-body melee twist/lunge + arm/weapon bash first, then vertical aim pitch around
-                            // `spine1`, so other players clearly see rifle-butt, pistol-whip, and CTF flag swings in MP!
-                            if has_cyborg_melee || has_cyborg_pitch {
+                            // Authentic 3P melee swing, reload motion, weapon firing recoil, upper-body hit flinch,
+                            // vehicle steering/turret pitch & vertical aim pitch for Spartans (`characters\cyborg\cyborg`, 19 nodes):
+                            if has_cyborg_melee
+                                || has_cyborg_reload
+                                || has_cyborg_recoil
+                                || has_cyborg_flinch
+                                || has_cyborg_seat_pose
+                                || has_cyborg_pitch
+                            {
                                 const UPPER_NODES: [usize; 11] = [6, 7, 9, 10, 12, 13, 14, 15, 16, 17, 18];
+                                if has_cyborg_seat_pose {
+                                    if let Some((vi, seat)) = seated_info {
+                                        let v = &world.vehicles[vi];
+                                        match (v.kind, seat) {
+                                            (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Driver) => {
+                                                // Turn steering arms + slight torso lean into Warthog turns!
+                                                let st = (v.steer_angle * 1.9).clamp(-1.0, 1.0);
+                                                rotate_nodes_around_pivot(&mut anim_g, &UPPER_NODES, 6, q_from_axis_x(st * 0.14));
+                                                rotate_nodes_around_pivot(&mut anim_g, &[10, 14, 16, 18], 10, q_from_axis_z(st * 0.24));
+                                                rotate_nodes_around_pivot(&mut anim_g, &[7, 13, 15, 17], 7, q_from_axis_z(st * 0.24));
+                                            }
+                                            (halo_sim::vehicle::VehicleKind::Warthog, halo_sim::vehicle::SeatRole::Gunner) => {
+                                                // Lean Warthog LAAG turret gunner upper body smoothly with turret pitch!
+                                                let tp = v.turret_pitch.clamp(-0.45, 0.55);
+                                                rotate_nodes_around_pivot(&mut anim_g, &UPPER_NODES, 6, q_from_axis_y(-tp * 0.65));
+                                                rotate_nodes_around_pivot(&mut anim_g, &[12], 9, q_from_axis_y(-tp * 0.30));
+                                            }
+                                            (halo_sim::vehicle::VehicleKind::Ghost, _) => {
+                                                // Bank Ghost pilot torso into strafes/turns!
+                                                let st = (v.steer_angle * 1.9).clamp(-1.0, 1.0);
+                                                rotate_nodes_around_pivot(&mut anim_g, &UPPER_NODES, 6, q_from_axis_x(st * 0.22));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if has_cyborg_flinch {
+                                    // Boots stay firmly planted on floor while torso & head jolt back on bullet impact!
+                                    rotate_nodes_around_pivot(&mut anim_g, &UPPER_NODES, 6, q_from_axis_y(flinch * 1.15));
+                                    rotate_nodes_around_pivot(&mut anim_g, &[12], 9, q_from_axis_y(flinch * 0.65));
+                                }
+                                if has_cyborg_reload {
+                                    let u = cyborg_reload_u.unwrap_or(0.0);
+                                    let env = if u < 0.14 {
+                                        u / 0.14
+                                    } else if u > 0.86 {
+                                        (1.0 - u) / 0.14
+                                    } else {
+                                        1.0
+                                    };
+                                    // Subtle torso dip + weapon cant across chest
+                                    let q_rtorso = q_from_axis_y(0.10 * env);
+                                    rotate_nodes_around_pivot(&mut anim_g, &UPPER_NODES, 6, q_rtorso);
+                                    rotate_nodes_around_pivot(&mut anim_g, &[12], 9, q_from_axis_y(0.14 * env));
+                                    let q_rarm = q_mul(
+                                        q_from_axis_z(0.28 * env),
+                                        q_mul(q_from_axis_y(0.18 * env), q_from_axis_x(-0.34 * env)),
+                                    );
+                                    rotate_nodes_around_pivot(&mut anim_g, &[10, 14, 16, 18], 10, q_rarm);
+                                    // Left hand reaches down to hip pouch (0.18..0.52), seats magazine (0.52..0.78), bolt rack (0.78..0.92)
+                                    let reach = if u < 0.18 {
+                                        0.0
+                                    } else if u < 0.44 {
+                                        (u - 0.18) / 0.26
+                                    } else if u < 0.74 {
+                                        1.0 - (u - 0.44) / 0.30
+                                    } else {
+                                        0.0
+                                    };
+                                    let rack = if u >= 0.74 && u < 0.90 {
+                                        let r = (u - 0.74) / 0.16;
+                                        if r < 0.5 { r * 2.0 } else { (1.0 - r) * 2.0 }
+                                    } else {
+                                        0.0
+                                    };
+                                    let q_larm = q_mul(
+                                        q_from_axis_z(-0.22 * reach + 0.18 * rack),
+                                        q_from_axis_y(0.62 * reach - 0.12 * rack),
+                                    );
+                                    rotate_nodes_around_pivot(&mut anim_g, &[7, 13, 15, 17], 7, q_larm);
+                                }
+                                if has_cyborg_recoil {
+                                    let kick_scale = match wkind_anim {
+                                        6 | 7 => 0.28f32, // Rocket Launcher / Shotgun heavy kick
+                                        4 => 0.22f32,     // Sniper Rifle crisp kick
+                                        1 => 0.18f32,     // M6D Pistol snappy kick
+                                        _ => 0.09f32,     // AR / PR / PP / Needler rhythmic burst kick
+                                    };
+                                    let k = cyborg_fire_kick * kick_scale;
+                                    rotate_nodes_around_pivot(&mut anim_g, &UPPER_NODES, 6, q_from_axis_y(-k * 0.35));
+                                    rotate_nodes_around_pivot(&mut anim_g, &[10, 14, 16, 18], 10, q_from_axis_y(-k));
+                                    rotate_nodes_around_pivot(&mut anim_g, &[7, 13, 15, 17], 7, q_from_axis_y(-k * 0.65));
+                                }
                                 if has_cyborg_melee {
-                                    let is_flag_melee = world.mp_objective.is_carrying_flag(i).is_some()
+                                    let is_flag_melee = world.mp_objective.is_carrying_objective_weapon(i)
                                         || b.melee_cooldown > 20;
                                     let total_ticks = if is_flag_melee {
                                         halo_sim::FLAG_MELEE_COOLDOWN_TICKS as f32
@@ -4579,6 +5454,68 @@ impl SharedAssets {
                                     let delta = pose_mul(anim_g[un], bind_inv[un]);
                                     gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
                                 }
+                            } else if has_ai_pitch {
+                                // Authentic Halo CE vertical aim pitch for Covenant & Marines (e.g. shooting UP at Chief on the fort!)
+                                let aim_p = bpitch.clamp(-0.95, 0.95);
+                                let q_torso = q_from_axis_y(-aim_p * 0.68);
+                                let q_head = q_from_axis_y(-aim_p * 0.28);
+                                match ncnt {
+                                    17 => {
+                                        const U_GRUNT: [usize; 9] = [6, 7, 9, 10, 12, 13, 14, 15, 16];
+                                        rotate_nodes_around_pivot(&mut anim_g, &U_GRUNT, 6, q_torso);
+                                        rotate_nodes_around_pivot(&mut anim_g, &[12], 9, q_head);
+                                        for &un in &U_GRUNT {
+                                            if ((used_bones >> un) & 1) != 0 {
+                                                let delta = pose_mul(anim_g[un], bind_inv[un]);
+                                                gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                                            }
+                                        }
+                                    }
+                                    20 => {
+                                        const U_MARINE: [usize; 12] = [6, 7, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19];
+                                        rotate_nodes_around_pivot(&mut anim_g, &U_MARINE, 6, q_torso);
+                                        rotate_nodes_around_pivot(&mut anim_g, &[12, 16], 9, q_head);
+                                        for &un in &U_MARINE {
+                                            if ((used_bones >> un) & 1) != 0 {
+                                                let delta = pose_mul(anim_g[un], bind_inv[un]);
+                                                gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                                            }
+                                        }
+                                    }
+                                    26 => {
+                                        const U_ELITE: [usize; 16] = [6, 7, 9, 10, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25];
+                                        rotate_nodes_around_pivot(&mut anim_g, &U_ELITE, 6, q_torso);
+                                        rotate_nodes_around_pivot(&mut anim_g, &[17, 22, 23, 24, 25], 14, q_head);
+                                        for &un in &U_ELITE {
+                                            if ((used_bones >> un) & 1) != 0 {
+                                                let delta = pose_mul(anim_g[un], bind_inv[un]);
+                                                gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                                            }
+                                        }
+                                    }
+                                    27 => {
+                                        const U_JACKAL: [usize; 14] = [9, 10, 12, 13, 15, 17, 19, 20, 21, 22, 23, 24, 25, 26];
+                                        rotate_nodes_around_pivot(&mut anim_g, &U_JACKAL, 9, q_torso);
+                                        rotate_nodes_around_pivot(&mut anim_g, &[15, 21, 22], 12, q_head);
+                                        for &un in &U_JACKAL {
+                                            if ((used_bones >> un) & 1) != 0 {
+                                                let delta = pose_mul(anim_g[un], bind_inv[un]);
+                                                gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if key_mid == 11 && ncnt > 26 {
+                                // Sync Jackal holographic gauntlet shield dome directly to animated `frame shield` (node 26)!
+                                let sp = q_rot(q_from_axis_z(draw_yaw), anim_g[26].pos);
+                                (&mut *(&raw mut JACKAL_SHIELD_WORLD))[i & 31] = [
+                                    bpos[0] + sp[0],
+                                    bpos[1] + sp[1],
+                                    draw_z + sp[2] * crouch_z,
+                                    1.0,
+                                ];
                             }
                             if wants_weapon {
                                 if let Some((hn, m_pose)) = biped_hand_marker(ncnt) {
@@ -5003,10 +5940,22 @@ impl SharedAssets {
                         let (sy, cy) = psp_math::sin_cos_approx(b.yaw);
                         let fwd = [cy, sy, 0.0f32];
                         let left = [-sy, cy, 0.0f32];
-                        let hz = if b.crouching { 0.27f32 } else { 0.36f32 };
-                        let cx = b.pos[0] + fwd[0] * 0.30 + left[0] * 0.13;
-                        let cy_p = b.pos[1] + fwd[1] * 0.30 + left[1] * 0.13;
-                        let cz = b.pos[2] + hz;
+                        let sw_bone = (*(&raw const JACKAL_SHIELD_WORLD))[i & 31];
+                        let (cx, cy_p, cz) = if sw_bone[3] > 0.5 {
+                            // Anchored directly to live animated Jackal `frame shield` (node 26)!
+                            (
+                                sw_bone[0] + fwd[0] * 0.08,
+                                sw_bone[1] + fwd[1] * 0.08,
+                                sw_bone[2] + 0.04,
+                            )
+                        } else {
+                            let hz = if b.crouching { 0.27f32 } else { 0.36f32 };
+                            (
+                                b.pos[0] + fwd[0] * 0.30 + left[0] * 0.13,
+                                b.pos[1] + fwd[1] * 0.30 + left[1] * 0.13,
+                                b.pos[2] + hz,
+                            )
+                        };
                         let apex = TexShadowVert {
                             u: 0.5,
                             v: 0.5,
@@ -5114,6 +6063,69 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Blend);
                 sys::sceGuEnable(GuState::CullFace);
                 bound_tex = u16::MAX - 1;
+            }
+        }
+
+        // 1c. Oddball 3P / Floor Retail Skull (`weapons\ball\ball`, `ModelId::Oddball`) with GE lighting!
+        if pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id)
+            && world.mp_config.mode.is_oddball()
+        {
+            if let Some(bm) = ball_m {
+                let ball = world.mp_objective.ball;
+                let carried_by_local = ball.state == halo_net::play::objective::FLAG_CARRIED
+                    && (ball.carrier as usize) == world.player_index;
+                if !carried_by_local {
+                    let mut bp = ball.pos;
+                    let mut yaw = (world.tick_count as f32) * 0.065;
+                    let mut pitch = 0.0f32;
+                    let mut scl_v = 2.05f32;
+                    if ball.state == halo_net::play::objective::FLAG_CARRIED
+                        && (ball.carrier as usize) < halo_sim::MAX_BIPEDS
+                    {
+                        let cb = &world.bipeds[ball.carrier as usize];
+                        let (sy, cy) = halo_sim::sim_sin_cos(cb.yaw);
+                        let mut swing = 0.0f32;
+                        if cb.melee_cooldown > 0 {
+                            let elapsed = (halo_sim::FLAG_MELEE_COOLDOWN_TICKS as i32
+                                - cb.melee_cooldown as i32)
+                                .max(0) as f32;
+                            swing = if elapsed <= 6.0 {
+                                elapsed / 6.0
+                            } else {
+                                (1.0 - (elapsed - 6.0) / 18.0).clamp(0.0, 1.0)
+                            };
+                        }
+                        let fwd_off = 0.34 + 0.38 * swing;
+                        let right_off = 0.18 - 0.14 * swing;
+                        bp = [
+                            cb.pos[0] + cy * fwd_off + sy * right_off,
+                            cb.pos[1] + sy * fwd_off - cy * right_off,
+                            cb.pos[2] + 1.05 + 0.12 * swing,
+                        ];
+                        yaw = cb.yaw;
+                        pitch = -0.35 * swing;
+                        scl_v = 1.35;
+                    } else {
+                        let (bob, _) = halo_sim::sim_sin_cos((world.tick_count as f32) * 0.10);
+                        bp[2] += 0.34 + 0.055 * bob;
+                    }
+                    let visible = frustum_planes
+                        .iter()
+                        .all(|p| p[0] * bp[0] + p[1] * bp[1] + p[2] * bp[2] + p[3] >= -0.6);
+                    if visible {
+                        sys::sceGumMatrixMode(MatrixMode::Model);
+                        sys::sceGumLoadIdentity();
+                        let pos = ScePspFVector3 { x: bp[0], y: bp[1], z: bp[2] };
+                        sys::sceGumTranslate(&pos);
+                        sys::sceGumRotateZ(yaw);
+                        if pitch != 0.0 {
+                            sys::sceGumRotateY(pitch);
+                        }
+                        let scl = ScePspFVector3 { x: scl_v, y: scl_v, z: scl_v };
+                        sys::sceGumScale(&scl);
+                        tris += self.draw_model(bm, &mut bound_tex, tex_changes);
+                    }
+                }
             }
         }
 
@@ -6910,12 +7922,57 @@ pub unsafe fn draw_mp_objectives_3d(world: &World) -> u32 {
         }
         sys::sceGuDepthMask(0);
         sys::sceGuDisable(GuState::Blend);
+    } else if mode.is_oddball() {
+        // Oddball pulsing gold-ivory beacon ring on ground when loose (`FLAG_AT_BASE` / `FLAG_DROPPED`)
+        let ball = world.mp_objective.ball;
+        if ball.state != FLAG_CARRIED {
+            let pulse_hi = ((world.tick_count / 7) & 1) == 0;
+            let ring_col = if pulse_hi { 0xB858_E8FFu32 } else { 0x6430_B0E0u32 };
+            sys::sceGuEnable(GuState::Blend);
+            sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+            sys::sceGuDepthMask(1);
+            const SEGS: usize = 12;
+            let ring_ptr = sys::sceGuGetMemory((SEGS * 6 * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
+            if !ring_ptr.is_null() {
+                let r_in = 0.34f32;
+                let r_out = 0.64f32;
+                let z = ball.pos[2] + 0.05;
+                for s in 0..SEGS {
+                    let a0 = (s as f32) * (core::f32::consts::TAU / SEGS as f32);
+                    let a1 = ((s + 1) as f32) * (core::f32::consts::TAU / SEGS as f32);
+                    let (s0, c0) = halo_sim::sim_sin_cos(a0);
+                    let (s1, c1) = halo_sim::sim_sin_cos(a1);
+                    let i0 = ObjVert { color: ring_col, x: ball.pos[0] + c0 * r_in, y: ball.pos[1] + s0 * r_in, z };
+                    let o0 = ObjVert { color: ring_col, x: ball.pos[0] + c0 * r_out, y: ball.pos[1] + s0 * r_out, z };
+                    let i1 = ObjVert { color: ring_col, x: ball.pos[0] + c1 * r_in, y: ball.pos[1] + s1 * r_in, z };
+                    let o1 = ObjVert { color: ring_col, x: ball.pos[0] + c1 * r_out, y: ball.pos[1] + s1 * r_out, z };
+                    let o = s * 6;
+                    *ring_ptr.add(o) = i0;
+                    *ring_ptr.add(o + 1) = o0;
+                    *ring_ptr.add(o + 2) = o1;
+                    *ring_ptr.add(o + 3) = i0;
+                    *ring_ptr.add(o + 4) = o1;
+                    *ring_ptr.add(o + 5) = i1;
+                }
+                sys::sceGumDrawArray(
+                    GuPrimitive::Triangles,
+                    VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+                    (SEGS * 6) as i32,
+                    ptr::null_mut(),
+                    ring_ptr as *const c_void,
+                );
+                tris += (SEGS * 2) as u32;
+            }
+            sys::sceGuDepthMask(0);
+            sys::sceGuDisable(GuState::Blend);
+        }
     }
 
     sys::sceGuEnable(GuState::CullFace);
     sys::sceGuEnable(GuState::Texture2D);
     tris
 }
+
 
 /// Fallback first-person vertical CTF Flag pole when an older `fp_weapons.hpak` lacks `wid=8` (`weapons\flag\fp\fp`).
 pub unsafe fn draw_fp_flag_viewmodel(_flag_team: u8, tick: u32, melee_cd: u8) -> u32 {
@@ -6996,5 +8053,198 @@ pub unsafe fn draw_fp_flag_viewmodel(_flag_team: u8, tick: u32, melee_cd: u8) ->
     }
     sys::sceGuEnable(GuState::CullFace);
     sys::sceGuEnable(GuState::Texture2D);
+    tris
+}
+
+
+/// Fallback first-person Oddball skull when an older `fp_weapons.hpak` lacks `wid=9` (`weapons\ball\fp\fp`).
+pub unsafe fn draw_fp_ball_viewmodel(tick: u32, melee_cd: u8) -> u32 {
+    #[repr(C, align(4))]
+    #[derive(Clone, Copy)]
+    struct ObjVert {
+        color: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    }
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuDisable(GuState::Lighting);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGumMatrixMode(MatrixMode::View);
+    sys::sceGumLoadIdentity();
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+
+    let (bob_s, _) = halo_sim::sim_sin_cos((tick as f32) * 0.14);
+    let swing = if melee_cd > 0 {
+        let elapsed = (halo_sim::FLAG_MELEE_COOLDOWN_TICKS as i32 - melee_cd as i32).max(0) as f32;
+        if elapsed <= 6.0 {
+            (elapsed / 6.0) * 0.34
+        } else {
+            (1.0 - (elapsed - 6.0) / 20.0).clamp(0.0, 1.0) * 0.34
+        }
+    } else {
+        0.0
+    };
+    let pos = ScePspFVector3 {
+        x: 0.18 - swing * 0.36,
+        y: -0.14 + bob_s * 0.010 + swing * 0.16,
+        z: -0.44 - swing * 0.28,
+    };
+    sys::sceGumTranslate(&pos);
+    sys::sceGumRotateY(-0.35 + swing * 0.8);
+    sys::sceGumRotateX(0.10 - swing * 0.5);
+
+    let hi = 0xFFD8_E4ECu32; // bone ivory highlight
+    let mid = 0xFFB0_B8C2u32;
+    let lo = 0xFF70_7882u32;
+    let vptr = sys::sceGuGetMemory((24 * core::mem::size_of::<ObjVert>()) as i32) as *mut ObjVert;
+    let mut tris = 0u32;
+    if !vptr.is_null() {
+        let r = 0.085f32;
+        let t = ObjVert { color: hi, x: 0.0, y: r * 1.15, z: 0.0 };
+        let b = ObjVert { color: lo, x: 0.0, y: -r * 0.95, z: 0.0 };
+        let f = ObjVert { color: hi, x: 0.0, y: 0.0, z: r };
+        let k = ObjVert { color: lo, x: 0.0, y: 0.0, z: -r };
+        let l = ObjVert { color: mid, x: -r * 0.88, y: 0.0, z: 0.0 };
+        let rg = ObjVert { color: mid, x: r * 0.88, y: 0.0, z: 0.0 };
+        let faces: [(ObjVert, ObjVert, ObjVert); 8] = [
+            (t, f, rg), (t, rg, k), (t, k, l), (t, l, f),
+            (b, rg, f), (b, k, rg), (b, l, k), (b, f, l),
+        ];
+        for (i, (a, c, d)) in faces.iter().enumerate() {
+            *vptr.add(i * 3) = *a;
+            *vptr.add(i * 3 + 1) = *c;
+            *vptr.add(i * 3 + 2) = *d;
+        }
+        sys::sceGumDrawArray(
+            GuPrimitive::Triangles,
+            VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+            24,
+            ptr::null_mut(),
+            vptr as *const c_void,
+        );
+        tris = 8;
+    }
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuEnable(GuState::Texture2D);
+    tris
+}
+
+/// Render translucent glowing cyan Forerunner containment barrier walls across ALL FOUR
+/// walkable perimeter openings of the standalone `ff_halo` Firefight arena (South pass, West exit,
+/// North valley, and East canyon gap). Restores all GU blend/cull/depth states for PSP-3000.
+pub unsafe fn draw_firefight_barriers_3d(world: &World) -> u32 {
+    use halo_sim::firefight::{FF_A30_X_MAX, FF_A30_X_MIN, FF_A30_Y_MAX, FF_A30_Y_MIN};
+
+    if !world.firefight.active {
+        return 0;
+    }
+
+    #[repr(C, align(4))]
+    #[derive(Clone, Copy)]
+    struct BarVert {
+        color: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+    }
+
+    sys::sceGumMatrixMode(MatrixMode::Model);
+    sys::sceGumLoadIdentity();
+    sys::sceGuDisable(GuState::Texture2D);
+    sys::sceGuDisable(GuState::Lighting);
+    sys::sceGuDisable(GuState::CullFace);
+    sys::sceGuDisable(GuState::Fog);
+    sys::sceGuEnable(GuState::DepthTest);
+    sys::sceGuEnable(GuState::Blend);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+    sys::sceGuDepthMask(1);
+
+    let pulse = 0.78 + 0.22 * halo_sim::sim_sin_cos((world.tick_count as f32) * 0.11).0;
+    let a_wall = ((44.0 * pulse) as u32).clamp(24, 68);
+    let a_rail = ((165.0 * pulse) as u32).clamp(110, 210);
+    let col_lo = (a_wall << 24) | 0x00FF_C430; // soft Forerunner cyan-blue (ABGR)
+    let col_hi = ((a_wall / 3) << 24) | 0x00FF_D860;
+    let col_rail = (a_rail << 24) | 0x00FF_F078;
+
+    // All 4 perimeter openings sealed corner-to-corner into the natural 85m canyon cliffs:
+    // 1. South canyon pass (`y = FF_A30_Y_MIN`, `x = -25..22`)
+    // 2. West valley & tunnel mouth (`x = FF_A30_X_MIN`, `y = 13.5..66.5`)
+    // 3. North open valley (`y = FF_A30_Y_MAX`, `x = -25..22`)
+    // 4. East ridge gap (`x = FF_A30_X_MAX`, `y = 31..55`)
+    let walls: [([f32; 2], [f32; 2], f32, f32); 4] = [
+        ([FF_A30_X_MIN, FF_A30_Y_MIN], [22.0, FF_A30_Y_MIN], 57.5, 71.0),
+        ([FF_A30_X_MIN, FF_A30_Y_MIN], [FF_A30_X_MIN, FF_A30_Y_MAX], 57.5, 71.0),
+        ([FF_A30_X_MIN, FF_A30_Y_MAX], [22.0, FF_A30_Y_MAX], 57.5, 71.0),
+        ([FF_A30_X_MAX, 31.0], [FF_A30_X_MAX, 55.0], 57.5, 71.0),
+    ];
+
+    // Subdivide each barrier wall horizontally (~4.5 wu per segment) so real PSP-3000 GE hardware
+    // NEVER guard-band clips long quads when the player walks right up against the barrier (`PAD=0.45`)!
+    const SEGS_PER_WALL: [usize; 4] = [10, 12, 10, 6]; // 38 segments total × 24 verts = 912 verts (~14.6 KB transient)
+    let total_segs: usize = SEGS_PER_WALL.iter().sum();
+    let total_verts = total_segs * 24;
+    let vptr = sys::sceGuGetMemory((total_verts * core::mem::size_of::<BarVert>()) as i32) as *mut BarVert;
+    let mut tris = 0u32;
+    if !vptr.is_null() {
+        let mut cursor = 0usize;
+        let scan_shift = ((world.tick_count % 90) as f32) * (1.2 / 90.0);
+        for (wi, &(w0, w1, z0, z1)) in walls.iter().enumerate() {
+            let segs = SEGS_PER_WALL[wi];
+            let inv_s = 1.0 / (segs as f32);
+            for s in 0..segs {
+                let t0 = (s as f32) * inv_s;
+                let t1 = ((s + 1) as f32) * inv_s;
+                let p0 = [w0[0] + (w1[0] - w0[0]) * t0, w0[1] + (w1[1] - w0[1]) * t0];
+                let p1 = [w0[0] + (w1[0] - w0[0]) * t1, w0[1] + (w1[1] - w0[1]) * t1];
+                // Main curtain segment
+                let q = [
+                    BarVert { color: col_lo, x: p0[0], y: p0[1], z: z0 },
+                    BarVert { color: col_lo, x: p1[0], y: p1[1], z: z0 },
+                    BarVert { color: col_hi, x: p1[0], y: p1[1], z: z1 },
+                    BarVert { color: col_lo, x: p0[0], y: p0[1], z: z0 },
+                    BarVert { color: col_hi, x: p1[0], y: p1[1], z: z1 },
+                    BarVert { color: col_hi, x: p0[0], y: p0[1], z: z1 },
+                ];
+                for v in q {
+                    *vptr.add(cursor) = v;
+                    cursor += 1;
+                }
+                // 3 horizontal glowing energy rails sliding gently upward
+                for r in 0..3 {
+                    let rz = z0 + 1.8 + (r as f32) * 3.1 + scan_shift;
+                    let rh = 0.16f32;
+                    let rq = [
+                        BarVert { color: col_rail, x: p0[0], y: p0[1], z: rz },
+                        BarVert { color: col_rail, x: p1[0], y: p1[1], z: rz },
+                        BarVert { color: col_rail, x: p1[0], y: p1[1], z: rz + rh },
+                        BarVert { color: col_rail, x: p0[0], y: p0[1], z: rz },
+                        BarVert { color: col_rail, x: p1[0], y: p1[1], z: rz + rh },
+                        BarVert { color: col_rail, x: p0[0], y: p0[1], z: rz + rh },
+                    ];
+                    for v in rq {
+                        *vptr.add(cursor) = v;
+                        cursor += 1;
+                    }
+                }
+            }
+        }
+        sys::sceGumDrawArray(
+            GuPrimitive::Triangles,
+            VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
+            cursor as i32,
+            ptr::null_mut(),
+            vptr as *const c_void,
+        );
+        tris = (cursor / 3) as u32;
+    }
+
+    sys::sceGuDepthMask(0);
+    sys::sceGuDisable(GuState::Blend);
+    sys::sceGuEnable(GuState::CullFace);
+    sys::sceGuEnable(GuState::Texture2D);
+    sys::sceGuEnable(GuState::Fog);
     tris
 }

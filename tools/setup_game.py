@@ -25,7 +25,7 @@ DEFAULT_OUT = ROOT / "dist" / "HALO"
 XBOX_MAP_VERSION = 5
 
 UI_MAP = "ui"
-MP_MAPS = ["beavercreek", "bloodgulch", "hangemhigh", "chillout", "wizard", "damnation"]
+MP_MAPS = ["beavercreek", "bloodgulch", "hangemhigh", "chillout", "wizard", "damnation", "sidewinder"]
 CAMPAIGN_MAPS = [
     ("a10", [7, 8]),  # --all-bsps skips cutscene BSPs (space & hangar), so add them too
     ("a30", []),
@@ -229,6 +229,13 @@ def cook_maps(cook_bin: Path, maps_files: dict[str, Path], out_dir: Path, mode: 
         m_out.mkdir(parents=True, exist_ok=True)
         run_cmd([str(cook_bin), str(maps_files[name]), "--out", str(m_out)])
         run_cmd([str(cook_bin), str(maps_files[name]), "--props", "--out", str(m_out)])
+
+    # 4b. Standalone sliced Firefight arena (packs/ff_halo/) whenever a30.map is present
+    if "a30" in maps_files:
+        print_header("Converting Firefight arena: ff_halo")
+        ff_out = packs_dir / "ff_halo"
+        ff_out.mkdir(parents=True, exist_ok=True)
+        run_cmd([str(cook_bin), str(maps_files["a30"]), "--firefight-halo", "--out", str(ff_out)])
 
     # 5. Optional Campaign maps
     if mode == "all":

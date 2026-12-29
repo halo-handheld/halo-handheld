@@ -108,6 +108,7 @@ fn map_name(r: Rules) -> &'static str {
         super::Map::ChillOut => "CHILL OUT",
         super::Map::Wizard => "WIZARD",
         super::Map::Damnation => "DAMNATION",
+        super::Map::Sidewinder => "SIDEWINDER",
     }
 }
 
@@ -127,9 +128,9 @@ fn target(r: Rules) -> &'static str {
         (MpMode::CaptureTheFlag, 3) => "FIRST TO 3",
         (MpMode::CaptureTheFlag, 5) => "FIRST TO 5",
         (MpMode::CaptureTheFlag, _) => "FIRST TO 10",
-        (MpMode::KingOfTheHill | MpMode::CrazyKing, 60) => "60 SECONDS",
-        (MpMode::KingOfTheHill | MpMode::CrazyKing, 120) => "120 SECONDS",
-        (MpMode::KingOfTheHill | MpMode::CrazyKing, _) => "180 SECONDS",
+        (MpMode::KingOfTheHill | MpMode::CrazyKing | MpMode::Oddball | MpMode::TeamOddball, 60) => "60 SECONDS",
+        (MpMode::KingOfTheHill | MpMode::CrazyKing | MpMode::Oddball | MpMode::TeamOddball, 120) => "120 SECONDS",
+        (MpMode::KingOfTheHill | MpMode::CrazyKing | MpMode::Oddball | MpMode::TeamOddball, _) => "180 SECONDS",
         (_, 15) => "FIRST TO 15",
         (_, 25) => "FIRST TO 25",
         _ => "FIRST TO 50",
@@ -288,6 +289,7 @@ fn format_map_vote_banner<'a>(buf: &'a mut [u8; 44], vs: super::MapVoteState) ->
             Some(super::Map::ChillOut) => b" CHILL:",
             Some(super::Map::Wizard) => b" WIZ:",
             Some(super::Map::Damnation) => b" DAMN:",
+            Some(super::Map::Sidewinder) => b" SIDE:",
             None => continue,
         };
         push(buf, &mut n, short);
@@ -623,6 +625,8 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
                         (Some(super::Map::Wizard), true) => "VOTED < WIZARD >",
                         (Some(super::Map::Damnation), false) => "VOTE < DAMN >",
                         (Some(super::Map::Damnation), true) => "VOTED < DAMN >",
+                        (Some(super::Map::Sidewinder), false) => "VOTE < SIDE >",
+                        (Some(super::Map::Sidewinder), true) => "VOTED < SIDE >",
                         (None, _) => "VOTE MAP",
                     }
                 } else {
@@ -845,6 +849,7 @@ fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
         super::Map::ChillOut => "TELEPORTERS",
         super::Map::Wizard => "4 TELEPORTERS",
         super::Map::Damnation => "MULTI-TIER",
+        super::Map::Sidewinder => "SNOW CANYON",
     };
     draw(Text(324, 176, Muted, tag));
 }

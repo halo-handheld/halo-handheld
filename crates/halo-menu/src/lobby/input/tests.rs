@@ -89,7 +89,7 @@ fn guest_can_inspect_but_cannot_edit_or_start() {
 
 #[test]
 fn apply_commits_once_and_discard_preserves_offline_and_room_settings() {
-    let offline = MenuState::new(MenuScreen::MultiplayerSetup, u16::MAX, false);
+    let offline = MenuState::new(MenuScreen::MultiplayerSetup, u32::MAX, false);
     let saved = (offline.mp_config, offline.selected_difficulty);
     let (mut room, mut host, mut guest) = paired();
     tap(&mut host, &mut room, btn::CROSS);

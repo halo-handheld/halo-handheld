@@ -359,7 +359,7 @@ fn dedicated_3p_and_6p_arena_with_midmatch_disconnect_continues_cleanly() {
             let mut adm = Admission::new(
                 Manifest {
                     simulation: SIMULATION_REVISION,
-                    maps: Maps::new(digest, 0, 0, 0, 0, 0),
+                    maps: Maps::new(digest, 0, 0, 0, 0, 0, 0),
                     capabilities: Capabilities::ARENA,
                     profile: PlayerProfile::DEFAULT,
                 },
@@ -371,7 +371,7 @@ fn dedicated_3p_and_6p_arena_with_midmatch_disconnect_continues_cleanly() {
                 0u32,
                 Manifest {
                     simulation: SIMULATION_REVISION,
-                    maps: Maps::new(digest, 0, 0, 0, 0, 0),
+                    maps: Maps::new(digest, 0, 0, 0, 0, 0, 0),
                     capabilities: Capabilities::ARENA,
                     profile: PlayerProfile::from_bytes(format!("P{}", i + 1).as_bytes(), i as u8),
                 },
@@ -553,7 +553,7 @@ fn jip_bot_backfill_and_live_ping_end_to_end() {
         let mut adm = Admission::new(
             Manifest {
                 simulation: SIMULATION_REVISION,
-                maps: Maps::new(digest, 0, 0, 0, 0, 0),
+                maps: Maps::new(digest, 0, 0, 0, 0, 0, 0),
                 capabilities: Capabilities::ARENA,
                 profile: PlayerProfile::DEFAULT,
             },
@@ -564,7 +564,7 @@ fn jip_bot_backfill_and_live_ping_end_to_end() {
             0u32,
             Manifest {
                 simulation: SIMULATION_REVISION,
-                maps: Maps::new(digest, 0, 0, 0, 0, 0),
+                maps: Maps::new(digest, 0, 0, 0, 0, 0, 0),
                 capabilities: Capabilities::ARENA,
                 profile: PlayerProfile::from_bytes(format!("P{}", seat + 1).as_bytes(), seat),
             },
@@ -771,6 +771,7 @@ fn live_pair() {
         max_players: 2,
         countdown_secs,
         bot_backfill: false,
+        seed_bots: 0,
         required_version: MIN_COMPAT_VERSION,
         banlist: None,
         password: None,
@@ -875,7 +876,7 @@ fn pre_beta_six_map_multi_round_jip_disconnect_bot_backfill_mtu_and_tick_headroo
         rules.variant = *variant;
         rules.score_limit = match mode {
             MpMode::CaptureTheFlag => 3,
-            MpMode::KingOfTheHill | MpMode::CrazyKing => 120,
+            MpMode::KingOfTheHill | MpMode::CrazyKing | MpMode::Oddball | MpMode::TeamOddball => 120,
             _ => 15,
         };
         assert!(rules.valid(), "Rules for {code} must be valid");

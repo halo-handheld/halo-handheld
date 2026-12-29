@@ -112,6 +112,7 @@ pub enum MenuAction {
     ResumeGame,
     SkipCutscene,
     StartMission(u8, Difficulty),
+    StartFirefight(u8, Difficulty),
     SaveCheckpoint,
     LoadCheckpoint,
     SaveControls,
@@ -199,9 +200,10 @@ pub struct MenuState {
     pub difficulty_return_screen: MenuScreen,
     pub cursor: usize,
     /// Bitmask of missions (`1 << id`) whose cooked packs exist on `ms0:`.
-    pub installed_missions_mask: u16,
+    pub installed_missions_mask: u32,
     pub active_mission_id: u8,
     pub pending_mission_id: u8,
+    pub pending_firefight: bool,
     pub selected_difficulty: Difficulty,
     pub mp_config: MpMatchConfig,
     pub profile: PlayerProfile,
@@ -227,7 +229,7 @@ pub struct MenuState {
 impl MenuState {
     pub const fn new(
         start_screen: MenuScreen,
-        installed_missions_mask: u16,
+        installed_missions_mask: u32,
         has_checkpoint: bool,
     ) -> Self {
         Self {
@@ -242,6 +244,7 @@ impl MenuState {
             installed_missions_mask,
             active_mission_id: 0,
             pending_mission_id: 0,
+            pending_firefight: false,
             selected_difficulty: Difficulty::Normal,
             mp_config: MpMatchConfig::DEFAULT,
             profile: PlayerProfile::DEFAULT,
@@ -343,7 +346,7 @@ impl MenuState {
     pub fn installed_count(&self) -> usize {
         let mut c = 0;
         for i in 0..CAMPAIGN_MISSION_COUNT {
-            if !MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) && (self.installed_missions_mask & (1u16 << i)) != 0 {
+            if !MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) && (self.installed_missions_mask & (1u32 << i)) != 0 {
                 c += 1;
             }
         }
@@ -354,7 +357,7 @@ impl MenuState {
     pub fn mission_id_at_row(&self, row: usize) -> Option<u8> {
         let mut r = 0usize;
         for i in 0..CAMPAIGN_MISSION_COUNT {
-            if !MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) && (self.installed_missions_mask & (1u16 << i)) != 0 {
+            if !MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) && (self.installed_missions_mask & (1u32 << i)) != 0 {
                 if r == row {
                     return Some(CAMPAIGN_MISSIONS[i].id);
                 }
@@ -367,17 +370,19 @@ impl MenuState {
     pub fn row_count(&self) -> usize {
         match self.screen {
             MenuScreen::None => 0,
-            MenuScreen::MainMenu => 6,
+            MenuScreen::MainMenu => 7,
             MenuScreen::MissionSelect => self.installed_count() + 1, // + BACK
             MenuScreen::MultiplayerHome => 6,
             MenuScreen::DedicatedServer => 3,
             MenuScreen::PlayerProfile => self.profile_page.fields().len(),
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
-            MenuScreen::MultiplayerSelect => 7,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, Wizard, Damnation, BACK
+            MenuScreen::MultiplayerSelect => 8,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, Wizard, Damnation, Sidewinder, BACK
             MenuScreen::MultiplayerSetup => 12,                      // Mode, Variant, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Friendly Fire, Start, Back
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => {
-                if MpMatchConfig::is_mp_mission(self.active_mission_id) {
+                if MpMatchConfig::is_firefight_mission(self.active_mission_id) {
+                    4
+                } else if MpMatchConfig::is_mp_mission(self.active_mission_id) {
                     6
                 } else {
                     7
@@ -490,7 +495,7 @@ impl MenuState {
         let skip_row = |row: usize| {
             self.screen == MenuScreen::MultiplayerSetup
                 && ((!self.mp_config.mode.is_team() && matches!(row, 5..=9))
-                    || (self.mp_config.mode == MpMode::CaptureTheFlag && matches!(row, 7..=8)))
+                    || (matches!(self.mp_config.mode, MpMode::CaptureTheFlag | MpMode::TeamOddball) && matches!(row, 7..=8)))
         };
         if !in_profile_stats {
             if (pressed & btn::UP) != 0 {
@@ -532,6 +537,7 @@ impl MenuState {
                                 return MenuAction::Stay;
                             }
                             self.pending_mission_id = 0;
+                            self.pending_firefight = false;
                             self.difficulty_return_screen = MenuScreen::MainMenu;
                             self.screen = MenuScreen::DifficultySelect;
                             self.cursor = self.selected_difficulty as usize;
@@ -555,12 +561,26 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Forward;
                         }
                         3 => {
+                            let ff_id = pack_format::campaign::FIREFIGHT_HALO_MISSION_ID;
+                            if (self.installed_missions_mask & (1 << ff_id)) == 0 {
+                                self.set_status("FIREFIGHT PACK (FF_HALO) NOT INSTALLED");
+                                self.last_sfx = MenuSfx::Error;
+                                return MenuAction::Stay;
+                            }
+                            self.pending_mission_id = ff_id;
+                            self.pending_firefight = true;
+                            self.difficulty_return_screen = MenuScreen::MainMenu;
+                            self.screen = MenuScreen::DifficultySelect;
+                            self.cursor = self.selected_difficulty as usize;
+                            self.last_sfx = MenuSfx::Forward;
+                        }
+                        4 => {
                             self.return_screen = MenuScreen::MainMenu;
                             self.screen = MenuScreen::ControlsMenu;
                             self.cursor = 0;
                             self.last_sfx = MenuSfx::Forward;
                         }
-                        4 => {
+                        5 => {
                             if self.campaign_locked {
                                 self.set_status("CAMPAIGN LOCKED IN MP BETA");
                                 self.last_sfx = MenuSfx::Error;
@@ -592,6 +612,7 @@ impl MenuState {
                     if self.cursor < cnt {
                         if let Some(mid) = self.mission_id_at_row(self.cursor) {
                             self.pending_mission_id = mid;
+                            self.pending_firefight = false;
                             self.difficulty_return_screen = MenuScreen::MissionSelect;
                             self.screen = MenuScreen::DifficultySelect;
                             self.cursor = self.selected_difficulty as usize;
@@ -775,20 +796,21 @@ impl MenuState {
                     self.last_sfx = MenuSfx::Back;
                 } else if confirm {
                     match self.cursor {
-                        0..=5 => {
+                        0..=6 => {
                             let mid = match self.cursor {
                                 0 => pack_format::campaign::BLOOD_GULCH_MISSION_ID,
                                 1 => pack_format::campaign::BATTLE_CREEK_MISSION_ID,
                                 2 => pack_format::campaign::HANG_EM_HIGH_MISSION_ID,
                                 3 => pack_format::campaign::CHILL_OUT_MISSION_ID,
                                 4 => pack_format::campaign::WIZARD_MISSION_ID,
-                                _ => pack_format::campaign::DAMNATION_MISSION_ID,
+                                5 => pack_format::campaign::DAMNATION_MISSION_ID,
+                                _ => pack_format::campaign::SIDEWINDER_MISSION_ID,
                             };
-                            if (self.installed_missions_mask & (1u16 << mid)) != 0 {
+                            if (self.installed_missions_mask & (1u32 << mid)) != 0 {
                                 self.pending_mission_id = mid;
                                 if !self.mp_config.mode.is_team() {
                                     self.mp_config.team1_color = self.profile.ffa_color;
-                                } else if self.mp_config.mode == MpMode::CaptureTheFlag {
+                                } else if matches!(self.mp_config.mode, MpMode::CaptureTheFlag | MpMode::TeamOddball) {
                                     self.mp_config.team1_color = 0; // Red
                                     self.mp_config.team2_color = 1; // Blue
                                 }
@@ -828,7 +850,7 @@ impl MenuState {
                             }
                             if !self.mp_config.mode.is_team() {
                                 self.mp_config.team1_color = self.profile.ffa_color;
-                            } else if self.mp_config.mode == MpMode::CaptureTheFlag || !was_team {
+                            } else if matches!(self.mp_config.mode, MpMode::CaptureTheFlag | MpMode::TeamOddball) || !was_team {
                                 // Restore Red (0) vs Blue (1) when entering CTF or leaving FFA/KotH so profile FFA color never leaks!
                                 self.mp_config.team1_color = 0;
                                 self.mp_config.team2_color = 1;
@@ -934,8 +956,10 @@ impl MenuState {
             }
             MenuScreen::DifficultySelect => {
                 if back {
+                    let was_ff = self.pending_firefight;
+                    self.pending_firefight = false;
                     self.screen = self.difficulty_return_screen;
-                    self.cursor = 0;
+                    self.cursor = if was_ff { 3 } else { 0 };
                     self.last_sfx = MenuSfx::Back;
                 } else if confirm {
                     if self.cursor < 4 {
@@ -943,10 +967,16 @@ impl MenuState {
                         self.selected_difficulty = diff;
                         self.screen = MenuScreen::None;
                         self.last_sfx = MenuSfx::Forward;
+                        if self.pending_firefight {
+                            self.pending_firefight = false;
+                            return MenuAction::StartFirefight(self.pending_mission_id, diff);
+                        }
                         return MenuAction::StartMission(self.pending_mission_id, diff);
                     } else {
+                        let was_ff = self.pending_firefight;
+                        self.pending_firefight = false;
                         self.screen = self.difficulty_return_screen;
-                        self.cursor = 0;
+                        self.cursor = if was_ff { 3 } else { 0 };
                         self.last_sfx = MenuSfx::Back;
                     }
                 }
@@ -957,8 +987,49 @@ impl MenuState {
                     self.last_sfx = MenuSfx::Back;
                     return MenuAction::ResumeGame;
                 }
+                let is_ff = MpMatchConfig::is_firefight_mission(self.active_mission_id);
                 let is_mp = MpMatchConfig::is_mp_mission(self.active_mission_id);
-                if is_mp {
+                if is_ff {
+                    if confirm {
+                        match self.cursor {
+                            0 => {
+                                self.screen = MenuScreen::None;
+                                self.last_sfx = MenuSfx::Forward;
+                                return MenuAction::ResumeGame;
+                            }
+                            1 => {
+                                self.return_screen = MenuScreen::PauseMenu;
+                                self.screen = MenuScreen::ControlsMenu;
+                                self.cursor = 0;
+                                self.last_sfx = MenuSfx::Forward;
+                            }
+                            2 => {
+                                controls.debug_overlay = !controls.debug_overlay;
+                                self.set_status(if controls.debug_overlay {
+                                    "DEBUG METRICS + LOG: YES"
+                                } else {
+                                    "DEBUG METRICS + LOG: NO"
+                                });
+                                self.last_sfx = MenuSfx::Cursor;
+                                return MenuAction::SaveControls;
+                            }
+                            _ => {
+                                self.screen = MenuScreen::MainMenu;
+                                self.cursor = 3;
+                                self.last_sfx = MenuSfx::Back;
+                            }
+                        }
+                    } else if self.cursor == 2 && (left || right) {
+                        controls.debug_overlay = !controls.debug_overlay;
+                        self.set_status(if controls.debug_overlay {
+                            "DEBUG METRICS + LOG: YES"
+                        } else {
+                            "DEBUG METRICS + LOG: NO"
+                        });
+                        self.last_sfx = MenuSfx::Cursor;
+                        return MenuAction::SaveControls;
+                    }
+                } else if is_mp {
                     if confirm {
                         match self.cursor {
                             0 => {
@@ -1218,13 +1289,24 @@ mod phase9_menu_tests {
         assert!(m.campaign_locked);
         assert_eq!(m.cursor, 2, "MainMenu should default to MULTIPLAYER when campaign is locked");
 
-        for locked_row in [0usize, 1, 4] {
+        for locked_row in [0usize, 1, 5] {
             m.cursor = locked_row;
             assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
             assert_eq!(m.screen, MenuScreen::MainMenu);
             assert_eq!(m.status_str(), "CAMPAIGN LOCKED IN MP BETA");
         }
+        // Row 3 -> FIREFIGHT opens Difficulty Select and launches standalone Firefight (ff_halo)!
+        m.installed_missions_mask |= 1 << pack_format::campaign::FIREFIGHT_HALO_MISSION_ID;
+        m.cursor = 3;
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::DifficultySelect);
+        assert!(m.pending_firefight);
+        assert_eq!(
+            tap(&mut m, &mut cfg, btn::CROSS, false),
+            MenuAction::StartFirefight(pack_format::campaign::FIREFIGHT_HALO_MISSION_ID, Difficulty::Normal)
+        );
         // Row 2 -> MULTIPLAYER still works
+        m.screen = MenuScreen::MainMenu;
         m.cursor = 2;
         assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
         assert_eq!(m.screen, MenuScreen::MultiplayerHome);
@@ -1451,7 +1533,15 @@ mod phase9_menu_tests {
         m.mp_config.score_limit = 25;
         m.mp_config.team1_color = 7;
         m.cursor = 0;
-        tap(&mut m, &mut cfg, btn::LEFT, false); // SlayerFfa -> CrazyKing (still FFA -> White, defaults to 120s!)
+        tap(&mut m, &mut cfg, btn::LEFT, false); // SlayerFfa -> TeamOddball (forces Red/Blue, defaults to 120s!)
+        assert_eq!(m.mp_config.mode, pack_format::campaign::MpMode::TeamOddball);
+        assert_eq!(m.mp_config.score_limit, 120);
+        assert_eq!((m.mp_config.team1_color, m.mp_config.team2_color), (0, 1));
+        tap(&mut m, &mut cfg, btn::LEFT, false); // TeamOddball -> Oddball (FFA -> restores White profile color, 120s!)
+        assert_eq!(m.mp_config.mode, pack_format::campaign::MpMode::Oddball);
+        assert_eq!(m.mp_config.score_limit, 120);
+        assert_eq!(m.mp_config.team1_color, 7);
+        tap(&mut m, &mut cfg, btn::LEFT, false); // Oddball -> CrazyKing (still FFA -> White, keeps 120s!)
         assert_eq!(m.mp_config.mode, pack_format::campaign::MpMode::CrazyKing);
         assert_eq!(m.mp_config.score_limit, 120);
         assert_eq!(m.mp_config.team1_color, 7);

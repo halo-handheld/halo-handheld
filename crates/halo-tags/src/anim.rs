@@ -292,23 +292,35 @@ pub fn extract_character_anims_styled(
     }
     let abase = (anim_va - map.magic_delta) as usize;
 
-    // Collect (anim_index, lower_name) for FULL-BODY BASE animations ONLY (`anim_type == 0`).
-    // Overlay animations (`anim_type == 1`, e.g. `stand rifle ar fire-1`) store delta rotations for only 2-3 recoil bones
-    // and would collapse all other 16 bones to identity if played as a full-body base clip!
+    // Collect `(anim_index, lower_name)` for full-body BASE animations (`anim_type == 0`)
+    // AND upper-body REPLACEMENT animations (`anim_type == 2`, e.g. `stand rifle ar reload-1`,
+    // `stand rifle ar melee`, `stand rifle f melee`, `stand pistol b melee`, `stand rifle ready`).
+    // Overlay animations (`anim_type == 1`) store delta rotations and are never mixed into base clips!
     let mut names: Vec<(usize, String)> = Vec::with_capacity(anim_cnt as usize);
+    let mut overlay_names: Vec<(usize, String)> = Vec::new();
+    let mut repl_names: Vec<(usize, String)> = Vec::new();
     for ai in 0..(anim_cnt as usize) {
         let ao = abase + ai * 180;
         if ao + 180 > map.data.len() {
             break;
         }
         let anim_type = r_u16(&map.data, ao + 0x20).unwrap_or(0);
-        if anim_type != 0 {
-            continue;
-        }
         let raw = &map.data[ao..ao + 32];
         let end = raw.iter().position(|&b| b == 0).unwrap_or(32);
-        names.push((ai, String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase()));
+        let lower = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+        match anim_type {
+            0 => names.push((ai, lower)),
+            1 => overlay_names.push((ai, lower)),
+            2 => repl_names.push((ai, lower)),
+            _ => {}
+        }
     }
+
+    let is_covenant = !prefer_unarmed
+        && (antr_path.eq_ignore_ascii_case(r"characters\elite\elite")
+            || antr_path.eq_ignore_ascii_case(r"characters\grunt\grunt")
+            || antr_path.eq_ignore_ascii_case(r"characters\jackal\jackal"));
+    let is_marine = !prefer_unarmed && antr_path.eq_ignore_ascii_case(r"characters\marine\marine");
 
     let queries: &[(u8, bool, usize, &[&str])] = if prefer_unarmed {
         // Relaxed unarmed NPCs (Cryo Bay Crewmen Sam & Tech Officer, Captain): NEVER aim/point a pistol at the player!
@@ -319,8 +331,32 @@ pub fn extract_character_anims_styled(
             (3, false, 10, &["stand landing-dead", "stand airborne-dead", "dead"]),
             (4, true, 14, &["stand airborne-dead", "airborne-dead", "h-kill front gut", "dead"]),
         ]
+    } else if is_covenant {
+        // Covenant bipeds (Elites, Grunts, Jackals):
+        // Clip 3 prefers standing combat kills (`s-kill front gut` / `h-kill front gut`) rather than fall-impact `landing-dead`!
+        // Clip 2 (`ANIM_CLIP_FIRE`) is composed below from retail `fire-1` overlay atop `stand pistol idle`.
+        &[
+            (0, true, 10, &["stand pistol idle%0", "stand pistol idle", "alert pistol idle", "idle"]),
+            (1, true, 12, &["stand pistol move-front%0", "stand pistol move-front", "alert pistol move-front", "move-front"]),
+            (3, false, 12, &["s-kill front gut%0", "s-kill front gut", "h-kill front gut%0", "h-kill front gut", "stand landing-dead", "dead"]),
+            (4, true, 12, &["stand airborne-dead", "airborne-dead", "h-kill front gut", "dead"]),
+            (5, true, 6, &["g-driver unarmed idle", "g-driver idle"]),
+            (24, true, 6, &["b-driver unarmed idle"]),
+        ]
+    } else if is_marine {
+        // UNSC Marines (`characters\marine\marine`, 20 nodes): standing deaths + full directional/crouch/evade/reload/fire!
+        &[
+            (0, true, 10, &["stand rifle idle", "alert rifle idle%0", "alert rifle idle", "idle"]),
+            (1, true, 12, &["stand rifle move-front", "alert rifle move-front%0", "alert rifle move-front", "move-front"]),
+            (3, false, 12, &["s-kill front gut", "h-kill front gut", "stand landing-dead", "dead"]),
+            (4, true, 12, &["stand airborne-dead", "airborne-dead", "dead"]),
+            (5, true, 6, &["g-driver unarmed idle", "g-driver idle"]),
+            (6, true, 6, &["w-driver unarmed idle", "w-driver idle"]),
+            (7, true, 6, &["w-gunner fixed idle", "w-gunner idle"]),
+            (23, true, 6, &["w-passenger rifle idle"]),
+        ]
     } else {
-        // Combat bipeds (Spartans, Elites, Grunts, Jackals, Marines)
+        // Combat bipeds (Spartans, Hunters)
         // Clip 3 = `stand landing-dead` ground collapse; Clip 4 = `stand airborne-dead` iconic arms-flailing explosion flight!
         // Clips 5..=7 = authentic retail Halo CE vehicle seat animations (`G-driver`, `W-driver`, `W-gunner`)!
         &[
@@ -335,20 +371,183 @@ pub fn extract_character_anims_styled(
         ]
     };
 
+    let marine_extra_queries: &[(u8, bool, usize, &[&str])] = &[
+        (8, true, 10, &["stand rifle move-back"]),
+        (9, true, 10, &["stand rifle move-left"]),
+        (10, true, 10, &["stand rifle move-right"]),
+        (11, true, 8, &["stand rifle airborne"]),
+        (12, true, 8, &["crouch rifle idle"]),
+        (13, true, 10, &["crouch rifle move-front"]),
+        (14, true, 10, &["crouch rifle move-back"]),
+        (15, true, 10, &["crouch rifle move-left"]),
+        (16, true, 10, &["crouch rifle move-right"]),
+        (22, false, 12, &["stand rifle throw-grenade"]),
+        (25, false, 12, &["h-kill front gut", "s-kill front chest"]),
+        (26, false, 12, &["h-kill front head", "s-kill right gut"]),
+        (27, false, 12, &["h-kill back gut", "s-kill back gut"]),
+        (28, false, 8, &["stand rifle land-soft"]),
+        (29, true, 7, &["stand rifle turn-left"]),
+        (30, true, 7, &["stand rifle turn-right"]),
+        (31, false, 10, &["stand rifle land-hard"]),
+        (45, true, 10, &["flee rifle move-front"]),
+        (46, false, 10, &["stand rifle evade-left"]),
+        (47, false, 10, &["stand rifle evade-right"]),
+        (48, false, 10, &["stand rifle dive-front"]),
+        (50, false, 10, &["h-ping front gut", "h-ping front chest"]),
+        (51, false, 10, &["h-ping front chest", "h-ping front r-arm"]),
+        (52, false, 12, &["s-kill left gut", "h-kill left gut"]),
+    ];
+    let marine_repl_queries: &[(u8, bool, usize, &[&str])] = &[
+        (35, false, 12, &["stand rifle ar reload-1"]),
+        (36, false, 12, &["stand pistol hp reload-1"]),
+    ];
+
+    let covenant_extra_queries: &[(u8, bool, usize, &[&str])] = &[
+        (8, true, 10, &["stand pistol move-back"]),
+        (9, true, 10, &["stand pistol move-left"]),
+        (10, true, 10, &["stand pistol move-right"]),
+        (11, true, 8, &["stand pistol airborne"]),
+        (12, true, 8, &["crouch pistol idle"]),
+        (13, true, 10, &["crouch pistol move-front"]),
+        (14, true, 10, &["crouch pistol move-back"]),
+        (15, true, 10, &["crouch pistol move-left"]),
+        (16, true, 10, &["crouch pistol move-right"]),
+        (22, false, 12, &["stand pistol throw-grenade"]),
+        (25, false, 12, &["h-kill front gut%0", "h-kill front gut", "s-kill front gut%1"]),
+        (26, false, 12, &["s-kill right gut", "h-kill front gut%0", "h-kill front gut"]),
+        (27, false, 12, &["h-kill back gut", "s-kill back gut"]),
+        (28, false, 8, &["stand pistol land-soft"]),
+        (29, true, 7, &["stand pistol turn-left"]),
+        (30, true, 7, &["stand pistol turn-right"]),
+        (31, false, 10, &["stand pistol land-hard"]),
+        (38, false, 10, &["stand pistol melee"]),
+        (45, true, 10, &["flee pistol move-front"]),
+        (46, false, 10, &["stand pistol evade-left"]),
+        (47, false, 10, &["stand pistol evade-right"]),
+        (48, false, 10, &["stand pistol dive-front"]),
+        (49, false, 12, &["stand pistol berserk"]),
+        (50, false, 10, &["h-ping front gut", "h-ping front chest"]),
+        (51, false, 10, &["h-ping front r-hand", "h-ping front head", "h-ping front chest"]),
+        (52, false, 12, &["s-kill left gut%0", "s-kill left gut"]),
+    ];
+    let covenant_repl_queries: &[(u8, bool, usize, &[&str])] = &[
+        (36, false, 12, &["stand pistol pr reload-1", "stand pistol pp reload-1"]),
+    ];
+
+    let is_cyborg = !prefer_unarmed && antr_path.eq_ignore_ascii_case(r"characters\cyborg\cyborg");
+    let cyborg_extra_queries: &[(u8, bool, usize, &[&str])] = &[
+        (8, true, 12, &["stand rifle move-back"]),
+        (9, true, 12, &["stand rifle move-left"]),
+        (10, true, 12, &["stand rifle move-right"]),
+        (11, true, 10, &["stand rifle airborne"]),
+        (12, true, 8, &["crouch rifle idle"]),
+        (13, true, 10, &["crouch rifle move-front"]),
+        (14, true, 10, &["crouch rifle move-back"]),
+        (15, true, 10, &["crouch rifle move-left"]),
+        (16, true, 10, &["crouch rifle move-right"]),
+        (17, true, 8, &["crouch rifle airborne"]),
+        (18, true, 8, &["stand pistol idle"]),
+        (19, true, 12, &["stand pistol move-front"]),
+        (20, true, 8, &["stand missile idle"]),
+        (21, true, 12, &["stand missile move-front"]),
+        (22, false, 12, &["stand rifle throw-grenade"]),
+        (23, true, 6, &["w-passenger rifle idle"]),
+        (24, true, 6, &["b-driver unarmed idle"]),
+        (25, false, 12, &["s-kill front gut", "h-kill front gut"]),
+        (26, false, 12, &["h-kill front head", "s-kill front chest"]),
+        (27, false, 12, &["h-kill back gut", "s-kill back gut"]),
+        (28, false, 8, &["stand rifle land-soft"]),
+        (29, true, 7, &["stand rifle turn-left"]),
+        (30, true, 7, &["stand rifle turn-right"]),
+        (31, false, 10, &["stand rifle land-hard"]),
+        (32, true, 8, &["crouch pistol idle"]),
+        (33, true, 8, &["crouch missile idle"]),
+        (34, true, 5, &["scorpion-driver unarmed idle"]),
+        (43, true, 6, &["w-passenger pistol idle"]),
+        (44, true, 6, &["w-passenger missile idle"]),
+    ];
+    let cyborg_repl_queries: &[(u8, bool, usize, &[&str])] = &[
+        (35, false, 14, &["stand rifle ar reload-1"]),
+        (36, false, 12, &["stand pistol hp reload-1"]),
+        (37, false, 14, &["stand missile rl reload-1"]),
+        (38, false, 10, &["stand rifle ar melee"]),
+        (39, false, 10, &["stand pistol hp melee"]),
+        (40, false, 10, &["stand rifle f melee"]),
+        (41, false, 10, &["stand pistol b melee"]),
+        (42, false, 8, &["stand rifle ready"]),
+    ];
+
     let mut out = Vec::new();
-    for &(kind, looping, max_kf, pats) in queries {
-        let mut found_idx = None;
-        'pat: for pat in pats {
-            for (ai, nm) in &names {
-                if nm.contains(pat) {
-                    found_idx = Some(*ai);
-                    break 'pat;
+    let iter_lists: &[(&[(u8, bool, usize, &[&str])], &[(usize, String)])] = if is_cyborg {
+        &[
+            (queries, &names),
+            (cyborg_extra_queries, &names),
+            (cyborg_repl_queries, &repl_names),
+        ]
+    } else if is_covenant {
+        &[
+            (queries, &names),
+            (covenant_extra_queries, &names),
+            (covenant_repl_queries, &repl_names),
+        ]
+    } else if is_marine {
+        &[
+            (queries, &names),
+            (marine_extra_queries, &names),
+            (marine_repl_queries, &repl_names),
+        ]
+    } else {
+        &[(queries, &names)]
+    };
+    for &(qlist, src_names) in iter_lists {
+        for &(kind, looping, max_kf, pats) in qlist {
+            let mut found_idx = None;
+            'pat: for pat in pats {
+                // Prefer exact clip name match first so e.g. `stand rifle move-back` never hits `crouch ...`
+                for (ai, nm) in src_names {
+                    if nm == pat {
+                        found_idx = Some(*ai);
+                        break 'pat;
+                    }
+                }
+                for (ai, nm) in src_names {
+                    if nm.contains(pat) {
+                        found_idx = Some(*ai);
+                        break 'pat;
+                    }
+                }
+            }
+            if let Some(ai) = found_idx {
+                if let Some(clip) = decode_antr_clip(map, abase + ai * 180, kind, looping, expected_nodes, max_kf, None) {
+                    out.push(clip);
                 }
             }
         }
-        if let Some(ai) = found_idx {
-            if let Some(clip) = decode_antr_clip(map, abase + ai * 180, kind, looping, expected_nodes, max_kf, None) {
-                out.push(clip);
+    }
+
+    // For Covenant & Marine bipeds, compose retail `fire-1` OVERLAY recoil (`anim_type == 1`) atop `idle`
+    // so `ANIM_CLIP_FIRE` (clip 2) plays genuine Bungie weapon-firing recoil instead of duplicating Idle!
+    if is_covenant || is_marine {
+        if let Some(idle_clip) = out.iter().find(|c| c.clip_kind == 0 && c.poses.len() >= c.node_count) {
+            let idle_f0 = idle_clip.poses[..idle_clip.node_count].to_vec();
+            let fire_pats: &[&str] = if is_marine {
+                &["stand rifle ar fire-1", "stand rifle ar fire-2", "stand pistol hp fire-1"]
+            } else {
+                &["stand pistol pp fire-1", "stand pistol pr fire-1", "stand pistol ne fire-1"]
+            };
+            let mut fire_ai = None;
+            'fpat: for pat in fire_pats {
+                for (ai, nm) in &overlay_names {
+                    if nm == pat || nm.contains(pat) {
+                        fire_ai = Some(*ai);
+                        break 'fpat;
+                    }
+                }
+            }
+            if let Some(ai) = fire_ai {
+                if let Some(fclip) = decode_antr_clip(map, abase + ai * 180, 2, false, expected_nodes, 8, Some(&idle_f0)) {
+                    out.push(fclip);
+                }
             }
         }
     }

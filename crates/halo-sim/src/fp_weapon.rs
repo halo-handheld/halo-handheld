@@ -50,6 +50,8 @@ pub struct FpWeaponController {
     pub unarmed: bool,
     /// True while the local player is carrying a CTF flag (`weapons\flag\fp\fp.antr` clip timings).
     pub carrying_flag: bool,
+    /// True while the local player is carrying the Oddball skull (`weapons\ball\fp\fp.antr` clip timings).
+    pub carrying_ball: bool,
 }
 
 impl FpWeaponController {
@@ -64,6 +66,7 @@ impl FpWeaponController {
             move_ticks: 0,
             unarmed: false,
             carrying_flag: false,
+            carrying_ball: false,
         }
     }
 
@@ -77,6 +80,19 @@ impl FpWeaponController {
             FpAnimState::Moving => 25,
             FpAnimState::Unarmed => 1,
             _ => 21,
+        }
+    }
+
+    /// Retail Xbox `weapons\ball\fp\fp.antr` clip durations (30 Hz).
+    pub const fn ball_clip_duration(st: FpAnimState) -> u16 {
+        match st {
+            FpAnimState::Ready => 24,
+            FpAnimState::Melee => 32,
+            FpAnimState::Posing => 120,
+            FpAnimState::Idle => 48,
+            FpAnimState::Moving => 12,
+            FpAnimState::Unarmed => 1,
+            _ => 24,
         }
     }
 
@@ -209,6 +225,8 @@ impl FpWeaponController {
         self.state_ticks = 0;
         self.state_duration = if self.carrying_flag {
             Self::flag_clip_duration(next)
+        } else if self.carrying_ball {
+            Self::ball_clip_duration(next)
         } else {
             Self::clip_duration(self.visual_weapon, next)
         };
@@ -223,6 +241,7 @@ impl FpWeaponController {
             return;
         }
         self.carrying_flag = true;
+        self.carrying_ball = false;
         self.pending_weapon = None;
         self.enter(FpAnimState::Ready);
     }
@@ -233,12 +252,48 @@ impl FpWeaponController {
             return;
         }
         self.carrying_flag = true;
+        self.carrying_ball = false;
         self.pending_weapon = None;
         self.enter(FpAnimState::Melee);
     }
 
     /// Restore the carried gun smoothly with its `first-person ready` clip when dropping/capturing the flag.
     pub fn on_flag_drop(&mut self, current_weapon: WeaponKind) {
+        self.carrying_flag = false;
+        self.carrying_ball = false;
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = current_weapon;
+        self.pending_weapon = None;
+        self.enter(FpAnimState::Ready);
+    }
+
+    /// Authentic Halo CE Oddball skull pickup (`weapons\ball\fp\fp.antr`).
+    pub fn on_ball_pickup(&mut self) {
+        if self.unarmed {
+            return;
+        }
+        self.carrying_flag = false;
+        self.carrying_ball = true;
+        self.pending_weapon = None;
+        self.enter(FpAnimState::Ready);
+    }
+
+    /// Authentic Halo CE Oddball skull melee (`weapons\ball\fp\fp.antr`).
+    pub fn on_ball_melee(&mut self) {
+        if self.unarmed {
+            return;
+        }
+        self.carrying_flag = false;
+        self.carrying_ball = true;
+        self.pending_weapon = None;
+        self.enter(FpAnimState::Melee);
+    }
+
+    /// Restore the carried gun smoothly when dropping the Oddball skull.
+    pub fn on_ball_drop(&mut self, current_weapon: WeaponKind) {
+        self.carrying_ball = false;
         self.carrying_flag = false;
         if self.unarmed {
             return;
