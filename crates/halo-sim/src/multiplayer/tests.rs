@@ -527,6 +527,9 @@ fn winning_frame(ranged: bool) {
         if ranged {
             duel.world.bipeds[1-i].shield = 0.;
             duel.world.bipeds[1-i].health = 1.;
+        } else {
+            // Pistol melee has retail keyframe hit_delay = 4 ticks -> strike lands on tick 5 (odd tick!).
+            duel.world.bipeds[i].active_weapon = 1;
         }
         let mut guest = driver(&mut wg, &tris, Seat::Guest);
         let ticket = LoadTicket { seat: Seat::Host, ..guest.ticket() };
@@ -543,9 +546,22 @@ fn winning_frame(ranged: bool) {
             host.receive(3011, input);
         }
         let mv = if winner == Seat::Host { action } else { Movement::default() };
-        let lost = host.step(3033, mv).unwrap().unwrap();
+        let (lost, expected_tick, end_ms) = if ranged {
+            (host.step(3033, mv).unwrap().unwrap(), 1u32, 3033u32)
+        } else {
+            let delay = crate::weapon_melee_hit_delay_ticks(crate::WeaponKind::Pistol) as u32;
+            let _ = host.step(3033, mv).unwrap();
+            let mut res = None;
+            let mut t_ms = 3033u32;
+            for step in 1..=delay {
+                t_ms = 3033 + step * 33;
+                res = host.step(t_ms, Movement::default()).unwrap();
+            }
+            (res.unwrap(), 1 + delay, t_ms)
+        };
+        assert_eq!(expected_tick % 2, 1, "Winning frame must land on an odd tick");
         assert_eq!(host.phase(), PlayPhase::Results);
-        assert_eq!(host.world().tick_count, 1);
+        assert_eq!(host.world().tick_count, expected_tick);
         assert_eq!(host.world().mp_winner, i as i8);
         let sounds = host.world().audio_queue.slice();
         assert!(sounds.iter().any(|e| e.sound_id == pack_format::SoundId::ChiefDeathQuiet
@@ -553,8 +569,8 @@ fn winning_frame(ranged: bool) {
         assert!(!sounds.iter().any(|e| matches!(e.sound_id,
             pack_format::SoundId::EliteDeath | pack_format::SoundId::DialogCombat)));
         assert_eq!(host.confirmed_result(), None);
-        assert_eq!(host.step(3200, action), Ok(None));
-        let retry = emit(&mut host, 3233);
+        assert_eq!(host.step(end_ms + 167, action), Ok(None));
+        let retry = emit(&mut host, end_ms + 200);
         assert_eq!(retry, lost);
         assert!(host.world().audio_queue.slice().is_empty());
         assert!(!host.world().last_shot_hit);
@@ -567,7 +583,7 @@ fn winning_frame(ranged: bool) {
         assert_eq!(guest.world().mp_winner, i as i8);
         assert_eq!(guest.world().bipeds[i].kills, 15);
         assert_eq!(guest.world().bipeds[1-i].deaths, 15);
-        assert_eq!(guest.world().tick_count, 1);
+        assert_eq!(guest.world().tick_count, expected_tick);
         let ack = emit(&mut guest, 652);
         if ranged {
             assert_eq!(guest.world().last_shot_hit, winner == Seat::Guest);
@@ -578,18 +594,18 @@ fn winning_frame(ranged: bool) {
             assert!(!guest.world().last_shot_hit);
             assert!(guest.world().audio_queue.slice().is_empty());
         }
-        host.receive(3250, Packet { tick: 2, ..ack });
-        host.receive(3250, Packet { body: Body::ResultAck { kills: [15, 1], deaths: [1, 15] }, ..ack });
+        host.receive(end_ms + 217, Packet { tick: expected_tick + 1, ..ack });
+        host.receive(end_ms + 217, Packet { body: Body::ResultAck { kills: [15, 1], deaths: [1, 15] }, ..ack });
         assert_eq!(host.confirmed_result(), None);
         let repeated = emit(&mut guest, 852);
         assert_eq!(repeated, ack);
         let echoed = Packet::decode(ticket, repeated.encode(guest.ticket(), &mut buf).unwrap()).unwrap();
-        host.receive(3450, echoed);
-        host.receive(3450, echoed);
+        host.receive(end_ms + 417, echoed);
+        host.receive(end_ms + 417, echoed);
         assert_eq!(host.confirmed_result(), guest.confirmed_result());
         assert_eq!(host.confirmed_result().unwrap().winner, winner);
-        assert_eq!(host.step(3451, action), Ok(None));
-        assert_eq!(host.world().tick_count, 1);
+        assert_eq!(host.step(end_ms + 418, action), Ok(None));
+        assert_eq!(host.world().tick_count, expected_tick);
         assert_eq!(host.world().bipeds[i].kills, 15);
     }
 }
@@ -3067,21 +3083,44 @@ fn online_remote_melee_and_blood_decal_expiration_parity() {
     let mut client_b = PreparedDuel { duel: cduel, ticket: ticket_b }.into_network();
     client_b.enable_dedicated_starts();
 
-    // Seat 0 triggers standard weapon melee -> client B (seat 1) must see seat 0's `melee_cooldown == 20`!
-    srv.world.bipeds[0].melee_cooldown = 20;
+    // Seat 0 triggers Assault Rifle melee (28 ticks) -> client B (seat 1) must see `melee_cooldown == 28`!
+    let ar_cd = crate::weapon_melee_cooldown_ticks(crate::WeaponKind::AssaultRifle);
+    srv.world.bipeds[0].melee_cooldown = ar_cd;
     let pkt1 = Packet {
         start: 1,
         tick: 10,
         body: srv.arena_snapshot_body(1, Some(0), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap(),
     };
     let mut wire = [0u8; play::MAX_BYTES];
-    let b1 = pkt1.encode(ticket_host, &mut wire).expect("standard melee ArenaSnapshot must encode");
-    let dec1 = Packet::decode(ticket_b, b1).expect("standard melee ArenaSnapshot must decode");
+    let b1 = pkt1.encode(ticket_host, &mut wire).expect("AR melee ArenaSnapshot must encode");
+    let dec1 = Packet::decode(ticket_b, b1).expect("AR melee ArenaSnapshot must decode");
     client_b.receive(1000, dec1);
     assert_eq!(
         client_b.world().bipeds[0].melee_cooldown,
-        20,
-        "Remote observer must receive standard melee_cooldown=20 for 3P melee animation!"
+        ar_cd,
+        "Remote observer must receive AR melee_cooldown={ar_cd} for 3P melee animation!"
+    );
+
+    // Seat 0 triggers Rocket Launcher melee (39 ticks, exercises 6-bit RemotePlayer wire encoding!)
+    let rl_cd = crate::weapon_melee_cooldown_ticks(crate::WeaponKind::RocketLauncher);
+    srv.world.bipeds[0].weapons[0].kind = crate::WeaponKind::RocketLauncher;
+    srv.world.bipeds[0].melee_cooldown = rl_cd;
+    let pkt_rl = Packet {
+        start: 1,
+        tick: 11,
+        body: srv.arena_snapshot_body(1, Some(0), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap(),
+    };
+    let b_rl = pkt_rl.encode(ticket_host, &mut wire).expect("Rocket melee ArenaSnapshot must encode");
+    let dec_rl = Packet::decode(ticket_b, b_rl).expect("Rocket melee ArenaSnapshot (cd=39) must decode!");
+    client_b.receive(1033, dec_rl);
+    assert_eq!(
+        client_b.world().bipeds[0].melee_cooldown,
+        rl_cd,
+        "Remote observer must receive 6-bit Rocket Launcher melee_cooldown={rl_cd}!"
+    );
+    assert!(
+        !client_b.world().audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::FlagMelee),
+        "Rocket melee (cd=39 > 20) must NEVER be misclassified as CTF flag melee!"
     );
 
     // Seat 0 triggers CTF Flag melee (30 ticks) AND takes real health damage so client B spawns blood organically!
@@ -3095,8 +3134,8 @@ fn online_remote_melee_and_blood_decal_expiration_parity() {
     };
     let b2 = pkt2.encode(ticket_host, &mut wire).expect("CTF flag melee ArenaSnapshot must encode");
     let dec2 = Packet::decode(ticket_b, b2).expect("CTF flag melee ArenaSnapshot (cd=30) must decode without dropping!");
-    let _ = client_b.step(1033, Movement::default());
-    client_b.receive(1066, dec2);
+    let _ = client_b.step(1066, Movement::default());
+    client_b.receive(1100, dec2);
     assert_eq!(
         client_b.world().bipeds[0].melee_cooldown,
         crate::FLAG_MELEE_COOLDOWN_TICKS,
@@ -3181,9 +3220,12 @@ fn friendly_fire_toggle_local_and_online_parity() {
     w_off.bipeds[0].fire_cooldown = 0;
     w_off.tick_controls_world(ControlValues { fire: true, ..Default::default() }, col);
     assert_eq!((w_off.bipeds[ally].shield, w_off.bipeds[ally].health), (init_sh, init_hp), "FF OFF: Shotgun must not hurt teammate");
-    // Melee
+    // Melee (Shotgun hit_delay = 4 ticks)
     w_off.bipeds[0].melee_cooldown = 0;
     w_off.tick_controls_world(ControlValues { melee: true, ..Default::default() }, col);
+    for _ in 0..crate::weapon_melee_hit_delay_ticks(crate::WeaponKind::Shotgun) {
+        w_off.tick_controls_world(ControlValues::default(), col);
+    }
     assert_eq!((w_off.bipeds[ally].shield, w_off.bipeds[ally].health), (init_sh, init_hp), "FF OFF: Melee must not hurt teammate");
     // Frag Grenade detonation right at teammate's feet
     let _ = w_off.spawn_projectile(crate::ProjectileKind::FragGrenade, 0, [1.0, 0.0, 0.15], [0.0; 3], 1);
@@ -3205,6 +3247,9 @@ fn friendly_fire_toggle_local_and_online_parity() {
     let sh_after_shot = w_on.bipeds[ally_on].shield;
     w_on.bipeds[0].melee_cooldown = 0;
     w_on.tick_controls_world(ControlValues { melee: true, ..Default::default() }, col);
+    for _ in 0..crate::weapon_melee_hit_delay_ticks(crate::WeaponKind::Pistol) {
+        w_on.tick_controls_world(ControlValues::default(), col);
+    }
     assert!(
         w_on.bipeds[ally_on].shield < sh_after_shot || w_on.bipeds[ally_on].health < init_hp,
         "FF ON: Melee must damage teammate!"
@@ -3604,4 +3649,105 @@ fn queue_chat_is_single_shot_warmup_only_and_rides_the_play_channel() {
     assert_eq!(p.body, Body::ChatSend(chat));
     assert!(matches!(emit(&mut guest, 266).body, Body::Input { .. }), "single shot");
     assert!(guest.queue_chat(chat), "free again once sent");
+}
+
+#[test]
+fn online_per_weapon_melee_delayed_hit_prediction_and_no_flag_misclassification() {
+    use halo_net::play;
+    let tris = floor();
+    let col = CollisionWorld::from_flat(&tris);
+    let starts = [
+        SlayerStart { position: [-10.0, 0.0, 0.0], facing: 0.0 },
+        SlayerStart { position: [10.0, 0.0, 0.0], facing: core::f32::consts::PI },
+    ];
+    let rules = Rules::DUEL;
+
+    for wk in [
+        crate::WeaponKind::PlasmaPistol,
+        crate::WeaponKind::AssaultRifle,
+        crate::WeaponKind::Needler,
+        crate::WeaponKind::RocketLauncher,
+    ] {
+        let exp_cd = crate::weapon_melee_cooldown_ticks(wk);
+        let exp_delay = crate::weapon_melee_hit_delay_ticks(wk);
+
+        let mut sw = World::new([0.0; 3], 0.0);
+        let mut srv = Duel::start_rows_inner(&mut sw, rules, 2, 0, 0b10, true, starts.into_iter(), col).unwrap();
+        let mut cw = World::new([0.0; 3], 0.0);
+        let cduel = Duel::start_rows_inner(&mut cw, rules, 2, 0, 0b10, true, starts.into_iter(), col).unwrap();
+        let ticket_srv = LoadTicket { session: 99, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Host, rules };
+        let ticket_cli = LoadTicket { session: 99, attempt: 1, revision: 1, round: 1, digest: 1, seat: Seat::Guest, rules };
+        let mut client = PreparedDuel { duel: cduel, ticket: ticket_cli }.into_network();
+        client.enable_dedicated_starts();
+
+        // Equip weapon on both server and client, position seat 1 in front of seat 0.
+        srv.world.bipeds[0].weapons[0] = crate::WeaponSlot { kind: wk, mag_ammo: 12, reserve_ammo: 48 };
+        srv.world.bipeds[0].pos = [0.0, 0.0, 0.0];
+        srv.world.bipeds[0].yaw = 0.0;
+        srv.world.bipeds[1].pos = [0.90, 0.0, 0.0];
+        srv.world.bipeds[1].yaw = core::f32::consts::PI;
+        srv.world.bipeds[1].shield = 75.0;
+        srv.world.bipeds[1].health = 75.0;
+
+        // Initial snapshot syncs client weapon & positions cleanly.
+        let mut wire = [0u8; 1200];
+        let b0 = srv.arena_snapshot_body(0, None, [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+        let enc0 = Packet { start: 1, tick: 0, body: b0 }.encode(ticket_srv, &mut wire).unwrap();
+        client.receive(1000, Packet::decode(ticket_cli, enc0).unwrap());
+
+        // 1. Client local prediction starts FP Melee with exact weapon cooldown (NOT 20, NOT flag!).
+        let _ = client.step(1033, Movement { melee: true, ..Movement::default() });
+        assert_eq!(client.world().fp_weapon.state, crate::fp_weapon::FpAnimState::Melee);
+        assert!(!client.world().fp_weapon.carrying_flag, "{wk:?} melee must not set carrying_flag");
+        assert!(
+            !client.world().audio_queue.slice().iter().any(|e| e.sound_id == pack_format::SoundId::FlagMelee),
+            "{wk:?} predicted melee must not play FlagMelee sound"
+        );
+
+        // 2. Server executes melee: frame 0 sets retail cooldown & hit_delay, deals ZERO damage yet!
+        let mut history = ShotHistory::default();
+        let mut inputs = [Movement::default(); MAX_PLAYERS];
+        inputs[0] = Movement { melee: true, ..Movement::default() };
+        srv.advance_arena_with_history(0, &inputs, 0b11, &mut history, [0; MAX_PLAYERS]).unwrap();
+        assert_eq!(srv.world.bipeds[0].melee_cooldown, exp_cd, "{wk:?} server cooldown");
+        assert_eq!(srv.world.bipeds[0].melee_hit_delay, exp_delay, "{wk:?} server hit_delay");
+        assert_eq!(srv.world.bipeds[1].shield, 75.0, "{wk:?} server must not damage before keyframe {exp_delay}");
+
+        // 3. Step through hit_delay ticks -> contact lands on exact keyframe and increments shots.hits!
+        let prev_hits = srv.humans[0].shots.hits;
+        inputs[0] = Movement::default();
+        for step in 0..exp_delay {
+            srv.world.bipeds[0].pos = [0.0, 0.0, 0.0];
+            srv.world.bipeds[1].pos = [0.90, 0.0, 0.0];
+            srv.advance_arena_with_history(1 + step as u32, &inputs, 0b11, &mut history, [0; MAX_PLAYERS]).unwrap();
+            if step + 1 < exp_delay {
+                assert_eq!(srv.world.bipeds[1].shield, 75.0, "{wk:?} no damage before tick {exp_delay}");
+            }
+        }
+        assert_eq!(srv.world.bipeds[1].shield, 0.0, "{wk:?} online front melee must strip shield on keyframe");
+        assert!(srv.world.bipeds[1].health < 75.0, "{wk:?} online front melee must deal bleedthrough HP damage");
+        assert_eq!(srv.humans[0].shots.hits, prev_hits + 1, "{wk:?} landed online melee must increment shots.hits");
+
+        // 4. Deliver snapshot through real wire encode/decode -> client plays MeleeImpact + ShieldPopExt, never FlagMelee!
+        let prev_audio_len = client.world().audio_queue.slice().len();
+        let b_hit = srv.arena_snapshot_body(0, Some(exp_delay as u32), [20; MAX_PLAYERS], play::ArenaEvent::default()).unwrap();
+        let enc_hit = Packet { start: 1, tick: 1 + exp_delay as u32, body: b_hit }.encode(ticket_srv, &mut wire).unwrap();
+        client.receive(1200, Packet::decode(ticket_cli, enc_hit).unwrap());
+        assert_eq!(
+            client.world().bipeds[0].melee_cooldown,
+            exp_cd - exp_delay,
+            "{wk:?} wire melee_cooldown preserved on hit frame"
+        );
+        let audio_ids: std::vec::Vec<_> = client.world().audio_queue.slice()[prev_audio_len..].iter().map(|e| e.sound_id).collect();
+        assert!(
+            audio_ids.contains(&pack_format::SoundId::MeleeImpact),
+            "{wk:?} online melee contact must play MeleeImpact on client! Got {:?}",
+            audio_ids
+        );
+        assert!(
+            !audio_ids.contains(&pack_format::SoundId::FlagMelee),
+            "{wk:?} online melee must NEVER emit FlagMelee! Got {:?}",
+            audio_ids
+        );
+    }
 }

@@ -351,6 +351,10 @@ impl FpWeaponController {
         });
     }
 
+    /// Authentic Halo CE melee (`bloodgulch.map` `fp.antr` `first-person melee`, 30 Hz):
+    /// plays the full `fp.antr` clip (`33f..=52f`), while `bipeds.c:4378` unlocks the next
+    /// melee/fire at 75% (`melee_cooldown = frames - (frames >> 2)`), cleanly interrupting
+    /// the remaining 25% recovery tail via `on_melee`/`on_fire` if the player acts early.
     pub fn on_melee(&mut self, weapon: WeaponKind) {
         if self.unarmed {
             return;

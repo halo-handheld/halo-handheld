@@ -357,7 +357,8 @@ impl RemotePlayer {
             | ((self.ladder as u8) << 1)
             | ((self.crouching as u8) << 2)
             | ((self.active_weapon_slot & 1) << 3)
-            | ((self.camo_active as u8) << 4);
+            | ((self.camo_active as u8) << 4)
+            | (((self.melee_cooldown >> 5) & 1) << 5);
         dst[27] = self.active_weapon_kind;
         dst[28..30].copy_from_slice(&self.kills.to_le_bytes());
         dst[30..32].copy_from_slice(&self.deaths.to_le_bytes());
@@ -386,7 +387,7 @@ impl RemotePlayer {
         let float = |i| f32::from_bits(word(src, i));
         let u16_at = |i: usize| u16::from_le_bytes([src[i], src[i + 1]]);
         let i16_at = |i: usize| i16::from_le_bytes([src[i], src[i + 1]]);
-        if src[26] & !31 != 0 {
+        if src[26] & !63 != 0 {
             return None;
         }
         let respawn = match src[32] {
@@ -425,7 +426,7 @@ impl RemotePlayer {
             fire_anim_ticks: src[43],
             hit_flash_ticks: src[44],
             shield_depleted_ticks: src[45],
-            melee_cooldown: (packed & 31) as u8,
+            melee_cooldown: ((packed & 31) as u8) | (src[26] & 0x20),
             throw_anim_ticks: ((packed >> 5) & 15) as u8,
             reload_timer: ((packed >> 9) & 127) as u8,
             camo_active: src[26] & 16 != 0,
@@ -437,7 +438,7 @@ impl RemotePlayer {
         };
         if !valid_kind(p.active_weapon_kind)
             || !valid_kind(p.shots.last_kind & 0x0F)
-            || p.melee_cooldown > 30
+            || p.melee_cooldown > 45
             || p.throw_anim_ticks > 15
             || p.reload_timer > 125
             || p.fire_anim_ticks > 14
@@ -752,7 +753,7 @@ impl Player {
             pickup: PickupView::read(&src[81..89]),
         };
         // Keep untrusted floats out of angle reduction and collision grid indexing.
-        if src[40] & !63 != 0 || src[42] & 0x80 != 0 || p.melee_cooldown > 30 || p.grenade_cd > 20 || p.throw_anim_ticks > 15
+        if src[40] & !63 != 0 || src[42] & 0x80 != 0 || p.melee_cooldown > 45 || p.grenade_cd > 20 || p.throw_anim_ticks > 15
             || !p.valid_equipment()
             || p.anim_clip > pack_format::ANIM_CLIP_AIRBORNE_DEAD || !(0.0..=1000.).contains(&p.anim_phase) || p.coyote > 4 || p.jump_buffer > 4
             || p.next_start as usize > pack_format::slayer::MAX_STARTS
@@ -1220,5 +1221,56 @@ mod warmup_tests {
         let send = Packet { start: 0, tick: 0, body: Body::ChatSend(chat) };
         let data = send.encode(ticket(Seat::Guest), &mut buf).unwrap();
         assert_eq!(Packet::decode(ticket(Seat::Host), data), Some(send));
+    }
+
+    #[test]
+    fn melee_cooldown_6bit_wire_roundtrip_and_caps() {
+        assert_eq!(REMOTE_PLAYER_BYTES, 48, "Zero packet-size increase for 6-bit melee_cooldown");
+        for camo in [false, true] {
+            for cd in [0u8, 25, 27, 28, 30, 31, 32, 34, 36, 39, 45] {
+                let mut p = Player::default();
+                p.health = 75.0;
+                p.shield = 75.0;
+                p.camo_active = camo;
+                p.melee_cooldown = cd;
+                let mut pbuf = [0u8; PLAYER];
+                p.write(&mut pbuf);
+                let pdec = Player::read(&pbuf).expect("valid Player melee_cooldown must decode");
+                assert_eq!(pdec.melee_cooldown, cd, "Player melee_cooldown roundtrip (camo={camo})");
+                assert_eq!(pdec.camo_active, camo, "Player camo_active preserved");
+
+                let rp = RemotePlayer::from_player(p);
+                let mut rbuf = [0u8; REMOTE_PLAYER_BYTES];
+                rp.write(&mut rbuf);
+                let rdec = RemotePlayer::read(&rbuf, true)
+                    .expect("valid RemotePlayer melee_cooldown must decode");
+                assert_eq!(rdec.melee_cooldown, cd, "RemotePlayer 6-bit melee_cooldown roundtrip (camo={camo})");
+                assert_eq!(rdec.camo_active, camo, "RemotePlayer camo_active independent of melee bit 5");
+            }
+        }
+        // Values > 45 must be rejected by both Player::read and RemotePlayer::read.
+        let mut bad_p = Player::default();
+        bad_p.health = 75.0;
+        bad_p.melee_cooldown = 46;
+        let mut pbuf = [0u8; PLAYER];
+        bad_p.write(&mut pbuf);
+        assert!(Player::read(&pbuf).is_none(), "Player melee_cooldown=46 must be rejected");
+        let mut rbuf = [0u8; REMOTE_PLAYER_BYTES];
+        RemotePlayer::from_player(bad_p).write(&mut rbuf);
+        assert!(RemotePlayer::read(&rbuf, true).is_none(), "RemotePlayer melee_cooldown=46 must be rejected");
+        // Reserved bits 6 and 7 in dst[26] must still be rejected.
+        let mut ok_p = Player::default();
+        ok_p.health = 75.0;
+        ok_p.melee_cooldown = 39;
+        RemotePlayer::from_player(ok_p).write(&mut rbuf);
+        assert!(RemotePlayer::read(&rbuf, true).is_some());
+        for bad_bit in [0x40u8, 0x80u8] {
+            let mut corrupted = rbuf;
+            corrupted[26] |= bad_bit;
+            assert!(
+                RemotePlayer::read(&corrupted, true).is_none(),
+                "RemotePlayer src[26] reserved bit {bad_bit:#x} must be rejected"
+            );
+        }
     }
 }

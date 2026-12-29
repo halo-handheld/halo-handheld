@@ -941,10 +941,11 @@ impl NetworkDuel<'_> {
                 self.pred.melee_cd = crate::FLAG_MELEE_COOLDOWN_TICKS;
                 self.pred.unacked_melee = crate::FLAG_MELEE_COOLDOWN_TICKS + 2;
             } else {
+                let cd = crate::weapon_melee_cooldown_ticks(cur_kind);
                 w.fp_weapon.on_melee(cur_kind);
                 w.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.42);
-                self.pred.melee_cd = 20;
-                self.pred.unacked_melee = 22;
+                self.pred.melee_cd = cd;
+                self.pred.unacked_melee = cd + 2;
             }
             self.stats.pred_melees = self.stats.pred_melees.saturating_add(1);
         }
@@ -966,6 +967,8 @@ impl NetworkDuel<'_> {
         if local.reload
             && !carrying_flag
             && b.reload_timer == 0
+            && b.melee_cooldown == 0
+            && self.pred.melee_cd == 0
             && self.pred.unacked_reload == 0
             && !matches!(cur_kind, crate::WeaponKind::PlasmaRifle | crate::WeaponKind::PlasmaPistol)
         {
@@ -982,7 +985,7 @@ impl NetworkDuel<'_> {
         // 6. Primary fire (R)
         let busy_throw = b.throw_anim_ticks > 0 || self.pred.grenade_cd > 3;
         let busy_reload = b.reload_timer > 0 || self.pred.unacked_reload > 0;
-        let busy_melee = self.pred.melee_cd > 8;
+        let busy_melee = b.melee_cooldown > 0 || self.pred.melee_cd > 0;
         if local.fire
             && !carrying_flag
             && !busy_throw
@@ -1340,7 +1343,12 @@ impl NetworkDuel<'_> {
                     _ => crate::KILL_CAUSE_TURRET,
                 }
             } else if killer_melee[k_idx]
-                || (w.bipeds[k_idx].fire_anim_ticks == 0 && w.bipeds[k_idx].melee_cooldown >= 14)
+                || (w.bipeds[k_idx].fire_anim_ticks == 0 && {
+                    let kb = &w.bipeds[k_idx];
+                    let kw = kb.weapons[(kb.active_weapon as usize).min(1)].kind;
+                    let kflag = w.mp_objective.is_carrying_flag(k_idx).is_some();
+                    crate::is_in_melee_hit_window(kw, kflag, kb.melee_cooldown)
+                })
             {
                 crate::KILL_CAUSE_MELEE
             } else if !killer_shot[k_idx] && w.bipeds[k_idx].fire_anim_ticks == 0 && w.bipeds[k_idx].throw_anim_ticks > 0 {
@@ -1470,7 +1478,7 @@ impl NetworkDuel<'_> {
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
-            let is_flag_melee = p.melee_cooldown > 20 || w.mp_objective.is_carrying_objective_weapon(i);
+            let is_flag_melee = w.mp_objective.is_carrying_objective_weapon(i);
             killer_melee[i] = melee;
             killer_shot[i] = hit || fired;
             killer_weapon[i] = p.shots.last_kind & 0x0F;
@@ -1667,7 +1675,9 @@ impl NetworkDuel<'_> {
                 w.audio_queue.push_2d(pack_format::SoundId::ShieldPopExt, 0.55);
             }
             let lb = &w.bipeds[w.player_index];
-            if lb.melee_cooldown >= 14 && lb.fire_anim_ticks == 0 {
+            let lw = lb.weapons[(lb.active_weapon as usize).min(1)].kind;
+            let lflag = w.mp_objective.is_carrying_flag(w.player_index).is_some();
+            if crate::is_in_melee_hit_window(lw, lflag, lb.melee_cooldown) && lb.fire_anim_ticks == 0 {
                 w.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.95);
                 w.hs_vm.add_explosion_shake(0.16);
             }
@@ -1775,7 +1785,7 @@ impl NetworkDuel<'_> {
             let fired = !respawned && p.shots.fired != previous.fired;
             let hit = !respawned && p.shots.hits != previous.hits;
             let melee = p.melee_cooldown > b.melee_cooldown;
-            let is_flag_melee = p.melee_cooldown > 20 || w.mp_objective.is_carrying_objective_weapon(i);
+            let is_flag_melee = w.mp_objective.is_carrying_objective_weapon(i);
             killer_melee[i] = melee;
             killer_shot[i] = hit || fired;
             killer_weapon[i] = p.shots.last_kind & 0x0F;
@@ -2037,7 +2047,9 @@ impl NetworkDuel<'_> {
                 w.audio_queue.push_2d(pack_format::SoundId::ShieldPopExt, 0.55);
             }
             let lb = &w.bipeds[w.player_index];
-            if lb.melee_cooldown >= 14 && lb.fire_anim_ticks == 0 {
+            let lw = lb.weapons[(lb.active_weapon as usize).min(1)].kind;
+            let lflag = w.mp_objective.is_carrying_flag(w.player_index).is_some();
+            if crate::is_in_melee_hit_window(lw, lflag, lb.melee_cooldown) && lb.fire_anim_ticks == 0 {
                 w.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.95);
                 w.hs_vm.add_explosion_shake(0.16);
             }

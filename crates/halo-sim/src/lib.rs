@@ -416,6 +416,51 @@ pub const FLAG_MELEE_HIT_DELAY_TICKS: u8 = 6;
 /// 1st front hit breaks full 75 shield + 5 HP (70 HP left), 2nd front hit kills; backsmack is 1-hit lethal.
 pub const FLAG_MELEE_DAMAGE: f32 = 80.0;
 
+/// Retail Xbox Halo CE (`bloodgulch.map` `fp.antr` `first-person melee`, `bipeds.c:4365-4380`):
+/// `player_melee_ticks = frame_count - (frame_count >> 2)` ticks at 30 Hz.
+pub const fn weapon_melee_cooldown_ticks(w: WeaponKind) -> u8 {
+    match w {
+        WeaponKind::PlasmaPistol => 25,   // 33f - 8 = 25 ticks (0.83s)
+        WeaponKind::PlasmaRifle => 27,    // 36f - 9 = 27 ticks (0.90s)
+        WeaponKind::SniperRifle => 27,    // 36f - 9 = 27 ticks (0.90s)
+        WeaponKind::Shotgun => 27,        // 36f - 9 = 27 ticks (0.90s)
+        WeaponKind::AssaultRifle => 28,   // 37f - 9 = 28 ticks (0.93s)
+        WeaponKind::Pistol => 34,         // 45f - 11 = 34 ticks (1.13s)
+        WeaponKind::Needler => 36,        // 48f - 12 = 36 ticks (1.20s)
+        WeaponKind::RocketLauncher => 39, // 52f - 13 = 39 ticks (1.30s)
+    }
+}
+
+/// Retail Xbox Halo CE (`bloodgulch.map` `fp.antr` `first-person melee` `key_frame_index`,
+/// `bipeds.c:4370-4387`): ticks after swing start until `unit_cause_player_melee_damage` fires.
+pub const fn weapon_melee_hit_delay_ticks(w: WeaponKind) -> u8 {
+    match w {
+        WeaponKind::AssaultRifle => 3,
+        WeaponKind::PlasmaPistol
+        | WeaponKind::Shotgun
+        | WeaponKind::Pistol
+        | WeaponKind::RocketLauncher => 4,
+        WeaponKind::PlasmaRifle | WeaponKind::SniperRifle | WeaponKind::Needler => 6,
+    }
+}
+
+/// True when `melee_cooldown` lies in the active melee strike/snapshot-delivery window
+/// (from swing start through 7 ticks after the weapon's retail hit keyframe).
+pub const fn is_in_melee_hit_window(w: WeaponKind, carrying_flag: bool, melee_cooldown: u8) -> bool {
+    let total = if carrying_flag {
+        FLAG_MELEE_COOLDOWN_TICKS
+    } else {
+        weapon_melee_cooldown_ticks(w)
+    };
+    let delay = if carrying_flag {
+        FLAG_MELEE_HIT_DELAY_TICKS
+    } else {
+        weapon_melee_hit_delay_ticks(w)
+    };
+    let hit_cd = total.saturating_sub(delay);
+    melee_cooldown >= hit_cd.saturating_sub(7)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Biped {
     pub active: bool,
@@ -457,8 +502,10 @@ pub struct Biped {
     pub shotgun_reload_stage: u8,
     pub shotgun_reload_was_empty: bool,
     pub melee_cooldown: u8,
-    /// Pending CTF flag melee hit countdown (ticks until `key_frame_index = 6` damage evaluation).
+    /// Pending melee hit countdown (ticks until retail `fp.antr` `key_frame_index` damage evaluation).
     pub melee_hit_delay: u8,
+    /// Whether the pending `melee_hit_delay` swing was initiated while carrying a CTF flag.
+    pub melee_hit_is_flag: bool,
     pub scoped: bool,
     /// Multi-stage Halo CE scope zoom: `0 = 1x`, `1 = 2x` (Pistol/Sniper), `2 = 10x` (Sniper Rifle).
     pub zoom_level: u8,
@@ -578,6 +625,7 @@ impl Biped {
         shotgun_reload_was_empty: false,
         melee_cooldown: 0,
         melee_hit_delay: 0,
+        melee_hit_is_flag: false,
         scoped: false,
         zoom_level: 0,
         flashlight: false,
@@ -658,6 +706,8 @@ impl Biped {
         self.reload_timer = 0;
         self.shotgun_reload_stage = 0;
         self.shotgun_reload_was_empty = false;
+        self.melee_hit_delay = 0;
+        self.melee_hit_is_flag = false;
         self.weapon_bloom = 0.0;
         self.scoped = false;
         self.zoom_level = 0;
@@ -2138,7 +2188,16 @@ impl World {
                     }
                     _ => KILL_CAUSE_TURRET,
                 }
-            } else if self.bipeds[killer_idx].melee_cooldown >= 14 {
+            } else if {
+                let kb = &self.bipeds[killer_idx];
+                if self.ai[killer_idx].enabled {
+                    kb.melee_cooldown >= 14
+                } else {
+                    let kw = kb.weapons[(kb.active_weapon as usize).min(1)].kind;
+                    let kflag = self.mp_objective.is_carrying_flag(killer_idx).is_some();
+                    is_in_melee_hit_window(kw, kflag, kb.melee_cooldown)
+                }
+            } {
                 KILL_CAUSE_MELEE
             } else {
                 let kb = &self.bipeds[killer_idx];
@@ -3255,6 +3314,7 @@ impl World {
                     let b = &mut self.bipeds[pi];
                     b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
                     b.melee_hit_delay = 0;
+                    b.melee_hit_is_flag = false;
                     if unarmed || carrying_flag {
                         b.scoped = false;
                         b.zoom_level = 0;
@@ -3291,6 +3351,7 @@ impl World {
                 b.zoom_level = 0;
                 b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
                 b.melee_hit_delay = 0;
+                b.melee_hit_is_flag = false;
             }
         }
 
@@ -3349,7 +3410,7 @@ impl World {
             let mut started_reload: Option<(WeaponKind, bool)> = None;
             let mut shotgun_shell_fx = false;
             let mut shotgun_exit_fx: Option<bool> = None;
-            if (cv.reload || auto_reload) && b.reload_timer == 0 && wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
+            if (cv.reload || auto_reload) && b.reload_timer == 0 && b.melee_cooldown == 0 && wslot.mag_ammo < spec.mag_size && wslot.reserve_ammo > 0 {
                 let was_empty = wslot.mag_ammo == 0;
                 if wslot.kind == WeaponKind::Shotgun {
                     // Authentic Halo CE M90 Shotgun shell-by-shell reload:
@@ -3438,7 +3499,7 @@ impl World {
             }
             let player_moving_ground = b.on_ground && (b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1]) > 0.35;
             let player_pos_now = b.pos;
-            let dryfire_now = cv.fire && b.fire_cooldown == 0 && b.reload_timer == 0 && b.weapons[b.active_weapon as usize].mag_ammo == 0 && b.weapons[b.active_weapon as usize].reserve_ammo == 0;
+            let dryfire_now = cv.fire && b.fire_cooldown == 0 && b.reload_timer == 0 && b.melee_cooldown == 0 && b.weapons[b.active_weapon as usize].mag_ammo == 0 && b.weapons[b.active_weapon as usize].reserve_ammo == 0;
 
             // Step 2.9: Aim assist pull toward nearest non-player biped inside weapon cone
             let wkind = b.weapons[b.active_weapon as usize].kind;
@@ -3641,7 +3702,7 @@ impl World {
                     && cv.throw_grenade
                     && b.grenade_cd == 0
                     && (b.grenades > 0 || b.plasma_grenades > 0);
-                let busy_throwing = b.throw_anim_ticks > 0 || b.grenade_cd > 3 || starting_grenade;
+                let busy_throwing = b.throw_anim_ticks > 0 || b.grenade_cd > 3 || starting_grenade || b.melee_cooldown > 0;
                 if busy_throwing {
                     b.needler_ramp = 0;
                 }
@@ -3699,8 +3760,8 @@ impl World {
                 let starting_grenade = cv.throw_grenade
                     && b.grenade_cd == 0
                     && (b.grenades > 0 || b.plasma_grenades > 0);
-                if b.throw_anim_ticks > 0 || b.grenade_cd > 3 || starting_grenade {
-                    // Throwing a grenade immediately cancels weapon firing (just like Halo CE!).
+                if b.throw_anim_ticks > 0 || b.grenade_cd > 3 || starting_grenade || b.melee_cooldown > 0 {
+                    // Throwing a grenade or meleeing immediately blocks weapon firing (`units.c:5905`).
                     false
                 } else if is_plasma && b.plasma_overheated {
                     false
@@ -4483,33 +4544,43 @@ impl World {
         false
     }
 
-    /// Advance any pending CTF flag melee swing and resolve contact on retail `key_frame_index = 6`
-    /// (`ChupathingyCE/source/units/bipeds.c:4386` + `units.c:8882` + `weapons\flag\melee.jpt!`).
+    /// Advance any pending melee swing (equipped weapon or CTF flag) and resolve contact on its
+    /// retail `fp.antr` `key_frame_index` (`ChupathingyCE/source/units/bipeds.c:4386` + `units.c:8882`).
     /// Returns `true` if a melee strike connected with an enemy biped on this tick.
-    pub(crate) fn tick_pending_flag_melee(&mut self, pi: usize, col: CollisionWorld<'_>) -> bool {
+    pub(crate) fn tick_pending_melee(&mut self, pi: usize, col: CollisionWorld<'_>) -> bool {
         if pi >= MAX_BIPEDS || self.bipeds[pi].melee_hit_delay == 0 {
             return false;
         }
+        let carrying_obj = self.mp_objective.is_carrying_objective_weapon(pi);
+        let is_flag_melee = self.bipeds[pi].melee_hit_is_flag;
         if !self.bipeds[pi].active
             || self.bipeds[pi].health <= 0.0
             || self.biped_vehicle(pi).is_some()
-            || !self.mp_objective.is_carrying_objective_weapon(pi)
+            || (is_flag_melee && !carrying_obj)
+            || (!is_flag_melee && carrying_obj)
         {
             self.bipeds[pi].melee_hit_delay = 0;
+            self.bipeds[pi].melee_hit_is_flag = false;
             return false;
         }
         self.bipeds[pi].melee_hit_delay -= 1;
         if self.bipeds[pi].melee_hit_delay == 0 {
+            self.bipeds[pi].melee_hit_is_flag = false;
             let eye = self.bipeds[pi].eye_pos();
             let (sy, cy) = sim_sin_cos(self.bipeds[pi].yaw);
             let (sp, cp) = sim_sin_cos(self.bipeds[pi].pitch);
-            return self.resolve_melee_strike(pi, eye, [cy * cp, sy * cp, sp], true, col);
+            return self.resolve_melee_strike(pi, eye, [cy * cp, sy * cp, sp], is_flag_melee, col);
         }
         false
     }
 
+    #[inline]
+    pub(crate) fn tick_pending_flag_melee(&mut self, pi: usize, col: CollisionWorld<'_>) -> bool {
+        self.tick_pending_melee(pi, col)
+    }
+
     // feedback belong only to the participant viewing this world.
-    fn player_melee(&mut self, pi: usize, eye: [f32; 3], aim_dir: [f32; 3], col: CollisionWorld<'_>) -> bool {
+    fn player_melee(&mut self, pi: usize, eye: [f32; 3], _aim_dir: [f32; 3], _col: CollisionWorld<'_>) -> bool {
         let local = pi == self.player_index;
         if self.bipeds[pi].melee_cooldown == 0 && (!local || !self.fp_weapon.unarmed) {
             let carrying_ball = self.mp_objective.is_carrying_ball(pi);
@@ -4517,6 +4588,7 @@ impl World {
             self.bipeds[pi].reload_timer = 0;
             self.bipeds[pi].shotgun_reload_stage = 0;
             self.bipeds[pi].shotgun_reload_was_empty = false;
+            self.bipeds[pi].fire_anim_ticks = 0;
             self.bipeds[pi].zoom_level = 0;
             self.bipeds[pi].scoped = false;
 
@@ -4526,6 +4598,7 @@ impl World {
                 // and `unit_cause_player_melee_damage` (80.0 dmg) at `key_frame_index = 6` (0.20s).
                 self.bipeds[pi].melee_cooldown = FLAG_MELEE_COOLDOWN_TICKS;
                 self.bipeds[pi].melee_hit_delay = FLAG_MELEE_HIT_DELAY_TICKS;
+                self.bipeds[pi].melee_hit_is_flag = true;
                 if local {
                     if carrying_ball {
                         self.fp_weapon.on_ball_melee();
@@ -4539,10 +4612,14 @@ impl World {
                 return false;
             }
 
+            // Retail Halo CE (`bloodgulch.map` `fp.antr` + `bipeds.c:4365-4389`):
+            // per-weapon cooldown = `frames - (frames >> 2)`, contact deferred to `key_frame_index`.
             let wkind = self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize].kind;
-            self.bipeds[pi].melee_cooldown = 20;
+            self.bipeds[pi].melee_cooldown = weapon_melee_cooldown_ticks(wkind);
+            self.bipeds[pi].melee_hit_delay = weapon_melee_hit_delay_ticks(wkind);
+            self.bipeds[pi].melee_hit_is_flag = false;
             if local { self.fp_weapon.on_melee(wkind); }
-            return self.resolve_melee_strike(pi, eye, aim_dir, false, col);
+            return false;
         }
         false
     }
@@ -7481,6 +7558,7 @@ impl World {
             p.weapon_bloom = 0.0;
             p.melee_cooldown = 0;
             p.melee_hit_delay = 0;
+            p.melee_hit_is_flag = false;
             p.plasma_heat = 0.0;
             p.plasma_overheated = false;
             p.plasma_charge = 0.0;
@@ -10290,7 +10368,7 @@ impl World {
 }
 
 #[inline]
-fn weapon_kind_from_sub(sub: u8) -> WeaponKind {
+pub const fn weapon_kind_from_sub(sub: u8) -> WeaponKind {
     match sub {
         1 => WeaponKind::Pistol,
         2 => WeaponKind::PlasmaRifle,
@@ -11584,11 +11662,17 @@ mod tier2_opence_parity_tests {
         assert!(ws.bipeds[ei].health <= 0.0, "Sniper Rifle headshot must 1-shot kill through full shields!");
 
         // Left D-Pad default Melee: misses out-of-range enemy (1.65 wu), misses enemy BEHIND player,
-        // 2-hit kills from front/side, and 1-hit back-smacks from directly behind!
+        // 2-hit kills from front/side, and 1-hit back-smacks from directly behind (at retail AR keyframe 3)!
+        let ar_delay = weapon_melee_hit_delay_ticks(WeaponKind::AssaultRifle);
+        let neutral_tick = InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0; 2] };
         let mut wm = World::new([0.0, 0.0, 0.0], 0.0);
         let far_front = wm.spawn_ai_actor(7, 1, 0, [1.65, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
         let left_tick = InputTick { buttons: controls::btn::LEFT, lx: 128, ly: 128, _pad: [0; 2] };
         wm.tick_pad(left_tick, CollisionWorld::EMPTY);
+        for _ in 0..ar_delay {
+            wm.bipeds[far_front].pos = [1.65, 0.0, 0.0];
+            wm.tick_pad(neutral_tick, CollisionWorld::EMPTY);
+        }
         assert_eq!(wm.bipeds[far_front].shield, wm.bipeds[far_front].max_shield, "Halo CE melee must NOT reach 1.65 wu!");
 
         // Front melee: exact 2-hit kill on a full-shielded Spartan (75 shield + 75 health)
@@ -11596,14 +11680,24 @@ mod tier2_opence_parity_tests {
         let front = wf.spawn_ai_actor(7, 1, 0, [0.95, 0.0, 0.0], core::f32::consts::PI, 0, 0).unwrap();
         wf.bipeds[front].vel = [0.0; 3];
         wf.tick_pad(left_tick, CollisionWorld::EMPTY);
+        for _ in 0..ar_delay {
+            wf.bipeds[0].pos = [0.0, 0.0, 0.0];
+            wf.bipeds[front].pos = [0.95, 0.0, 0.0];
+            wf.tick_pad(neutral_tick, CollisionWorld::EMPTY);
+        }
         assert_eq!(wf.bipeds[front].shield, 0.0, "First front melee must pop full shields!");
         assert!(wf.bipeds[front].health > 0.0, "Full-shielded enemy must survive 1st front melee!");
         // Reset position & cooldown for 2nd melee hit
         wf.bipeds[0].pos = [0.0, 0.0, 0.0];
         wf.bipeds[0].melee_cooldown = 0;
         wf.bipeds[front].pos = [0.95, 0.0, 0.0];
-        wf.tick_pad(InputTick { buttons: 0, lx: 128, ly: 128, _pad: [0; 2] }, CollisionWorld::EMPTY);
+        wf.tick_pad(neutral_tick, CollisionWorld::EMPTY);
         wf.tick_pad(left_tick, CollisionWorld::EMPTY);
+        for _ in 0..ar_delay {
+            wf.bipeds[0].pos = [0.0, 0.0, 0.0];
+            wf.bipeds[front].pos = [0.95, 0.0, 0.0];
+            wf.tick_pad(neutral_tick, CollisionWorld::EMPTY);
+        }
         assert!(wf.bipeds[front].health <= 0.0, "Second front melee must finish enemy (2-hit Halo CE kill)!");
 
         // Back-smack assassination at close range: 1-hit kill!
@@ -11611,6 +11705,13 @@ mod tier2_opence_parity_tests {
         let behind = wb.spawn_ai_actor(7, 1, 0, [-0.95, 0.0, 0.0], 0.0, 0, 0).unwrap();
         let front_back = wb.spawn_ai_actor(7, 1, 0, [1.00, 0.0, 0.0], 0.0, 0, 0).unwrap(); // facing AWAY (+X)!
         wb.tick_pad(left_tick, CollisionWorld::EMPTY);
+        for _ in 0..ar_delay {
+            wb.bipeds[0].pos = [0.0, 0.0, 0.0];
+            wb.bipeds[behind].pos = [-0.95, 0.0, 0.0];
+            wb.bipeds[front_back].pos = [1.00, 0.0, 0.0];
+            wb.bipeds[front_back].yaw = 0.0;
+            wb.tick_pad(neutral_tick, CollisionWorld::EMPTY);
+        }
         assert_eq!(wb.bipeds[behind].shield, wb.bipeds[behind].max_shield, "Melee must NOT hit enemy behind player!");
         assert!(wb.bipeds[front_back].health <= 0.0, "Melee from behind at close range must 1-hit Back-Smack kill!");
 
@@ -15816,6 +15917,114 @@ mod tier2_opence_parity_tests {
             assert!(!w.tick_pending_flag_melee(0, col));
         }
         assert_eq!(w.bipeds[enemy].shield, 75.0, "Cancelled flag melee must deal zero damage");
+    }
+
+    #[test]
+    fn retail_per_weapon_melee_cooldowns_hit_delays_and_fp_unlock_parity() {
+        use fp_weapon::{FpAnimState, FpWeaponController};
+
+        let table: [(WeaponKind, u16, u8, u8); 8] = [
+            (WeaponKind::PlasmaPistol, 33, 25, 4),
+            (WeaponKind::PlasmaRifle, 36, 27, 6),
+            (WeaponKind::SniperRifle, 36, 27, 6),
+            (WeaponKind::Shotgun, 36, 27, 4),
+            (WeaponKind::AssaultRifle, 37, 28, 3),
+            (WeaponKind::Pistol, 45, 34, 4),
+            (WeaponKind::Needler, 48, 36, 6),
+            (WeaponKind::RocketLauncher, 52, 39, 4),
+        ];
+
+        // 1. Verify exact retail Xbox `bloodgulch.map` `fp.antr` formula `frames - (frames >> 2)` + `key_frame_index`
+        for &(wk, frames, exp_cd, exp_delay) in &table {
+            let clip_frames = FpWeaponController::clip_duration(wk, FpAnimState::Melee);
+            assert_eq!(clip_frames, frames, "{wk:?} fp.antr melee frames");
+            let retail_cd = (frames - (frames >> 2)) as u8;
+            assert_eq!(retail_cd, exp_cd);
+            assert_eq!(weapon_melee_cooldown_ticks(wk), exp_cd, "{wk:?} cooldown");
+            assert_eq!(weapon_melee_hit_delay_ticks(wk), exp_delay, "{wk:?} hit_delay");
+            assert!(
+                is_in_melee_hit_window(wk, false, exp_cd - exp_delay),
+                "{wk:?} hit frame must be in melee hit window"
+            );
+        }
+        // CTF Flag parity check too
+        let flag_frames = FpWeaponController::flag_clip_duration(FpAnimState::Melee);
+        assert_eq!(flag_frames, 40);
+        assert_eq!(FLAG_MELEE_COOLDOWN_TICKS, (flag_frames - (flag_frames >> 2)) as u8);
+        assert_eq!(FLAG_MELEE_HIT_DELAY_TICKS, 6);
+
+        // 2. Every weapon must deal ZERO damage before its retail keyframe and connect ON its exact keyframe,
+        //    block firing while `melee_cooldown > 0`, and unlock firing/next-melee at 75% (`melee_cooldown == 0`)!
+        let col = CollisionWorld::from_flat(&[]);
+        for &(wk, frames, exp_cd, exp_delay) in &table {
+            let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+            w.script_vm.mission_id = pack_format::campaign::BLOOD_GULCH_MISSION_ID;
+            w.mp_config.mode = pack_format::campaign::MpMode::SlayerFfa;
+            w.fp_weapon.set_unarmed(false, wk);
+            w.bipeds[0].active = true;
+            w.bipeds[0].team = 0;
+            w.bipeds[0].pos = [0.0, 0.0, 0.0];
+            w.bipeds[0].yaw = 0.0;
+            w.bipeds[0].pitch = 0.0;
+            w.bipeds[0].active_weapon = 0;
+            w.bipeds[0].weapons[0] = WeaponSlot { kind: wk, mag_ammo: 12, reserve_ammo: 48 };
+            w.bipeds[0].fire_anim_ticks = 10; // simulate shoot-then-melee combo
+
+            let enemy = 1usize;
+            w.bipeds[enemy].active = true;
+            w.bipeds[enemy].team = 1;
+            w.bipeds[enemy].pos = [0.90, 0.0, 0.0];
+            w.bipeds[enemy].yaw = core::f32::consts::PI; // front melee
+            w.bipeds[enemy].shield = 75.0;
+            w.bipeds[enemy].health = 75.0;
+
+            let hit_now = w.player_melee(0, w.bipeds[0].eye_pos(), [1.0, 0.0, 0.0], col);
+            assert!(!hit_now, "{wk:?} melee must not resolve on frame 0");
+            assert_eq!(w.bipeds[0].melee_cooldown, exp_cd);
+            assert_eq!(w.bipeds[0].melee_hit_delay, exp_delay);
+            assert_eq!(w.bipeds[0].fire_anim_ticks, 0, "Melee must cancel active fire_anim_ticks");
+            assert_eq!(w.fp_weapon.state, FpAnimState::Melee);
+            assert_eq!(w.fp_weapon.state_duration, frames);
+
+            // Step ticks 1..(exp_delay - 1): zero damage!
+            for t in 1..exp_delay {
+                w.bipeds[0].melee_cooldown = w.bipeds[0].melee_cooldown.saturating_sub(1);
+                assert!(!w.tick_pending_melee(0, col), "{wk:?} must not hit on tick {t} < {exp_delay}");
+                assert_eq!(w.bipeds[enemy].shield, 75.0, "{wk:?} shield untouched before keyframe {exp_delay}");
+            }
+            // Exact retail keyframe tick: connects!
+            w.bipeds[0].melee_cooldown = w.bipeds[0].melee_cooldown.saturating_sub(1);
+            assert!(w.tick_pending_melee(0, col), "{wk:?} must connect on exact keyframe {exp_delay}");
+            assert_eq!(w.bipeds[enemy].shield, 0.0, "{wk:?} front melee must strip 75 shield");
+            assert!(w.bipeds[enemy].health < 75.0, "{wk:?} front melee must deal bleedthrough HP damage");
+
+            // While melee_cooldown > 0, firing is blocked; once melee_cooldown hits 0 (75% of fp.antr), firing unlocks!
+            let ammo_before = w.bipeds[0].weapons[0].mag_ammo;
+            w.bipeds[0].fire_cooldown = 0;
+            w.bipeds[0].pos = [0.0, 0.0, 0.0];
+            w.bipeds[enemy].pos = [10.0, 0.0, 0.0];
+            w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+            assert_eq!(w.bipeds[0].weapons[0].mag_ammo, ammo_before, "{wk:?} cannot fire during melee_cooldown");
+
+            // Advance remaining cooldown ticks until melee_cooldown == 1 -> next tick decrements to 0 and unlocks fire!
+            w.bipeds[0].melee_cooldown = 1;
+            w.bipeds[0].fire_cooldown = 0;
+            w.fp_weapon.state = FpAnimState::Melee;
+            w.fp_weapon.state_ticks = exp_cd as u16;
+            w.tick_controls_world(ControlValues { fire: true, ..ControlValues::default() }, col);
+            assert_eq!(w.bipeds[0].melee_cooldown, 0);
+            if wk != WeaponKind::PlasmaPistol {
+                assert!(
+                    w.bipeds[0].weapons[0].mag_ammo < ammo_before,
+                    "{wk:?} must unlock firing immediately when melee_cooldown reaches 0"
+                );
+                assert_eq!(
+                    w.fp_weapon.state,
+                    FpAnimState::Firing,
+                    "{wk:?} firing at 75% must cleanly interrupt FP melee recovery tail"
+                );
+            }
+        }
     }
 
     #[test]

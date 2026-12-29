@@ -5352,15 +5352,25 @@ impl SharedAssets {
                                     rotate_nodes_around_pivot(&mut anim_g, &[7, 13, 15, 17], 7, q_from_axis_y(-k * 0.65));
                                 }
                                 if has_cyborg_melee {
-                                    let is_flag_melee = world.mp_objective.is_carrying_objective_weapon(i)
-                                        || b.melee_cooldown > 20;
+                                    let is_flag_melee = world.mp_objective.is_carrying_objective_weapon(i);
+                                    let wkind_enum = if is_mp {
+                                        b.weapons[(b.active_weapon as usize).min(1)].kind
+                                    } else {
+                                        halo_sim::weapon_kind_from_sub(world.ai[i].weapon_kind)
+                                    };
+                                    let wkind = wkind_enum as u8;
                                     let total_ticks = if is_flag_melee {
                                         halo_sim::FLAG_MELEE_COOLDOWN_TICKS as f32
                                     } else {
-                                        20.0f32
+                                        halo_sim::weapon_melee_cooldown_ticks(wkind_enum) as f32
+                                    };
+                                    let hit_delay = if is_flag_melee {
+                                        halo_sim::FLAG_MELEE_HIT_DELAY_TICKS as f32
+                                    } else {
+                                        halo_sim::weapon_melee_hit_delay_ticks(wkind_enum) as f32
                                     };
                                     let u = ((total_ticks - smooth_melee_cd) / total_ticks).clamp(0.0, 1.0);
-                                    let peak = if is_flag_melee { 0.20f32 } else { 0.28f32 };
+                                    let peak = (hit_delay / total_ticks).clamp(0.08, 0.45);
                                     let wind_end = peak * 0.45;
                                     let (wind, strike) = if u < wind_end {
                                         let s = u / wind_end;
@@ -5371,11 +5381,6 @@ impl SharedAssets {
                                     } else {
                                         let rem = (1.0 - (u - peak) / (1.0 - peak)).clamp(0.0, 1.0);
                                         (0.0f32, rem * rem)
-                                    };
-                                    let wkind = if is_mp {
-                                        b.weapons[(b.active_weapon as usize).min(1)].kind as u8
-                                    } else {
-                                        world.ai[i].weapon_kind
                                     };
                                     let one_handed = !is_flag_melee && matches!(wkind, 1 | 3 | 7);
 
@@ -7118,18 +7123,22 @@ impl SharedAssets {
             rel_roll = 0.42 * env;
         }
 
-        // 4. Melee bash lunge & cross-screen swing (`melee_cooldown` 18 -> 0)
+        // 4. Melee bash lunge & cross-screen swing (`melee_cooldown` weapon_cd -> 0)
         let mut melee_x = 0.0f32;
         let mut melee_y = 0.0f32;
         let mut melee_z = 0.0f32;
         let mut melee_yaw = 0.0f32;
         let mut melee_pitch = 0.0f32;
         if player.melee_cooldown > 0 {
-            let u = 1.0 - (player.melee_cooldown as f32 / 18.0);
-            let thrust = if u < 0.35 {
-                u / 0.35
+            let wkind = player.weapons[(player.active_weapon as usize).min(1)].kind;
+            let total_ticks = halo_sim::weapon_melee_cooldown_ticks(wkind) as f32;
+            let hit_delay = halo_sim::weapon_melee_hit_delay_ticks(wkind) as f32;
+            let u = (1.0 - (player.melee_cooldown as f32 / total_ticks)).clamp(0.0, 1.0);
+            let peak = (hit_delay / total_ticks).clamp(0.08, 0.45);
+            let thrust = if u < peak {
+                u / peak
             } else {
-                ((1.0 - u) / 0.65).max(0.0)
+                ((1.0 - u) / (1.0 - peak)).max(0.0)
             };
             melee_x = -0.075 * thrust;
             melee_y = 0.015 * thrust;
