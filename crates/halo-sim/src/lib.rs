@@ -1302,6 +1302,7 @@ pub struct World {
     pub shotgun_model_idx: u16,
     pub overshield_model_idx: u16,
     pub active_camo_model_idx: u16,
+    pub plasma_grenade_model_idx: u16,
     pub enemy_kills_count: u16,
     pub hs_vm: hs_vm::HsVm,
     /// OpenCE `camera/dead_camera.c`: exact 92-tick (~3.07s) orbiting 3rd-person death camera.
@@ -1520,6 +1521,7 @@ impl World {
         w.shotgun_model_idx = u16::MAX;
         w.overshield_model_idx = u16::MAX;
         w.active_camo_model_idx = u16::MAX;
+        w.plasma_grenade_model_idx = u16::MAX;
         w.hs_vm = hs_vm::HsVm::EMPTY;
         w.broken_glass = [u32::MAX; 48];
         for bd in &mut w.blood_decals {
@@ -1617,6 +1619,7 @@ impl World {
             shotgun_model_idx: u16::MAX,
             overshield_model_idx: u16::MAX,
             active_camo_model_idx: u16::MAX,
+            plasma_grenade_model_idx: u16::MAX,
             enemy_kills_count: 0,
             hs_vm: hs_vm::HsVm::EMPTY,
             death_cam_ticks: 0,
@@ -8869,6 +8872,7 @@ impl World {
         self.needler_model_idx = u16::MAX;
         self.rocket_model_idx = u16::MAX;
         self.overshield_model_idx = hdr.pickup_model_idx[5];
+        self.plasma_grenade_model_idx = u16::MAX;
         for pl in prop_placements(bytes, hdr) {
             if pl.kind == PROP_KIND_WEAPON && pl.model_index != u16::MAX {
                 if pl.subtype == WEAP_SUB_SNIPER && self.sniper_model_idx == u16::MAX {
@@ -8890,6 +8894,13 @@ impl World {
                 && pl.model_index != u16::MAX
             {
                 self.active_camo_model_idx = pl.model_index;
+            } else if pl.kind == PROP_KIND_EQUIPMENT
+                && (pl.subtype == EQIP_SUB_PLASMA_GRENADE
+                    || (pl.subtype == EQIP_SUB_FRAG_GRENADE && pl.model_index != hdr.pickup_model_idx[6]))
+                && pl.model_index != u16::MAX
+                && self.plasma_grenade_model_idx == u16::MAX
+            {
+                self.plasma_grenade_model_idx = pl.model_index;
             }
         }
         self.machines = [props::SimMachine::EMPTY; props::MAX_MACHINES];
@@ -9879,7 +9890,7 @@ impl World {
     }
 
     pub fn spawn_enemy_weapon_drop(&mut self, pos: [f32; 3], actor_kind: u8, weapon_kind: u8) {
-        use pack_format::prop_pack::{EQIP_SUB_FRAG_GRENADE, WEAP_SUB_NEEDLER, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE};
+        use pack_format::prop_pack::{EQIP_SUB_PLASMA_GRENADE, WEAP_SUB_NEEDLER, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE};
         let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
         let (wsub, midx, loaded, res) = if weapon_kind == 5 && self.needler_model_idx != u16::MAX {
             (WEAP_SUB_NEEDLER, self.needler_model_idx, 20u16, 40u16)
@@ -9907,14 +9918,20 @@ impl World {
             };
         }
         self.enemy_kills_count = self.enemy_kills_count.wrapping_add(1);
-        if (self.enemy_kills_count % 3) == 0 {
+        // Dead Covenant drop ONLY Covenant Plasma Grenades (never Human Frag Grenades; Jackals/Hunters carry none!).
+        if matches!(actor_kind, ai::ACTOR_ELITE | ai::ACTOR_GRUNT) && (self.enemy_kills_count % 3) == 0 {
             if let Some(slot) = self.pickups.iter_mut().find(|p| !p.active && p.respawn_ticks == 0) {
                 let g0 = [pos[0] + 0.28, pos[1] - 0.15, pos[2] + 0.08];
+                let pg_model = if self.plasma_grenade_model_idx != u16::MAX {
+                    self.plasma_grenade_model_idx
+                } else {
+                    self.pickup_model_idx[6]
+                };
                 *slot = props::SimPickup {
                     active: true,
                     is_weapon: false,
-                    subtype: EQIP_SUB_FRAG_GRENADE,
-                    model_index: self.pickup_model_idx[6],
+                    subtype: EQIP_SUB_PLASMA_GRENADE,
+                    model_index: pg_model,
                     bsp_mask: bsp_bit,
                     pos: g0,
                     spawn_pos: g0,

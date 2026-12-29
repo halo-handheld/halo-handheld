@@ -1330,6 +1330,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 7 => "Picked up Shotgun",
                 _ => "Picked up Assault Rifle",
             },
+            6 => "Picked up Plasma Grenade",
             7 => "Picked up Active Camouflage",
             _ => "",
         };
@@ -1668,33 +1669,64 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // Render earned skill / multi-kill / spree medals cleanly on mid-left HUD!
         draw_mp_combat_feed_and_medals(world);
 
-        let mut sbuf = StackBuf::<96>::new();
-        let rem = ff.remaining_enemies();
+        let mut line1 = StackBuf::<40>::new();
+        let mut line2 = StackBuf::<40>::new();
         if ff.bonus_round {
             let secs = ((ff.bonus_ticks as u32) + 29) / 30;
-            let _ = write!(
-                &mut sbuf,
-                "BONUS ROUND {}s  (2X)   LIVES {}   SCORE {}",
-                secs, ff.lives, ff.score
-            );
-        } else if ff.intermission_ticks > 0 {
-            let secs = ((ff.intermission_ticks as u32) + 29) / 30;
-            let _ = write!(
-                &mut sbuf,
-                "SET {} RND {}  NEXT WAVE {}s   LIVES {}   SCORE {}",
-                ff.set, ff.round, secs.max(1), ff.lives, ff.score
-            );
+            let _ = write!(&mut line1, "Bonus Round: {}s", secs);
+            let _ = write!(&mut line2, "2X Score");
         } else {
-            let _ = write!(
-                &mut sbuf,
-                "SET {} RND {} WAVE {}/5   HOSTILES {}   LIVES {}   SCORE {}",
-                ff.set, ff.round, ff.wave, rem, ff.lives, ff.score
-            );
+            if ff.set > 1 {
+                let _ = write!(
+                    &mut line1,
+                    "Set {}  Round: {} / {}",
+                    ff.set,
+                    ff.round,
+                    halo_sim::firefight::FF_ROUNDS_PER_SET
+                );
+            } else {
+                let _ = write!(
+                    &mut line1,
+                    "Round: {} / {}",
+                    ff.round,
+                    halo_sim::firefight::FF_ROUNDS_PER_SET
+                );
+            }
+            if ff.intermission_ticks > 0 {
+                let secs = ((ff.intermission_ticks as u32) + 29) / 30;
+                let _ = write!(&mut line2, "Next Wave: {}s", secs.max(1));
+            } else {
+                let _ = write!(&mut line2, "Wave: {}", ff.wave);
+            }
         }
-        let stxt = sbuf.as_str();
-        let sw = ((measure_text(stxt, false) as f32) * 0.78) as i16;
-        let sx = (240 - sw / 2).clamp(16, (464 - sw).max(16));
+        let l1_txt = line1.as_str();
+        let l2_txt = line2.as_str();
+        let l1_w = ((measure_text(l1_txt, false) as f32) * 0.78) as i16;
+        let l2_w = ((measure_text(l2_txt, false) as f32) * 0.78) as i16;
+        // Clean floating 2-line Round / Wave readout positioned bottom-center
+        // (clean open gap between radar and held weapon — zero enemy count, zero opaque box!).
+        let rw_cx = 220i16;
+        let l1_x = (rw_cx - l1_w / 2).clamp(96, (380 - l1_w).max(96));
+        let l2_x = (rw_cx - l2_w / 2).clamp(96, (380 - l2_w).max(96));
+        let rw_col = if ff.bonus_round { HALO_AMBER } else { 0xF2F2_F6FAu32 };
         let bar_accent = if ff.bonus_round { HALO_AMBER } else { 0xFF60_EAFFu32 };
+
+        // Subtle floating Score & Lives right-aligned beneath the shield bar (no opaque box)
+        let mut score_buf = StackBuf::<24>::new();
+        let mut lives_buf = StackBuf::<24>::new();
+        let _ = write!(&mut score_buf, "Score: {}", ff.score);
+        let _ = write!(&mut lives_buf, "Lives: {}", ff.lives);
+        let score_txt = score_buf.as_str();
+        let lives_txt = lives_buf.as_str();
+        let score_w = ((measure_text(score_txt, false) as f32) * 0.78) as i16;
+        let lives_w = ((measure_text(lives_txt, false) as f32) * 0.78) as i16;
+        let score_x = (468 - score_w).max(320);
+        let lives_x = (468 - lives_w).max(320);
+        let lives_col = if ff.lives <= 1 && !ff.bonus_round {
+            HALO_RED_ALERT
+        } else {
+            0xE8E8_F4FFu32
+        };
 
         // Active ODST/Reach Skulls badge (top-center subtle amber pill)
         let mut skull_buf = StackBuf::<64>::new();
@@ -1763,10 +1795,6 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         sys::sceGuEnable(GuState::Blend);
         sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
 
-        // Bottom compact Firefight bar
-        draw_rect(sx - 6, 253, sx + sw + 6, 267, 0xA02A_1406);
-        draw_rect(sx - 6, 253, sx + sw + 6, 254, bar_accent);
-
         if !sk_txt.is_empty() {
             draw_rect(sk_x - 6, 6, sk_x + sk_w + 6, 18, 0x9024_1206);
             draw_rect(sk_x - 6, 6, sk_x + sk_w + 6, 7, HALO_AMBER);
@@ -1798,7 +1826,19 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         sys::sceGuEnable(GuState::DepthTest);
         sys::sceGuEnable(GuState::CullFace);
 
-        draw_text_hud_compact(sx, 256, 0xFFE8_F8FF, stxt);
+        if !ff.game_over {
+            // Clean boxless 2-line Round / Wave readout (bottom-center, subtle drop shadow)
+            draw_text_hud_compact(l1_x + 1, 243, 0x9000_0000, l1_txt);
+            draw_text_hud_compact(l1_x, 242, rw_col, l1_txt);
+            draw_text_hud_compact(l2_x + 1, 255, 0x9000_0000, l2_txt);
+            draw_text_hud_compact(l2_x, 254, rw_col, l2_txt);
+
+            // Subtle floating Score & Lives under shield bar
+            draw_text_hud_compact(score_x + 1, 51, 0x8000_0000, score_txt);
+            draw_text_hud_compact(score_x, 50, 0xE8E8_F4FF, score_txt);
+            draw_text_hud_compact(lives_x + 1, 63, 0x8000_0000, lives_txt);
+            draw_text_hud_compact(lives_x, 62, lives_col, lives_txt);
+        }
         if !sk_txt.is_empty() {
             draw_text_hud_compact(sk_x, 8, HALO_AMBER, sk_txt);
         }

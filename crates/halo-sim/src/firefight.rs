@@ -821,8 +821,8 @@ impl World {
                         self.firefight.dropship_cargo = 0;
                         self.firefight.dropship_timer = 0;
                     }
-                } else if t >= 24 {
-                    // Squad deployed & cleared underneath -> bank up and depart over canyon rim!
+                } else if t >= 36 {
+                    // Squad deployed & cleared underneath (~1.2s hold) -> lift off slowly & depart over canyon rim!
                     self.firefight.dropship_phase = 3;
                     self.firefight.dropship_timer = 0;
                     self.firefight.wave_drop_stage = self.firefight.wave_drop_stage.saturating_add(1);
@@ -830,14 +830,23 @@ impl World {
                 [lz.hover[0], lz.hover[1], lz.hover[2] + crate::sim_sin_cos((t as f32) * 0.08).0 * 0.24]
             }
             _ => {
-                // Bank away over canyon rim and despawn cleanly (~3.5s)
-                if t >= 105 {
+                // Majestic slow Spirit lift-off & cruise out over the far canyon ridge (~12-14s total):
+                // first 1.5s rises gently straight up from the LZ, then glides slowly away to `lz.exit`.
+                let vp = self.vehicles[vi].pos;
+                let ex = lz.exit[0] - vp[0];
+                let ey = lz.exit[1] - vp[1];
+                let ez = lz.exit[2] - vp[2];
+                if t >= 420 || (ex * ex + ey * ey + ez * ez) < 3.5 * 3.5 {
                     self.vehicles[vi] = crate::vehicle::Vehicle::EMPTY;
                     self.firefight.dropship_idx = -1;
                     self.firefight.dropship_phase = 0;
                     return;
                 }
-                lz.exit
+                if t < 45 {
+                    [lz.hover[0], lz.hover[1], lz.hover[2] + 4.5]
+                } else {
+                    lz.exit
+                }
             }
         };
 
@@ -846,25 +855,53 @@ impl World {
         let dy = target[1] - v.pos[1];
         let dz = target[2] - v.pos[2];
         let dist = crate::sqrtf_approx(dx * dx + dy * dy + dz * dz);
+        let departing = self.firefight.dropship_phase == 3;
         let max_spd = match self.firefight.dropship_phase {
             1 => 14.5,
             2 => 2.6,
-            _ => 16.0,
+            _ => {
+                // Smooth heavy-cruiser acceleration ramp: 0.6 -> 2.2 wu/s during lift-off,
+                // then gradually eases up to a slow 5.2 wu/s departure cruise!
+                if t < 45 {
+                    0.6 + (t as f32 / 45.0) * 1.6
+                } else {
+                    let cruise_f = ((t - 45) as f32 / 105.0).clamp(0.0, 1.0);
+                    2.2 + cruise_f * 3.0
+                }
+            }
         };
         if dist > 0.25 {
-            let spd = (dist * 1.65).min(max_spd);
+            let spd = (dist * if departing { 0.85 } else { 1.65 }).min(max_spd);
             let inv = 1.0 / dist;
-            v.vel = [dx * inv * spd, dy * inv * spd, dz * inv * spd];
+            let want_vel = [dx * inv * spd, dy * inv * spd, dz * inv * spd];
+            if departing {
+                // Heavy inertia easing so liftoff & turn-out feel weighty with zero sudden lurch
+                v.vel[0] += (want_vel[0] - v.vel[0]) * 0.06;
+                v.vel[1] += (want_vel[1] - v.vel[1]) * 0.06;
+                v.vel[2] += (want_vel[2] - v.vel[2]) * 0.06;
+            } else {
+                v.vel = want_vel;
+            }
             v.pos[0] += v.vel[0] * crate::DT;
             v.pos[1] += v.vel[1] * crate::DT;
             v.pos[2] += v.vel[2] * crate::DT;
-            if self.firefight.dropship_phase != 2 {
+            if self.firefight.dropship_phase == 1 {
                 let want_yaw = crate::lib_atan2(dy, dx);
                 let mut dyaw = want_yaw - v.yaw;
                 while dyaw > core::f32::consts::PI { dyaw -= core::f32::consts::TAU; }
                 while dyaw < -core::f32::consts::PI { dyaw += core::f32::consts::TAU; }
                 v.yaw += dyaw * 0.10;
                 v.roll = (dyaw * 0.45).clamp(-0.32, 0.32);
+            } else if departing {
+                // Slowly pivot nose toward the canyon exit during lift-off & cruise
+                let ex = lz.exit[0] - v.pos[0];
+                let ey = lz.exit[1] - v.pos[1];
+                let want_yaw = crate::lib_atan2(ey, ex);
+                let mut dyaw = want_yaw - v.yaw;
+                while dyaw > core::f32::consts::PI { dyaw -= core::f32::consts::TAU; }
+                while dyaw < -core::f32::consts::PI { dyaw += core::f32::consts::TAU; }
+                v.yaw += dyaw * 0.032;
+                v.roll = (dyaw * 0.22).clamp(-0.18, 0.18);
             } else {
                 // Align cleanly toward the First Structure fort while hovering
                 let mut dyaw = lz.hover_yaw - v.yaw;
@@ -873,7 +910,7 @@ impl World {
                 v.yaw += dyaw * 0.08;
                 v.roll *= 0.90;
             }
-            v.pitch = (v.vel[2] * 0.025).clamp(-0.18, 0.18);
+            v.pitch = (v.vel[2] * 0.030).clamp(-0.16, 0.16);
         } else {
             v.vel = [0.0; 3];
             v.roll *= 0.88;
@@ -1477,6 +1514,15 @@ mod tests {
                 );
             }
         }
+
+        // Verify Spirit departs slowly & gracefully (never zooming away at 16 wu/s!)
+        assert_eq!(w.firefight.dropship_phase, 3, "Spirit should be gracefully departing after Wave 1 drop");
+        let di = w.firefight.dropship_idx as usize;
+        let dep_spd = w.vehicles[di].speed_wu();
+        assert!(
+            dep_spd <= 5.6,
+            "Departing Covenant Spirit must cruise slowly (<= 5.6 wu/s), got {dep_spd:.2} wu/s"
+        );
 
         // Clear Wave 1 -> advance through intermission into Wave 2 (2 staged Spirit drops!)
         for i in 1..MAX_BIPEDS {

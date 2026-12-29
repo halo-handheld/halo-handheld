@@ -30,6 +30,26 @@ pub const ACTOR_SPARTAN_BOT: u8 = 7;
 pub const ACTOR_HUNTER: u8 = 8;
 pub const ACTOR_JOHNSON: u8 = 9;
 
+/// True for all authentic Covenant combatant archetypes (never human Marines/Crewmen/Spartan bots).
+#[inline]
+pub const fn is_covenant_actor(actor_kind: u8) -> bool {
+    matches!(actor_kind, ACTOR_ELITE | ACTOR_GRUNT | ACTOR_JACKAL | ACTOR_HUNTER)
+}
+
+/// Enforce Halo CE Covenant arsenal law: Covenant AI NEVER wield human weapons (`AR`, `Pistol`,
+/// `Sniper`, `Rocket`, `Shotgun`). Only Plasma Rifle (`2`), Plasma Pistol (`3`), and Needler (`5`)
+/// are permitted for Covenant actors (Hunters fire their built-in Fuel Rod Cannon).
+#[inline]
+pub const fn sanitize_covenant_weapon(actor_kind: u8, weapon_kind: u8) -> u8 {
+    if !is_covenant_actor(actor_kind) {
+        return weapon_kind;
+    }
+    match weapon_kind {
+        2 | 3 | 5 => weapon_kind,
+        _ => if actor_kind == ACTOR_ELITE { 2 } else { 3 },
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiBehavior {
@@ -1896,6 +1916,7 @@ impl World {
         fp_slice_start: u16,
         fp_slice_count: u16,
     ) -> Result<usize, crate::PoolFull> {
+        let weapon_kind = sanitize_covenant_weapon(actor_kind, weapon_kind);
         let idx = self.spawn_biped(pos, yaw)?;
         let b = &mut self.bipeds[idx];
         b.team = team;
@@ -1911,8 +1932,19 @@ impl World {
             9 => 17,        // Sergeant Avery Johnson (`sgt_johnson-100`)
             _ => 5,         // Armored Marine
         };
+        b.grenades = 0;
+        b.plasma_grenades = 0;
         match actor_kind {
-            2 | 7 => {
+            2 => {
+                // Covenant Elite: Plasma Grenades ONLY (zero human frag grenades!)
+                b.health = 75.0;
+                b.max_health = 75.0;
+                b.shield = 75.0;
+                b.max_shield = 75.0;
+                b.plasma_grenades = 2;
+            }
+            7 => {
+                // MP Spartan Bot
                 b.health = 75.0;
                 b.max_health = 75.0;
                 b.shield = 75.0;
@@ -1931,14 +1963,14 @@ impl World {
                 b.max_health = 45.0;
                 b.shield = 80.0;
                 b.max_shield = 80.0;
-                b.grenades = 0;
             }
             3 => {
+                // Covenant Grunt: Plasma Grenades ONLY (zero human frag grenades!)
                 b.health = 45.0;
                 b.max_health = 45.0;
                 b.shield = 0.0;
                 b.max_shield = 0.0;
-                b.grenades = 2;
+                b.plasma_grenades = 2;
             }
             9 => {
                 // Sergeant Avery Johnson: iconic Marine squad leader (extra vitality & Assault Rifle)
@@ -1973,6 +2005,16 @@ impl World {
             } else {
                 default_mp_bot_slot(1)
             };
+            b.active_weapon = 0;
+        } else if is_covenant_actor(actor_kind) {
+            // Covenant bipeds carry strictly Covenant weapons (never default human AR/Pistol!)
+            let cov_slot = match weapon_kind {
+                2 => crate::WeaponSlot { kind: crate::WeaponKind::PlasmaRifle, mag_ammo: 100, reserve_ammo: 0 },
+                5 => crate::WeaponSlot { kind: crate::WeaponKind::Needler, mag_ammo: 20, reserve_ammo: 60 },
+                _ => crate::WeaponSlot { kind: crate::WeaponKind::PlasmaPistol, mag_ammo: 100, reserve_ammo: 0 },
+            };
+            b.weapons[0] = cov_slot;
+            b.weapons[1] = cov_slot;
             b.active_weapon = 0;
         }
 
@@ -3199,13 +3241,15 @@ impl World {
         };
 
         // OpenCE `actor_type_elite.c` / `grunt` / `marine`: flush grenade when player hides behind cover!
+        let is_cov_actor = is_covenant_actor(actor_kind);
+        let flush_grens = if is_cov_actor { self.bipeds[idx].plasma_grenades } else { self.bipeds[idx].grenades };
         if !is_mp_bot
             && !is_unarmed_crew
             && best_seen.is_none()
             && self.ai[idx].target_idx >= 0
             && self.ai[idx].lost_sight_ticks >= 36
             && self.ai[idx].lost_sight_ticks <= 125
-            && self.bipeds[idx].grenades > 0
+            && flush_grens > 0
             && self.ai[idx].grenade_cd == 0
             && !matches!(actor_kind, ACTOR_JACKAL | ACTOR_HUNTER)
             && matches!(new_behavior, AiBehavior::MoveToFiringPos | AiBehavior::Attack)
@@ -3239,7 +3283,11 @@ impl World {
                     }
                     if (self.next_rand_u32() % 100) < flush_chance {
                         if !catch_skull {
-                            self.bipeds[idx].grenades -= 1;
+                            if is_cov_actor {
+                                self.bipeds[idx].plasma_grenades = self.bipeds[idx].plasma_grenades.saturating_sub(1);
+                            } else {
+                                self.bipeds[idx].grenades = self.bipeds[idx].grenades.saturating_sub(1);
+                            }
                         }
                         let base_gcd = match self.difficulty {
                             pack_format::campaign::Difficulty::Easy => 840,
@@ -3252,7 +3300,11 @@ impl World {
                         let speed = (fdist * 1.15).clamp(4.8, 8.6);
                         let gpos = [my_eye[0] + fdx * inv_d * 0.35, my_eye[1] + fdy * inv_d * 0.35, my_eye[2] + 0.12];
                         let gvel = [fdx * inv_d * speed, fdy * inv_d * speed, (fdz * inv_d * speed) + 2.05];
-                        let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                        let gkind = if is_cov_actor || (my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT) {
+                            ProjectileKind::PlasmaGrenade
+                        } else {
+                            ProjectileKind::FragGrenade
+                        };
                         let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
                         self.bipeds[idx].throw_anim_ticks = 15;
                         self.emit_sound(gpos, 10.0, my_team);
@@ -3794,13 +3846,16 @@ impl World {
                     }
                 }
                 // If carrying a grenade and hostile Warthog is charging within 10 wu, hurl a grenade at it!
-                if self.ai[idx].grenade_cd == 0 && dist > 2.4 && dist < 10.0 && !is_unarmed_crew {
+                let veh_avail_grens = if is_cov_actor { self.bipeds[idx].plasma_grenades } else { self.bipeds[idx].grenades };
+                if veh_avail_grens > 0 && self.ai[idx].grenade_cd == 0 && dist > 2.4 && dist < 10.0 && !is_unarmed_crew {
                     let g_dir = [-rx / dist, -ry / dist, 0.22f32];
                     let gpos = [my_eye[0] + g_dir[0] * 0.35, my_eye[1] + g_dir[1] * 0.35, my_eye[2]];
                     let gvel = [g_dir[0] * 8.2 + v.vel[0] * 0.25, g_dir[1] * 8.2 + v.vel[1] * 0.25, 2.2];
-                    let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT && !is_mp_bot {
+                    let gkind = if is_cov_actor || (my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT && !is_mp_bot) {
+                        self.bipeds[idx].plasma_grenades = self.bipeds[idx].plasma_grenades.saturating_sub(1);
                         ProjectileKind::PlasmaGrenade
                     } else {
+                        self.bipeds[idx].grenades = self.bipeds[idx].grenades.saturating_sub(1);
                         ProjectileKind::FragGrenade
                     };
                     let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 110);
@@ -4508,11 +4563,12 @@ impl World {
 
             // OpenCE `_actor_grenade_stimulus_seek_cover` (`actions.c:4326-4332`):
             // When diving into `TakeCover` under fire, Elites/Grunts/Marines may toss a defensive parting grenade!
+            let cover_grens = if is_cov_actor { self.bipeds[idx].plasma_grenades } else { self.bipeds[idx].grenades };
             if !is_mp_bot
                 && !is_unarmed_crew
                 && new_behavior == AiBehavior::TakeCover
                 && prev_behavior != AiBehavior::TakeCover
-                && self.bipeds[idx].grenades > 0
+                && cover_grens > 0
                 && self.ai[idx].grenade_cd == 0
                 && !matches!(actor_kind, ACTOR_JACKAL | ACTOR_HUNTER)
                 && dist >= 2.8
@@ -4535,7 +4591,11 @@ impl World {
                     pack_format::campaign::Difficulty::Legendary => 38u32,
                 };
                 if !ally_near && (self.next_rand_u32() % 100) < def_g_chance {
-                    self.bipeds[idx].grenades -= 1;
+                    if is_cov_actor {
+                        self.bipeds[idx].plasma_grenades = self.bipeds[idx].plasma_grenades.saturating_sub(1);
+                    } else {
+                        self.bipeds[idx].grenades = self.bipeds[idx].grenades.saturating_sub(1);
+                    }
                     self.ai[idx].grenade_cd = match self.difficulty {
                         pack_format::campaign::Difficulty::Easy => 840,
                         pack_format::campaign::Difficulty::Normal => 660,
@@ -4546,7 +4606,11 @@ impl World {
                     let speed = (dist * 1.15).clamp(4.8, 8.6);
                     let gpos = [my_eye[0] + dx * inv_d * 0.35, my_eye[1] + dy * inv_d * 0.35, my_eye[2] + 0.1];
                     let gvel = [dx * inv_d * speed, dy * inv_d * speed, (dz * inv_d * speed) + 1.85];
-                    let gkind = if my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT { ProjectileKind::PlasmaGrenade } else { ProjectileKind::FragGrenade };
+                    let gkind = if is_cov_actor || (my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT) {
+                        ProjectileKind::PlasmaGrenade
+                    } else {
+                        ProjectileKind::FragGrenade
+                    };
                     let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, 70);
                     self.bipeds[idx].throw_anim_ticks = 15;
                     self.emit_sound(gpos, 10.0, my_team);
@@ -4779,7 +4843,8 @@ impl World {
                     }
                 };
                 let mut ally_near_blast = false;
-                if self.bipeds[idx].grenades > 0 && self.ai[idx].grenade_cd == 0 && dist >= 2.8 && dist <= max_gren_d {
+                let atk_grens = if is_cov_actor { self.bipeds[idx].plasma_grenades } else { self.bipeds[idx].grenades };
+                if atk_grens > 0 && self.ai[idx].grenade_cd == 0 && dist >= 2.8 && dist <= max_gren_d {
                     let tp = self.bipeds[ti].pos;
                     for oi in 0..MAX_BIPEDS {
                         if oi != idx && self.bipeds[oi].active && self.bipeds[oi].health > 0.0 && self.bipeds[oi].team == my_team {
@@ -4793,7 +4858,7 @@ impl World {
                 let ban_too_high = target_in_banshee && dz > if target_koth_veh_holder { 5.5 } else { 2.0 };
                 if !ally_near_blast
                     && !ban_too_high
-                    && self.bipeds[idx].grenades > 0
+                    && atk_grens > 0
                     && self.ai[idx].grenade_cd == 0
                     && self.ai[idx].surprise_ticks == 0
                     && (self.ai[idx].react_ticks == 0 || !is_mp_bot || target_koth_veh_holder)
@@ -4802,7 +4867,11 @@ impl World {
                 {
                     let roll = self.next_rand_u32() % 100;
                     if roll < gren_chance {
-                        self.bipeds[idx].grenades -= 1;
+                        if is_cov_actor {
+                            self.bipeds[idx].plasma_grenades = self.bipeds[idx].plasma_grenades.saturating_sub(1);
+                        } else {
+                            self.bipeds[idx].grenades = self.bipeds[idx].grenades.saturating_sub(1);
+                        }
                         self.ai[idx].grenade_cd = if target_koth_veh_holder {
                             match self.difficulty {
                                 pack_format::campaign::Difficulty::Easy => 180,
@@ -4825,7 +4894,8 @@ impl World {
                                 pack_format::campaign::Difficulty::Legendary => 300,
                             }
                         };
-                        let gkind = if (my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT)
+                        let gkind = if is_cov_actor
+                            || (my_team == TEAM_COVENANT && actor_kind != ACTOR_SPARTAN_BOT)
                             || (is_mp_bot && target_koth_veh_holder)
                         {
                             ProjectileKind::PlasmaGrenade

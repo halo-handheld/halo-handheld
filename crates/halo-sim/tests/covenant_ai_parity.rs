@@ -438,3 +438,113 @@ fn spartan_bot_retains_mp_strafe_jump_and_stuck_curb_hop() {
         );
     }
 }
+
+#[test]
+fn covenant_ai_never_use_human_weapons_or_frag_grenades() {
+    use halo_sim::{ProjectileKind, WeaponKind};
+    use pack_format::prop_pack::{EQIP_SUB_FRAG_GRENADE, EQIP_SUB_PLASMA_GRENADE};
+
+    let tris = flat_floor_tris(60.0);
+    let col = CollisionWorld::from_flat(&tris);
+    let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+    w.difficulty = pack_format::campaign::Difficulty::Legendary;
+
+    // 1. Even if a caller attempts to spawn Covenant with human weapons (AR=0, Pistol=1, Sniper=4, Rocket=6, Shotgun=7),
+    //    `spawn_ai_actor` strictly enforces Covenant-only weaponry and Plasma Grenades ONLY!
+    for &(ak, bad_wk) in &[
+        (ACTOR_ELITE, 0u8),
+        (ACTOR_GRUNT, 1u8),
+        (ACTOR_JACKAL, 4u8),
+        (ACTOR_HUNTER, 6u8),
+        (ACTOR_ELITE, 7u8),
+    ] {
+        let idx = w
+            .spawn_ai_actor(ak, TEAM_COVENANT, bad_wk, [8.0, 0.0, 0.0], std::f32::consts::PI, 0, 0)
+            .expect("spawn covenant");
+        assert!(
+            matches!(w.ai[idx].weapon_kind, 2 | 3 | 5),
+            "Covenant actor {ak} must NEVER receive human weapon_kind {}",
+            w.ai[idx].weapon_kind
+        );
+        for slot in w.bipeds[idx].weapons {
+            assert!(
+                matches!(slot.kind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol | WeaponKind::Needler),
+                "Covenant biped weapon slot must never hold human weapon {:?}",
+                slot.kind
+            );
+        }
+        assert_eq!(w.bipeds[idx].grenades, 0, "Covenant actor {ak} must carry 0 Human Frag Grenades!");
+        if matches!(ak, ACTOR_ELITE | ACTOR_GRUNT) {
+            assert_eq!(w.bipeds[idx].plasma_grenades, 2, "Elite/Grunt must carry 2 Plasma Grenades!");
+        } else {
+            assert_eq!(w.bipeds[idx].plasma_grenades, 0, "Jackal/Hunter must carry 0 grenades!");
+        }
+    }
+
+    // 2. Active combat & flush throws by Elite/Grunt must ONLY spawn PlasmaGrenade (NEVER FragGrenade!).
+    let mut w2 = World::new([0.0, 0.0, 0.0], 0.0);
+    w2.difficulty = pack_format::campaign::Difficulty::Legendary;
+    let ei = w2.spawn_ai_actor(ACTOR_ELITE, TEAM_COVENANT, 2, [7.5, 0.0, 0.0], std::f32::consts::PI, 0, 0).unwrap();
+    let gi = w2.spawn_ai_actor(ACTOR_GRUNT, TEAM_COVENANT, 3, [8.0, 1.2, 0.0], std::f32::consts::PI, 0, 0).unwrap();
+    w2.ai[ei].grenade_cd = 0;
+    w2.ai[gi].grenade_cd = 0;
+    w2.ai[ei].alert_ticks = 240;
+    w2.ai[gi].alert_ticks = 240;
+    w2.ai[ei].target_idx = 0;
+    w2.ai[gi].target_idx = 0;
+    w2.ai[ei].last_known_pos = [0.0, 0.0, 0.0];
+    w2.ai[gi].last_known_pos = [0.0, 0.0, 0.0];
+
+    let mut saw_plasma = false;
+    for _ in 0..160 {
+        w2.bipeds[0].health = w2.bipeds[0].max_health;
+        w2.bipeds[0].shield = w2.bipeds[0].max_shield;
+        w2.bipeds[ei].plasma_grenades = 2;
+        w2.bipeds[gi].plasma_grenades = 2;
+        w2.ai[ei].grenade_cd = 0;
+        w2.ai[gi].grenade_cd = 0;
+        let view = AiViewParams::from_player(&w2);
+        w2.step_ai(col, &[], &[], view, false);
+        for p in &w2.projectiles {
+            if !p.active { continue; }
+            assert_ne!(
+                p.kind,
+                ProjectileKind::FragGrenade,
+                "Covenant AI must NEVER throw Human FragGrenade!"
+            );
+            if p.kind == ProjectileKind::PlasmaGrenade {
+                saw_plasma = true;
+            }
+        }
+        w2.tick_controls_world(ControlValues::default(), col);
+    }
+    assert!(saw_plasma, "Elite/Grunt AI must throw Covenant PlasmaGrenade in combat!");
+
+    // 3. Dead Covenant drops must NEVER spawn Human Frag Grenades — ONLY Plasma Grenades & Covenant weapons!
+    let mut w3 = World::new([0.0, 0.0, 0.0], 0.0);
+    for k in 0..6 {
+        w3.spawn_enemy_weapon_drop([k as f32, 0.0, 0.0], ACTOR_GRUNT, 3);
+    }
+    let mut saw_plasma_drop = false;
+    for pk in &w3.pickups {
+        if !pk.active { continue; }
+        if !pk.is_weapon {
+            assert_ne!(pk.subtype, EQIP_SUB_FRAG_GRENADE, "Dead Covenant must NEVER drop Human Frag Grenades!");
+            if pk.subtype == EQIP_SUB_PLASMA_GRENADE {
+                saw_plasma_drop = true;
+            }
+        } else {
+            assert!(
+                matches!(
+                    pk.subtype,
+                    pack_format::prop_pack::WEAP_SUB_PLASMA_RIFLE
+                        | pack_format::prop_pack::WEAP_SUB_PLASMA_PISTOL
+                        | pack_format::prop_pack::WEAP_SUB_NEEDLER
+                ),
+                "Dead Covenant must ONLY drop Covenant weapons, got subtype {}",
+                pk.subtype
+            );
+        }
+    }
+    assert!(saw_plasma_drop, "Dead Covenant Grunts/Elites must drop Covenant Plasma Grenades!");
+}
