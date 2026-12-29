@@ -56,7 +56,7 @@ fn ghost_blam_alien_scout_speed_drift_airborne_hover_and_ce_wheelie_no_h2_boost(
         "Piloted Ghost should levitate at ~0.58 wu, got {hover_clearance:.3}"
     );
 
-    // 2. Smooth momentum acceleration up to retail ~6.75 wu/s (NOT instant arcade snap!)
+    // 2. Smooth momentum acceleration up to brisk CE hover speed (~7.44 wu/s, NOT instant arcade snap!)
     let mut cv = ControlValues::default();
     cv.move_forward = 1.0;
     for _ in 0..10 {
@@ -64,21 +64,21 @@ fn ghost_blam_alien_scout_speed_drift_airborne_hover_and_ce_wheelie_no_h2_boost(
     }
     let spd_10 = w.vehicles[gi].speed_wu();
     assert!(
-        spd_10 > 1.3 && spd_10 < 3.0,
-        "Ghost should accelerate smoothly with Blam! ~5.40 wu/s^2 inertia, got 10-tick spd={spd_10:.2}"
+        spd_10 > 2.2 && spd_10 < 4.5,
+        "Ghost should accelerate briskly with Blam! ~8.55 wu/s^2 inertia, got 10-tick spd={spd_10:.2}"
     );
-    for _ in 0..60 {
+    for _ in 0..50 {
         w.tick_controls_world(cv, col);
     }
     let cruise_spd = w.vehicles[gi].speed_wu();
     assert!(
-        (6.35..=6.85).contains(&cruise_spd),
-        "Ghost top speed must match retail 0.225 wu/tick (~6.75 wu/s), got {cruise_spd:.2}"
+        (7.0..=7.6).contains(&cruise_spd),
+        "Ghost top speed must match crisp CE ~7.44 wu/s, got {cruise_spd:.2}"
     );
     let cruise_z = w.vehicles[gi].pos[2];
 
     // 3. NO Halo-2 boost surge on Jump / Crouch / Grenade! Instead authentic CE nose-lift wheelie:
-    //    slows max speed to ~0.80x (~5.40 wu/s), pitches nose UP, adds slight hover lift, boost_cooldown == 0.
+    //    slows max speed to ~0.80x (~5.95 wu/s), pitches nose UP, adds slight hover lift, boost_cooldown == 0.
     cv.jump = true;
     for _ in 0..45 {
         w.tick_controls_world(cv, col);
@@ -91,8 +91,8 @@ fn ghost_blam_alien_scout_speed_drift_airborne_hover_and_ce_wheelie_no_h2_boost(
     let wheelie_pitch = w.vehicles[gi].pitch;
     let wheelie_z = w.vehicles[gi].pos[2];
     assert!(
-        wheelie_spd < cruise_spd * 0.88 && wheelie_spd > 4.6,
-        "CE Ghost wheelie must cap speed at ~0.80x (~5.40 wu/s) with ZERO boost surge! cruise={cruise_spd:.2} wheelie={wheelie_spd:.2}"
+        wheelie_spd < cruise_spd * 0.88 && wheelie_spd > 5.0,
+        "CE Ghost wheelie must cap speed at ~0.80x (~5.95 wu/s) with ZERO boost surge! cruise={cruise_spd:.2} wheelie={wheelie_spd:.2}"
     );
     assert!(
         wheelie_pitch > 0.08,
@@ -109,7 +109,7 @@ fn ghost_blam_alien_scout_speed_drift_airborne_hover_and_ce_wheelie_no_h2_boost(
         w.tick_controls_world(cv, col);
     }
     assert!(
-        w.vehicles[gi].speed_wu() <= 6.85 && w.vehicles[gi].boost_cooldown == 0,
+        w.vehicles[gi].speed_wu() <= 7.65 && w.vehicles[gi].boost_cooldown == 0,
         "throw_grenade must NOT trigger Halo-2 boost on Ghost (spd={:.2})",
         w.vehicles[gi].speed_wu()
     );

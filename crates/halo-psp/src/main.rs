@@ -4975,13 +4975,30 @@ unsafe fn psp_main_inner() {
             }
             for pt in &world.particles {
                 if dyn_light_cnt >= 4 { break; }
-                if pt.active && pt.size >= 0.14 {
-                    dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
-                        pos: pt.pos,
-                        radius: 8.0,
-                        color: [0.80, 0.46, 0.14],
-                    };
-                    dyn_light_cnt += 1;
+                // Only true bright emissive fire/plasma/flash particles emit dynamic point lights —
+                // skip matte Warthog tire dust (`a=0xB8`) and dark vehicle damage smoke (`a=0xCC/0xA8`)
+                // so driving/bouncing a Warthog never strobes orange explosion lights underneath it!
+                if pt.active && pt.size >= 0.16 {
+                    let a = (pt.color_abgr >> 24) & 0xFF;
+                    if a >= 0xE0 {
+                        let r = (pt.color_abgr & 0xFF) as u16;
+                        let g = ((pt.color_abgr >> 8) & 0xFF) as u16;
+                        let b = ((pt.color_abgr >> 16) & 0xFF) as u16;
+                        let hi = r.max(g).max(b);
+                        let lo = r.min(g).min(b);
+                        if hi >= 0xC0 && hi.saturating_sub(lo) >= 0x60 {
+                            dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
+                                pos: pt.pos,
+                                radius: 8.0,
+                                color: [
+                                    (r as f32 / 255.0) * 0.85,
+                                    (g as f32 / 255.0) * 0.85,
+                                    (b as f32 / 255.0) * 0.85,
+                                ],
+                            };
+                            dyn_light_cnt += 1;
+                        }
+                    }
                 }
             }
             let active_dyn_lights = &dyn_lights[..dyn_light_cnt];

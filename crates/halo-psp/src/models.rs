@@ -3072,7 +3072,7 @@ impl SharedAssets {
                     continue;
                 }
             }
-            if part.preset >= SurfacePreset::Additive as u8 || (part.flags & PART_FLAG_NORMALS) == 0 {
+            if part.preset != SurfacePreset::Opaque as u8 || (part.flags & PART_FLAG_NORMALS) == 0 {
                 continue;
             }
             if let Some(verts) = model_part_lit_vertices(bytes, part) {
@@ -3848,7 +3848,9 @@ impl SharedAssets {
                     }
                 } else if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
                     let vl = v.left();
-                    if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
+                    // Tight near-plane margin (`+0.12`, not `+1.2`) so the 3P Warthog chase camera never
+                    // flips frame-to-frame between software-clipped and hardware-lit rendering!
+                    if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 0.12) {
                         tris += self.draw_model_clipped_basis(
                             m, v.pos, v.forward, vl, v.up, light_env.sun_dir_world, frustum_planes, &mut bound_tex, tex_changes,
                         );
@@ -3867,16 +3869,12 @@ impl SharedAssets {
                         if vlod > 0 && m.lod1_part_count > 0 {
                             tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
                         } else {
+                            // Warthog uses single-pass hardware GU specular + dyn_lights (no `DepthFunc::Equal`
+                            // env-map overlay, preventing 16-bit Z-fighting flicker on fenders/tires/rollbar).
                             tris += self.draw_model(m, &mut bound_tex, tex_changes);
-                            if !veh_env_used && vd2 <= 12.0 * 12.0 {
-                                veh_env_used = true;
-                                tris += self.draw_model_env_map(
-                                    m, None, cam_right, cam_up, 0x0024_2822, fog_abgr, dyn_lights, &mut bound_tex, tex_changes,
-                                );
-                            }
                         }
                     }
-                } else if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 1.2) {
+                } else if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 0.15) {
                     tris += self.draw_model_clipped(
                         m, v.pos, v.yaw, v.pitch, light_env.sun_dir_world, frustum_planes, &mut bound_tex, tex_changes,
                     );

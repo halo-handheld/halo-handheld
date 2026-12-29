@@ -16674,15 +16674,15 @@ mod tier2_opence_parity_tests {
             seat_local
         );
 
-        // 3. Retail Blam! top speed is 0.225 wu/tick (6.75 wu/s) reached under 5.4 wu/s^2 acceleration
-        //    (~45 ticks from rest); no Halo-2 boost exists.
+        // 3. Brisk CE Ghost top speed (~7.44 wu/s) reached smoothly under 8.55 wu/s^2 acceleration;
+        //    no Halo-2 boost exists.
         let mut cv = ControlValues::default();
         cv.move_forward = 1.0;
-        for _ in 0..45 {
+        for _ in 0..35 {
             w.tick_controls_world(cv, col);
         }
         let normal_spd = w.vehicles[gi].speed_wu();
-        assert!(normal_spd >= 6.0 && normal_spd <= 7.0, "Ghost must cruise at retail ~6.75 wu/s (got {:.2})", normal_spd);
+        assert!(normal_spd >= 6.8 && normal_spd <= 7.7, "Ghost must cruise at crisp CE ~7.44 wu/s (got {:.2})", normal_spd);
         assert!(w.vehicles[gi].engine_rpm >= 0.80 && w.vehicles[gi].drive_speed >= 0.75);
 
         // 4. Retail CE has NO Halo-2 boost surge: grenade does nothing to speed (boost_cooldown stays 0).
@@ -16692,7 +16692,7 @@ mod tier2_opence_parity_tests {
             w.tick_controls_world(cv, col);
         }
         assert_eq!(w.vehicles[gi].boost_cooldown, 0, "retail Ghost has no boost");
-        assert!(w.vehicles[gi].speed_wu() <= 7.0, "no boost surge (spd={:.2})", w.vehicles[gi].speed_wu());
+        assert!(w.vehicles[gi].speed_wu() <= 7.7, "no boost surge (spd={:.2})", w.vehicles[gi].speed_wu());
         cv.throw_grenade = false;
         cv.jump = true;
         for _ in 0..30 {

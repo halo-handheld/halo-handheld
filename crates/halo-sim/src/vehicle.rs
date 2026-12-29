@@ -192,8 +192,8 @@ const WARTHOG_TURN_RATE_TICK: f32 = 0.100; // crisp, controllable Halo CE steeri
 const BLAM_GRAVITY_TICK: f32 = 0.0035651792;
 
 /// Retail Xbox `bloodgulch.map` `ghost_mp.vehi` / `ghost.phys` + `vehicles.c:update_alien_scout_physics` constants (30 Hz):
-const GHOST_MAX_SPEED_TICK: f32 = 0.225; // 6.75 wu/s (NO Halo-2 boost surge in CE!)
-const GHOST_MAX_ACCEL_TICK: f32 = 0.0060; // 5.40 wu/s^2 (retail 0.005 = 4.5 wu/s^2; crisp PSP feel + authentic drifty hover slide!)
+const GHOST_MAX_SPEED_TICK: f32 = 0.248; // 7.44 wu/s (snappy CE hover top speed; NO Halo-2 boost surge!)
+const GHOST_MAX_ACCEL_TICK: f32 = 0.0095; // 8.55 wu/s^2 (crisp CE launch while keeping authentic sideways drift!)
 const GHOST_AIR_FRICTION: f32 = 0.0025; // retail `ghost.phys` air drag per tick
 const GHOST_YAW_ACCEL_TICK: f32 = 0.0034906587; // exact `vehicles.c:2199` (0.2 deg/tick^2)
 const GHOST_YAW_DESIRED_K: f32 = 0.0069813174; // exact `vehicles.c:2192` (2 * GHOST_YAW_ACCEL_TICK)
@@ -3021,12 +3021,13 @@ impl World {
                         let px = v.pos[0] + v.forward[0] * lx + left[0] * ly;
                         let py = v.pos[1] + v.forward[1] * lx + left[1] * ly;
                         let pz = v.pos[2] + v.forward[2] * lx + left[2] * ly;
-                        if let Some(h) = raycast_world([px, py, pz + 0.85], [0.0, 0.0, -1.0], 2.6, col) {
+                        if let Some(h) = raycast_world([px, py, pz + 0.85], [0.0, 0.0, -1.0], 2.8, col) {
                             let clr = pz - h.point[2];
-                            if clr <= target_hover_h + 0.42 {
+                            // Generous retail `antigrav_height = 0.75` cushion so rolling dunes keep full hover thrust!
+                            if clr <= target_hover_h + 0.75 {
                                 grd_hits += 1;
                             }
-                            if clr < 0.24 {
+                            if clr < 0.10 {
                                 hull_scrape = true;
                             }
                             if h.normal[2] >= 0.45 {
@@ -3037,7 +3038,14 @@ impl World {
                             }
                         }
                     }
-                    grounded_ratio = (grd_hits as f32) * 0.25;
+                    // Any 2+ antigrav pads in cushion range deliver near-full hover authority over undulating hills
+                    // while leaving the ground completely (`grd_hits == 0`) still ramps `v.hover -> 0.0`.
+                    grounded_ratio = match grd_hits {
+                        0 => 0.0,
+                        1 => 0.55,
+                        2 => 0.85,
+                        _ => 1.0,
+                    };
                     if n_cnt > 0 {
                         ground_n = norm3([n_sum[0] * 0.65, n_sum[1] * 0.65, n_sum[2].max(0.8)], [0.0, 0.0, 1.0]);
                     } else if gh.normal[2] >= 0.45 {
@@ -3322,11 +3330,14 @@ impl World {
             v.pos[2] + v.vel[2] * DT,
         ];
         if !col.tris.is_empty() {
-            let res = resolve_biped_collision_world(next_pos, v.vel, 0.72, 0.75, 2, col);
+            // Lift collision probe slightly off terrain seams (`+0.18`) so the hovering Ghost glides smoothly
+            // over rolling Blood Gulch / Sidewinder slopes without ground-triangle drag scrubbing speed!
+            let probe_pos = [next_pos[0], next_pos[1], next_pos[2] + 0.18];
+            let res = resolve_biped_collision_world(probe_pos, v.vel, 0.66, 0.58, 2, col);
             v.pos[0] = res.pos[0];
             v.pos[1] = res.pos[1];
             // Never let ground step-down crush the antigravity levitation cushion!
-            v.pos[2] = res.pos[2].max(next_pos[2]);
+            v.pos[2] = (res.pos[2] - 0.18).max(next_pos[2]);
             v.vel[0] = res.vel[0];
             v.vel[1] = res.vel[1];
         } else {
