@@ -3180,6 +3180,7 @@ impl World {
             && my_shield > 0.0
             && self.bipeds[idx].flinch_ticks == 0
             && self.ai[idx].charge_windup_ticks == 0
+            && self.ai[idx].evade_ticks == 0
         {
             self.bipeds[idx].fire_anim_ticks == 0
         } else if actor_kind == ACTOR_GRUNT && new_behavior == AiBehavior::Attack {
@@ -3723,6 +3724,7 @@ impl World {
         // --- Smart AI Warthog Tactics (Bug #4) & MP Gun/Equipment Pickups (Bug #9) ---
         let mut boarding_veh_idx: Option<usize> = None;
         let mut dodging_veh = false;
+        let mut veh_dodge_spd_floor = 0.0f32;
 
         // 4A. Sharp incoming hostile Warthog/Ghost evasion: sprint/dive perpendicular into open space instead of getting splattered!
         let mut dodge_goal: Option<[f32; 3]> = None;
@@ -3765,13 +3767,31 @@ impl World {
                 let dy_ev = vx_u * side_sign;
                 dodge_goal = Some([my_pos[0] + dx_ev * 5.2, my_pos[1] + dy_ev * 5.2, my_pos[2]]);
                 dodging_veh = true;
+                self.bipeds[idx].crouching = false;
                 self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.max(15);
                 if dist < 6.4 && self.bipeds[idx].on_ground && self.ai[idx].jump_cd == 0 {
-                    self.bipeds[idx].vel[0] = dx_ev * 3.6;
-                    self.bipeds[idx].vel[1] = dy_ev * 3.6;
-                    self.bipeds[idx].vel[2] = 3.25;
-                    self.bipeds[idx].on_ground = false;
-                    self.ai[idx].jump_cd = 42;
+                    if actor_kind == ACTOR_SPARTAN_BOT {
+                        // MP Spartan bots can leap over oncoming vehicles
+                        self.bipeds[idx].vel[0] = dx_ev * 3.6;
+                        self.bipeds[idx].vel[1] = dy_ev * 3.6;
+                        self.bipeds[idx].vel[2] = 3.25;
+                        self.bipeds[idx].on_ground = false;
+                        self.ai[idx].jump_cd = 42;
+                        veh_dodge_spd_floor = 3.6;
+                    } else if actor_kind == ACTOR_ELITE {
+                        // Retail Halo CE (`actor_type_elite.c` / `actions.c`): crisp horizontal ground evade dive (NO vertical jump!)
+                        self.bipeds[idx].vel[0] = dx_ev * 4.2;
+                        self.bipeds[idx].vel[1] = dy_ev * 4.2;
+                        self.ai[idx].evade_ticks = self.ai[idx].evade_ticks.max(18);
+                        self.ai[idx].jump_cd = 42;
+                        veh_dodge_spd_floor = 4.2;
+                    } else {
+                        // Retail Halo CE: Grunts, Jackals, Marines, Crewmen, and Hunters scramble sideways on the ground (NO vertical jump!)
+                        self.bipeds[idx].vel[0] = dx_ev * 3.0;
+                        self.bipeds[idx].vel[1] = dy_ev * 3.0;
+                        self.ai[idx].jump_cd = 42;
+                        veh_dodge_spd_floor = 3.0;
+                    }
                 }
                 // If carrying a grenade and hostile Warthog is charging within 10 wu, hurl a grenade at it!
                 if self.ai[idx].grenade_cd == 0 && dist > 2.4 && dist < 10.0 && !is_unarmed_crew {
@@ -3951,9 +3971,23 @@ impl World {
             let mut nav_node = self.ai[idx].nav_node;
             let use_nav = (new_behavior != AiBehavior::Attack || obj_commit_nav)
                 && danger_grenade.is_none()
+                && !dodging_veh
                 && (dist_sq_3(my_pos, gp) > 2.5 * 2.5 || (my_pos[2] - gp[2]).abs() > 0.95)
                 && !nav_nodes.is_empty();
-            let (waypoint, steer_override, set_waypoint) = if use_nav {
+            // For non-MP Campaign/Covenant AI when navmesh routing isn't active (e.g. close combat or no navmesh),
+            // honor the raycast-verified horizontal escape waypoint (`repath_cd > 12`) so they steer cleanly
+            // around walls on the ground instead of immediately snapping back into the obstacle.
+            let active_escape_wp = !is_mp_bot
+                && !use_nav
+                && !dodging_veh
+                && danger_grenade.is_none()
+                && self.ai[idx].repath_cd > 12
+                && self.ai[idx].has_waypoint
+                && dist_sq_3(my_pos, self.ai[idx].next_waypoint) > 0.55 * 0.55;
+            let (waypoint, steer_override, set_waypoint) = if active_escape_wp {
+                let ep = self.ai[idx].next_waypoint;
+                (ep, ep, true)
+            } else if use_nav {
                 let reached_cached = !self.ai[idx].has_waypoint
                     || dist_sq_3(my_pos, self.ai[idx].next_waypoint) < 1.1 * 1.1
                     || dist_sq_3(my_pos, self.ai[idx].next_waypoint) > 45.0 * 45.0;
@@ -4024,6 +4058,14 @@ impl World {
             }
             if dodging_veh {
                 spd *= 1.38;
+                if actor_kind == ACTOR_ELITE {
+                    spd = spd.max(4.2);
+                } else if actor_kind != ACTOR_HUNTER {
+                    spd = spd.max(3.0);
+                }
+            }
+            if veh_dodge_spd_floor > 0.0 {
+                spd = spd.max(veh_dodge_spd_floor);
             }
 
             if d > 0.2 {
@@ -4179,7 +4221,9 @@ impl World {
                         } else {
                             self.ai[idx].has_waypoint = false;
                         }
-                        if actor_kind != ACTOR_HUNTER && self.bipeds[idx].on_ground {
+                        // Retail Halo CE (`actor_moving.c`): Covenant & Campaign AI NEVER vertical-jump
+                        // when stuck; only MP Spartan bots hop over curbs/rails.
+                        if actor_kind == ACTOR_SPARTAN_BOT && self.bipeds[idx].on_ground {
                             self.bipeds[idx].vel[2] = 2.65;
                             self.bipeds[idx].on_ground = false;
                         }
@@ -4241,8 +4285,10 @@ impl World {
                 } else if self.ai[idx].stuck_ticks >= 6 {
                     if self.ai[idx].stuck_ticks == 6 || self.ai[idx].stuck_ticks == 18 {
                         self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
-                        if is_mp_bot && self.ai[idx].stuck_ticks >= 18 {
-                            self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1);
+                        if self.ai[idx].stuck_ticks >= 18 {
+                            if is_mp_bot {
+                                self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1);
+                            }
                             self.ai[idx].has_waypoint = false;
                             self.ai[idx].nav_node = -1;
                         }
@@ -4253,8 +4299,9 @@ impl World {
                     dx = dx * 0.25 + tx * 1.35;
                     dy = dy * 0.25 + ty * 1.35;
                     // Jump once at tick 9 WITHOUT zeroing `stuck_ticks` so tick 12 (`nav_node = -1`)
-                    // and tick 18 (`patrol_wp += 1`) actually fire if the bot is blocked on a rail/curb!
-                    if actor_kind != ACTOR_HUNTER
+                    // and tick 18 (`patrol_wp += 1`) actually fire if the MP Spartan bot is blocked on a rail/curb!
+                    // Retail Halo CE (`actor_moving.c`): Covenant & Campaign AI NEVER vertical-hop on obstacles.
+                    if actor_kind == ACTOR_SPARTAN_BOT
                         && self.bipeds[idx].on_ground
                         && (self.ai[idx].stuck_ticks == 9 || self.ai[idx].stuck_ticks == 22)
                     {
