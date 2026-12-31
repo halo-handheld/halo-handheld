@@ -1,6 +1,7 @@
 //! Compact authoritative objective state for CTF & King of the Hill in `Body::ArenaSnapshot`.
 //! Uses 1 byte in Slayer (`None`), 10 bytes in King of the Hill, and 19 bytes in Capture the Flag
 //! (`MAX_BYTES = 20`) — keeping worst-case 6-player `ArenaSnapshot` strictly <= 1,200 B MTU.
+use super::firefight::WireFirefight;
 use super::MAX_PLAYERS;
 
 pub const MAX_BYTES: usize = 20;
@@ -92,6 +93,8 @@ pub enum ObjectiveState {
         /// Per-seat accumulated skull carry seconds (`0..=255`).
         scores: [u8; MAX_PLAYERS],
     },
+    /// 4-player Co-op Firefight state (wave/round/lives/per-player scores + Spirit Dropship + <=12 Covenant).
+    Firefight(WireFirefight),
 }
 
 impl ObjectiveState {
@@ -107,6 +110,7 @@ impl ObjectiveState {
                         || (owner >= 0 && (owner as usize) < MAX_PLAYERS))
             }
             Self::Oddball { ball, .. } => ball.valid(),
+            Self::Firefight(ff) => ff.valid(),
         }
     }
 
@@ -147,6 +151,12 @@ impl ObjectiveState {
                 dst[9..len].copy_from_slice(&scores);
                 Some(len)
             }
+            Self::Firefight(ff) => {
+                if dst.is_empty() { return None; }
+                dst[0] = 4;
+                let n = ff.write(&mut dst[1..])?;
+                Some(1 + n)
+            }
         }
     }
 
@@ -183,6 +193,10 @@ impl ObjectiveState {
                 scores.copy_from_slice(&src[9..len]);
                 let st = Self::Oddball { ball, scores };
                 st.valid().then_some((st, &src[len..]))
+            }
+            4 => {
+                let (ff, rest) = WireFirefight::read_prefix(&src[1..])?;
+                Some((Self::Firefight(ff), rest))
             }
             _ => None,
         }

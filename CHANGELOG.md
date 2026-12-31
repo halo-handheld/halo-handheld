@@ -12,31 +12,24 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
-*`SIMULATION_REVISION = 22` (breaking wire/sim cut; requires updating `EBOOT.PBP` and re-running the installer to refresh `packs/`)*
+*Target: BETA 1.1.0 — re-run the installer to refresh `packs/` alongside updating `EBOOT.PBP`.*
 
 ### New features:
-- Added **Sidewinder**, the iconic snowy horseshoe canyon multiplayer map with Warthogs, Ghosts, Scorpions, teleporters, full Capture the Flag / King of the Hill / Oddball support, and retail map preview art.
-- Added **Oddball** and **Team Oddball** multiplayer game modes (offline bots, Ad Hoc LAN, and online servers) featuring the authentic 1st- and 3rd-person skull models, 80-damage melee bash, drop/toss and 40-second untouched reset, carrier/escort/intercept bot AI, Jeff Steitzer announcer lines, and live hold-time HUD & scoreboard tracking.
-- Added **Instant-Action Seed Bots** (`--seed-bots [N]`, default `5` bots in 8-player lobbies) on `halo-server`: when a solo player joins a seeded lobby, 5 clearly labeled `[BOT]` Spartans (`SARGE [BOT]`, `CABOOSE [BOT]`, `TUCKER [BOT]`, `CHURCH [BOT]`, `SIMMONS [BOT]`) populate ready seats immediately so the human player is the only one not ready; real humans joining swap out bots 1-for-1 until 6+ humans make the match 100% PvP, Server Browser player counts always reflect real humans only (`1/8`, never `6/8`), and seed bot aim/burst tuning is gently softened for fun solo drop-in matches (works server-only with existing `BETA 1.0.0` / `1.0.1` clients too).
+- Added **Firefight** (solo and **4-player online co-op**) with two arenas: **Halo** (Covenant Spirit Dropship waves) and **343 Guilty Spark** (dark rain-soaked Flood survival with flashlight and scaling difficulty).
+- Added **Sidewinder** (snowy canyon multiplayer map with Warthogs, Ghosts, Scorpions, and teleporters) and **Oddball / Team Oddball** modes.
+- Added **Instant-Action Seed Bots** on online PvP lobbies so solo players can jump straight into live matches while real players swap in seamlessly.
+- Added an animated gameplay trailer icon on the PSP XMB menu.
 
 ### Improvements:
-- Upgraded classic Halo CE reticle targeting feedback: reticle now turns red when aiming at occupied enemy vehicles (Warthogs, Ghosts, Scorpions, Banshees) and Rocket Launcher targets within range, and turns green when aiming over friendly teammates (0 FPS cost).
-- Added per-map atmospheric fog and sky color grading (crisp icy-blue snow haze on Sidewinder, warm sunlit canyon haze on Blood Gulch, and deep violet-teal / purple-indigo depth fog on Damnation, Chill Out, and Hang 'Em High) with zero extra draw calls.
-- Added offline mipmap sharpening and gentle lightmap contrast tuning in `halo-cook` so level textures and lighting look noticeably crisper on PSP with zero runtime FPS cost.
-- Upgraded the shield-break / low-health HUD warning with smooth color pulsing and replaced the 4-way hit indicator with a smooth 360-degree directional hit arc with impact flash and ease-out fade.
-- Overhauled 3rd-person Spartan animations for bots and multiplayer players using the full retail Halo CE animation set (4-way directional running/strafing/backpedaling, turn-in-place footwork, jump/airborne & soft/hard landing recovery, real articulated crouch for rifles/pistols/rockets, Pistol & Rocket stances, retail upper-body reload, melee/flag/oddball bash, weapon swap/ready, and running grenade-throw clips, Scorpion driver & Warthog passenger weapon poses with steering/turret pitch, upper-body hit flinch, varied death collapses, smooth clip crossfading, and a fix preventing running Spartans from freezing their legs while firing).
-- Implemented exact retail Halo CE per-weapon melee speeds & keyframe hit delays (`fp.antr` `frame_count - (frame_count >> 2)`: Plasma Pistol `25`, Plasma Rifle / Sniper / Shotgun `27`, Assault Rifle `28`, Flag / Oddball `30`, Pistol `34`, Needler `36`, Rocket Launcher `39` ticks; 6-bit zero-overhead wire encoding in `SIMULATION_REVISION = 22`) synced across 1st-person, 3rd-person, AI, and online prediction.
-- Ported retail Blam! `ChupathingyCE` vehicle physics for the **Ghost** (grounded hover-fraction drift, quadratic yaw inertia, authentic CE `[JUMP]`/`[CROUCH]` nose-lift wheelie, removed non-CE Halo 2 boost), **Banshee** (forward throttle-seek flight arcs, velocity-cross automatic banking, removed Halo 2 boost & drone-strafing), and **Scorpion** (20-ton differential tread inertia & independent turret tracking).
-- Overhauled online vehicle networking (`SIMULATION_REVISION = 22`): added 0 ms client-side driver prediction with smooth reconciliation error decay for Ghosts, Warthogs, Banshees, and Scorpions, 0 ms local Warthog LAAG turret prediction, smooth 30/60 Hz remote vehicle interpolation with bounded jitter extrapolation, exact seat locking for local and remote riders plus 3rd-person chase camera and Ghost/Banshee FX trails, and improved adaptive input lead (`ack_lag` 2–4 tick adaptation + JIP headroom) to eliminate online vehicle stutter and input lag.
-- Refined Firefight presentation: Covenant Spirit dropships now lift off smoothly and depart slowly over the canyon rim instead of zipping away, and replaced the bottom Firefight HUD bar with a clean, boxless two-line `Round` / `Wave` display with no enemy counter (plus subtle floating Score & Lives under the shield bar).
+- Upgraded multiplayer maps and *343 Guilty Spark* with higher-res textures, per-map atmospheric fog, and stronger dynamic combat lighting.
+- Overhauled multiplayer weapon tuning, melee speeds, vehicle physics (Ghost, Banshee, Warthog, Scorpion), and smooth online vehicle driving and aiming.
+- Expanded Spartan, Covenant, Flood, Warthog, and Dropship animations, plus Halo CE weapon-pickup icons, Covenant/Flood audio, reticle colors, and a 360° hit indicator.
 
 ### Bug fixes:
-- Fixed inconsistent Ghost (and Warthog LAAG / Banshee / Scorpion MG) firing sound and mid-burst jamming online: packed a zero-overhead 4-bit `fire_seq` counter into `ArenaVehicle`, added zero-latency local vehicle weapon audio/muzzle prediction with snapshot deduplication, and recycled oldest `PlasmaBolt`/`Bullet` wire slots when rapid-fire bursts saturate `ARENA_SLOTS` so sustained Ghost fire never stalls or skips sounds.
-- Fixed Warthog dynamic-light / dust-particle strobing and tightened Warthog near-plane clipping hysteresis so the hull never flickers under the 3rd-person chase camera.
-- Fixed Covenant and Campaign AI (Grunts, Jackals, Elites, Hunters, Marines, Crewmen) rabbit-hopping against obstacles and vehicles — they now stay grounded when steering around geometry and evading incoming vehicles (Elites execute horizontal ground dives; Grunts/Jackals scramble sideways), matching retail Halo CE.
-- Enforced strictly Covenant-only arsenal for all Covenant AI (Elites, Grunts, Jackals, Hunters): they now carry and throw only Covenant Plasma Grenades (zero human Frag Grenades), drop only Plasma Grenades and Covenant weapons on death (with `Picked up Plasma Grenade` HUD toast), and sanitize any weapon slot to Covenant weapons only.
-- Fixed mission availability masks from 16-bit to 32-bit so Sidewinder and future multiplayer maps above mission ID 15 are properly discovered, synced, and playable online and offline.
-- Expanded multiplayer pickup networking capacity (`32 -> 48` map pickups) so large vehicle maps like Sidewinder synchronize all 37 retail pickups cleanly inside the standard UDP packet budget.
+- Fixed solo and 4-player Firefight bugs: co-op enemy damage scaling, teammate targeting/spawns, Spirit Dropship despawns, blank Skull banners, disarmed Flood sync, and Bonus Round revives.
+- Fixed Ghost and vehicle weapon firing stutter/audio online, plus Warthog camera clipping and light flicker.
+- Fixed Jackal shields staying visible after breaking, tightened AI melee reach, stopped Covenant wall-hopping, and fixed 3rd-person melee animation snaps.
+- Re-run the installer to refresh `packs/` when updating for Sidewinder, both Firefight arenas, upgraded textures, and new animations/audio.
 
 ---
 

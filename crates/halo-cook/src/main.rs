@@ -1,4 +1,4 @@
-use halo_cook::{audio::{cook_firefight_audio, cook_mission_audio_with_extra, cook_ui_audio_with_mp}, cook_bsp_with_pathfinding, shared_pack::{cook_firefight_shared_pack, cook_shared_pack_with_extra}, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack_with_extras, prop_pack::{cook_firefight_props_pack, cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
+use halo_cook::{audio::{cook_firefight_audio, cook_firefight_spark_audio, cook_mission_audio_with_extra, cook_ui_audio_with_mp}, cook_bsp_with_pathfinding, shared_pack::{cook_firefight_shared_pack, cook_firefight_spark_shared_pack, cook_shared_pack_with_extra}, fp_pack::cook_fp_weapons_pack, hud_pack::cook_hud_pack_with_extras, prop_pack::{cook_firefight_props_pack, cook_props_pack, dump_gameplay_report}, script_pack::cook_scripts_pack, ui_pack::cook_ui_pack, CookOptions};
 use pack_format::ViewConfig;
 use halo_tags::{ai::{extract_encounters, extract_pathfinding}, script::{extract_scenario_scripts, ScriptFuncStatus}, HaloMap};
 use std::{env, fs, path::Path, process};
@@ -108,6 +108,7 @@ fn main() {
     let mut scripts_only = false;
     let mut dump_gameplay = false;
     let mut firefight_halo = false;
+    let mut firefight_spark = false;
     let mut opts = CookOptions::default();
 
     let mut i = 0;
@@ -131,6 +132,7 @@ fn main() {
             "--scripts" => scripts_only = true,
             "--dump-gameplay" => dump_gameplay = true,
             "--firefight-halo" => firefight_halo = true,
+            "--firefight-spark" => firefight_spark = true,
             p if !p.starts_with("--") => map_path = Some(p.to_string()),
             other => {
                 eprintln!("Unknown arg: {}", other);
@@ -183,8 +185,23 @@ fn main() {
         ff_opts.slice_xy = Some(bsp_slice);
         ff_opts.col_slice_xy = Some(col_slice);
 
-        let (bsp_bytes, bsp_st) = cook_bsp_with_pathfinding(&bsps[0], &ff_opts, pf.ok().as_ref())
+        let (mut bsp_bytes, bsp_st) = cook_bsp_with_pathfinding(&bsps[0], &ff_opts, pf.ok().as_ref())
             .expect("cook sliced ff_halo bsp0");
+        // Append verified 4-player co-op Forerunner fort deck starts (`SLYR` MP08 tail)
+        // so `halo-server` and online clients can host/join 4P Co-op Firefight (`COVENANT FIREFIGHT`).
+        let ff_starts = [
+            pack_format::campaign::SlayerStart { position: [4.80, 34.50, 64.05], facing: 2.75 },
+            pack_format::campaign::SlayerStart { position: [6.60, 35.80, 64.05], facing: 2.75 },
+            pack_format::campaign::SlayerStart { position: [6.40, 33.10, 64.05], facing: 2.75 },
+            pack_format::campaign::SlayerStart { position: [8.40, 34.60, 64.05], facing: 2.75 },
+        ];
+        let ff_tail = pack_format::slayer::encode(
+            pack_format::campaign::FIREFIGHT_HALO_MISSION_ID,
+            &bsp_bytes,
+            &ff_starts,
+        )
+        .expect("encode ff_halo co-op SLYR tail");
+        bsp_bytes.extend_from_slice(&ff_tail);
         let bsp_path = Path::new(&out_dir).join("bsp0.hpak");
         fs::write(&bsp_path, &bsp_bytes).expect("write ff_halo bsp0.hpak");
         println!(
@@ -247,6 +264,134 @@ fn main() {
         }
         println!(
             "Cooked Firefight audio -> {} ({:.1} KB) | sfx={} streams={} | ZERO Cortana campaign dialog",
+            bank_path.display(),
+            cooked_audio.stats.bank_bytes as f64 / 1024.0,
+            cooked_audio.stats.resident_count,
+            cooked_audio.stats.stream_count,
+        );
+        return;
+    }
+
+    if firefight_spark {
+        let out_dir = out_dir.unwrap_or_else(|| "ff_spark".to_string());
+        fs::create_dir_all(&out_dir).expect("create ff_spark out dir");
+
+        // Decoupled visual vs collision slices for `c10.map` BSP 0 (`c10_exteriora`) misty swamp basin:
+        // Playable containment box: x in [-147.0, -100.0], y in [-42.0, -2.0], floor Z ~ 38.2..44.5.
+        // Visual skirt widened +30..35 wu so distant mossy cliffs, giant swamp trees & Forerunner silhouette
+        // fade seamlessly into swamp mist with ZERO sky-gap slice edges!
+        let bsp_slice = ([-176.0f32, -66.0], [-74.0f32, 23.0]);
+        let col_slice = ([-153.0f32, -94.0], [-48.0f32, 4.0]);
+        let prop_slice = ([-162.0f32, -82.0], [-58.0f32, 14.0]);
+
+        let bsps = map.extract_bsps().expect("extract c10 bsps");
+        let pf = extract_pathfinding(&map, 0);
+        let mut ff_opts = CookOptions::default();
+        ff_opts.spawn_pos = [-120.00, -20.00, 38.48];
+        ff_opts.spawn_facing = 0.80;
+        ff_opts.view_config = ViewConfig::SWAMP_OUTDOOR;
+        ff_opts.slice_xy = Some(bsp_slice);
+        ff_opts.col_slice_xy = Some(col_slice);
+        // Authentic retail `c10` dark moonlit swamp prebaked lighting: low enough (`floor=30`) that
+        // shadows feel spooky & flashlight-worthy while retaining crisp mud/moss/bark texture diffs!
+        ff_opts.lightmap_floor = 30;
+        ff_opts.lightmap_gain = 1.65;
+        ff_opts.high_fidelity_textures = true;
+
+        let (mut bsp_bytes, bsp_st) = cook_bsp_with_pathfinding(&bsps[0], &ff_opts, pf.ok().as_ref())
+            .expect("cook sliced ff_spark bsp0");
+        // Append verified 4-player co-op swamp clearing starts (`SLYR` MP08 tail)
+        let ff_starts = [
+            pack_format::campaign::SlayerStart { position: [-120.00, -20.00, 38.55], facing: 0.80 },
+            pack_format::campaign::SlayerStart { position: [-118.40, -18.60, 38.55], facing: 0.80 },
+            pack_format::campaign::SlayerStart { position: [-121.60, -18.60, 38.55], facing: 0.80 },
+            pack_format::campaign::SlayerStart { position: [-120.00, -17.20, 38.55], facing: 0.80 },
+        ];
+        let ff_tail = pack_format::slayer::encode(
+            pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID,
+            &bsp_bytes,
+            &ff_starts,
+        )
+        .expect("encode ff_spark co-op SLYR tail");
+        bsp_bytes.extend_from_slice(&ff_tail);
+        let bsp_path = Path::new(&out_dir).join("bsp0.hpak");
+        fs::write(&bsp_path, &bsp_bytes).expect("write ff_spark bsp0.hpak");
+        println!(
+            "Cooked Firefight Spark BSP -> {} ({:.1} KB) | clusters={} tris={}->{} col={} nav={} tex={} ({} KB VRAM)",
+            bsp_path.display(),
+            bsp_bytes.len() as f64 / 1024.0,
+            bsp_st.clusters,
+            bsp_st.input_triangles,
+            bsp_st.output_triangles,
+            bsp_st.collision_tris,
+            bsp_st.nav_nodes,
+            bsp_st.texture_count,
+            bsp_st.texture_vram_bytes / 1024,
+        );
+
+        // Open optional sibling `c20.map` (The Library) for authentic retail Flood Carrier Form model, antr & audio!
+        let sibling_c20_map = Path::new(&map_path).parent().and_then(|parent| {
+            let p = parent.join("c20.map");
+            if p.exists() { HaloMap::open(&p).ok() } else { None }
+        });
+        if let Some(ref c20) = sibling_c20_map {
+            println!("Loaded sibling {}.map for authentic retail Flood Carrier Form model, animations & audio", c20.header.name);
+        }
+
+        let (sh_bytes, sh_st) = cook_firefight_spark_shared_pack(&map, sibling_c20_map.as_ref());
+        let sh_path = Path::new(&out_dir).join("shared.hpak");
+        fs::write(&sh_path, &sh_bytes).expect("write ff_spark shared.hpak");
+        println!(
+            "Cooked Firefight Spark shared -> {} ({:.1} KB) | models={} textures={} ({} KB VRAM) | ZERO soldiers/encounters/scripts",
+            sh_path.display(),
+            sh_st.pack_bytes as f64 / 1024.0,
+            sh_st.model_count,
+            sh_st.texture_count,
+            sh_st.texture_vram_bytes / 1024,
+        );
+        for (name, parts, tris) in &sh_st.model_summary {
+            println!("    model {:44} parts={:2} tris={}", name, parts, tris);
+        }
+
+        let (prop_bytes, prop_st) = cook_firefight_props_pack(&map, prop_slice)
+            .expect("cook ff_spark props.hpak");
+        let prop_path = Path::new(&out_dir).join("props.hpak");
+        fs::write(&prop_path, &prop_bytes).expect("write ff_spark props.hpak");
+        println!(
+            "Cooked Firefight Spark props -> {} ({:.1} KB) | models={} textures={} placements={} names={}",
+            prop_path.display(),
+            prop_st.pack_bytes as f64 / 1024.0,
+            prop_st.model_count,
+            prop_st.tex_count,
+            prop_st.placement_count,
+            prop_st.name_count,
+        );
+
+        let sibling_mp_map = Path::new(&map_path).parent().and_then(|parent| {
+            ["bloodgulch.map", "beavercreek.map", "chillout.map", "hangemhigh.map"]
+                .iter()
+                .map(|n| parent.join(n))
+                .find(|p| p.exists())
+                .and_then(|p| HaloMap::open(&p).ok())
+        });
+        if let Some(ref mp) = sibling_mp_map {
+            println!("Loaded sibling {}.map for Jeff Steitzer Firefight announcer & respawn audio", mp.header.name);
+        }
+        let cooked_audio = cook_firefight_spark_audio(&map, sibling_c20_map.as_ref(), sibling_mp_map.as_ref())
+            .expect("cook ff_spark sounds.hbnk");
+        let bank_path = Path::new(&out_dir).join("sounds.hbnk");
+        fs::write(&bank_path, &cooked_audio.bank_bytes).expect("write ff_spark sounds.hbnk");
+        for st in &cooked_audio.streams {
+            fs::write(Path::new(&out_dir).join(&st.filename), &st.bytes).expect("write ff_spark stream");
+            println!(
+                "    stream {:26} dur={:.2}s ({:.1} KB)",
+                st.filename,
+                st.duration_ms as f64 / 1000.0,
+                st.bytes.len() as f64 / 1024.0,
+            );
+        }
+        println!(
+            "Cooked Firefight Spark audio -> {} ({:.1} KB) | sfx={} streams={} | ZERO Cortana campaign dialog",
             bank_path.display(),
             cooked_audio.stats.bank_bytes as f64 / 1024.0,
             cooked_audio.stats.resident_count,
@@ -564,9 +709,16 @@ fn main() {
             }
         };
         if !audio_only && !shared_only {
+        let is_mp_map = pack_format::campaign::mission_by_code(&map.header.name)
+            .is_some_and(|m| pack_format::campaign::MpMatchConfig::is_mp_mission(m.id));
         for bi in targets {
             let bsp = &bsps[bi];
             let mut bsp_opts = opts.clone();
+            if is_mp_map {
+                // Upgrade all eligible MP BSP textures (>=256px) to 256x256 swizzled mipmapped PsmT8
+                // with retail detail-map baking for noticeably crisper walls, floors, cliffs & bases!
+                bsp_opts.high_fidelity_textures = true;
+            }
             let bname_low = bsp.name.to_ascii_lowercase();
             if bname_low.ends_with("b30b") || bname_low.contains("\\b30b") {
                 bsp_opts.view_config = ViewConfig::PILLAR_OF_AUTUMN;

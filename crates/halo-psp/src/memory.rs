@@ -12,9 +12,10 @@ pub const KB: usize = 1024;
 /// sound banks with CTF/KotH announcers + heavy vehicles, scripts slab, and largest BSP `a10/bsp5`!).
 pub const MISSION_ARENA_BYTES: usize = 24 * MB;
 pub const SECTION_SLOT_BYTES: usize = 8 * MB;
-/// Compact BSP slot size while in Ad Hoc multiplayer (`beavercreek` 1.88 MiB / `bloodgulch` 1.76 MiB),
-/// freeing ~6+ MiB in 32 MB (`atpro.prx`) mode so Sony `NetInet` + `aemu_postoffice` + on-demand `props.hpak` fit cleanly.
-pub const NET_COMPACT_SLOT_A_BYTES: usize = 2176 * KB;
+/// Compact BSP slot size while in Ad Hoc / 32 MB (`atpro.prx`) multiplayer — comfortably fits
+/// higher-resolution 256x256 multiplayer & Flood Firefight BSP packs (`<= 4.25 MiB`) while still
+/// freeing ~3.75+ MiB from Slot A (+ 8 MiB Slot B) for Sony `NetInet` + `aemu_postoffice` + `props.hpak`.
+pub const NET_COMPACT_SLOT_A_BYTES: usize = 4352 * KB;
 pub const DISPLAY_BLOCK_BYTES: usize = 2 * MB;
 
 #[allow(dead_code)]

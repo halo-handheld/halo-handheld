@@ -428,6 +428,7 @@ impl Rules {
     pub fn valid(self) -> bool {
         self.mode.valid_score_limit(self.score_limit)
             && !(self.mode.is_team() && matches!(self.bots, Bots::One(_)))
+            && (self.mode.is_firefight() == self.map.is_firefight())
     }
 
     /// The two map spawn pools are separate from human seats. With two bots,

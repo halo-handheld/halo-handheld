@@ -618,12 +618,19 @@ pub unsafe fn reload_mission_audio(bank_ptr: *mut u8, capacity: usize, map_dir: 
     })
 }
 
+#[inline]
+fn is_music_stream_id(id: SoundId) -> bool {
+    matches!(id, SoundId::MusicLoop | SoundId::FirefightSparkMusic)
+}
+
 fn stream_suffix_for(id: SoundId) -> &'static [u8] {
     match id {
         SoundId::MusicLoop => b"/music.hstr\0",
         SoundId::DialogIntro => b"/dialog_intro.hstr\0",
         SoundId::DialogCombat => b"/dialog_combat.hstr\0",
         SoundId::PelicanEngine => b"/stream_27.hstr\0",
+        SoundId::FirefightSparkMusic => b"/ff_spark_music.hstr\0",
+        SoundId::FirefightSparkAmbience => b"/ff_spark_ambience.hstr\0",
         _ => b"/music.hstr\0",
     }
 }
@@ -674,12 +681,13 @@ pub fn submit_tick_events(
 
             if ev.is_stop {
                 if is_stream {
-                    let s_slot = if matches!(ev.sound_id, SoundId::MusicLoop) { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
+                    let s_slot = if is_music_stream_id(ev.sound_id) { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
                     if a.streams[s_slot].sound_id == entry.sound_id {
                         a.streams[s_slot].stream_gen = a.streams[s_slot].stream_gen.wrapping_add(1);
                         a.streams[s_slot].active = false;
                         a.streams[s_slot].eof = true;
                         a.streams[s_slot].pending_open = false;
+                        a.streams[s_slot].sound_id = 0;
                         if s_slot == MUSIC_VOICE_SLOT {
                             a.streams[0].current_hash = 0;
                             a.streams[0].pending_hash = 0;
@@ -702,7 +710,7 @@ pub fn submit_tick_events(
             let class = SoundClass::from_u8(entry.class);
 
             if is_stream {
-                let slot_idx = if matches!(ev.sound_id, SoundId::MusicLoop) { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
+                let slot_idx = if is_music_stream_id(ev.sound_id) { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
                 if (a.streams[slot_idx].active || a.streams[slot_idx].pending_open)
                     && a.streams[slot_idx].sound_id == entry.sound_id
                 {
@@ -732,7 +740,7 @@ pub fn submit_tick_events(
             let (lq, rq) = gain_pan_to_q15(gain, pan);
 
             if is_stream {
-                let s_slot = if matches!(ev.sound_id, SoundId::MusicLoop) { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
+                let s_slot = if is_music_stream_id(ev.sound_id) { MUSIC_VOICE_SLOT } else { DIALOG_VOICE_SLOT };
                 push_cmd_locked(VoiceCmd { slot: s_slot as u8, stop: true, ..VoiceCmd::EMPTY });
                 let suf = stream_suffix_for(ev.sound_id);
                 let plen = a.map_prefix_len;
@@ -1012,6 +1020,18 @@ pub fn set_title_music_active(active: bool, tick: u32) {
         st.current_hash = 0;
         st.pending_hash = 0;
         if active {
+            // Entering frontend menu: stop any lingering slot-1 dialogue or swamp ambient stream so its ms0: fd closes cleanly!
+            push_cmd_locked(VoiceCmd { slot: DIALOG_VOICE_SLOT as u8, stop: true, ..VoiceCmd::EMPTY });
+            let st1 = &mut a.streams[1];
+            st1.stream_gen = st1.stream_gen.wrapping_add(1);
+            st1.active = false;
+            st1.eof = true;
+            st1.pending_open = false;
+            st1.sound_id = 0;
+            st1.current_hash = 0;
+            st1.pending_hash = 0;
+
+            let st = &mut a.streams[0];
             let (lq, rq) = gain_pan_to_q15(0.82, 0.0);
             let mut pbuf = [0u8; crate::paths::PATH_BUF_LEN];
             let path = crate::paths::app_path("packs/ui/music.hstr", &mut pbuf);
@@ -1027,7 +1047,10 @@ pub fn set_title_music_active(active: bool, tick: u32) {
             st.channels = 2;
             st.pending_open = true;
         } else {
+            let st = &mut a.streams[0];
+            st.eof = true;
             st.pending_open = false;
+            st.sound_id = 0;
             CUR_MUSIC_HASH_ATOM.store(0, Ordering::Relaxed);
         }
     }
@@ -1179,7 +1202,7 @@ pub fn stop_script_music_if_hash(hash: u32) {
     spin_unlock();
 }
 
-/// Stop the active cutscene/mission dialogue stream (slot 1).
+/// Stop the active cutscene/mission dialogue or ambient stream (slot 1).
 pub fn stop_script_dialog() {
     spin_lock();
     unsafe {
@@ -1190,10 +1213,17 @@ pub fn stop_script_dialog() {
         st.active = false;
         st.eof = true;
         st.pending_open = false;
+        st.sound_id = 0;
         st.current_hash = 0;
         st.pending_hash = 0;
     }
     spin_unlock();
+}
+
+/// Stop both background stream slots (music + ambience/dialogue) cleanly so their `ms0:` fds close immediately.
+pub fn stop_all_streams() {
+    stop_script_music();
+    stop_script_dialog();
 }
 
 /// Silence the dedicated looping vehicle engine voice (e.g. while pause menu is open).
@@ -1372,6 +1402,10 @@ extern "C" fn audio_stream_thread(_args: usize, _argp: *mut c_void) -> i32 {
                     st.active = false;
                     st.eof = false;
                     st.ring.reset();
+                } else if (!st.active || st.eof) && st.fd.0 >= 0 {
+                    // Real PSP-3000 (~9 open ms0: handle cap): reclaim fd immediately once stopped or EOF!
+                    old_fd = st.fd;
+                    st.fd = SceUid(-1);
                 }
             }
             spin_unlock();

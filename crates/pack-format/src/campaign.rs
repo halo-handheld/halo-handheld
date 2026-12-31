@@ -14,7 +14,8 @@ pub const WIZARD_MISSION_ID: u8 = 14;
 pub const DAMNATION_MISSION_ID: u8 = 15;
 pub const SIDEWINDER_MISSION_ID: u8 = 16;
 pub const FIREFIGHT_HALO_MISSION_ID: u8 = 17;
-pub const CAMPAIGN_MISSION_COUNT: usize = 18;
+pub const FIREFIGHT_SPARK_MISSION_ID: u8 = 18;
+pub const CAMPAIGN_MISSION_COUNT: usize = 19;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MissionDef {
@@ -337,6 +338,23 @@ pub const CAMPAIGN_MISSIONS: [MissionDef; CAMPAIGN_MISSION_COUNT] = [
         default_view: ViewConfig::HALO_OUTDOOR,
         next_mission_id: None,
     },
+    MissionDef {
+        id: 18,
+        code: "ff_spark",
+        title: "FIREFIGHT - 343 GUILTY SPARK",
+        subtitle: "FLOOD SWAMP SURVIVAL",
+        objectives: [
+            "HOLD THE MISTY SWAMP CLEARING",
+            "SURVIVE RELENTLESS FLOOD SWARMS",
+            "ADAPT TO ACTIVE ROUND SKULLS",
+            "SURVIVE THE INFECTION BONUS ROUND",
+        ],
+        bsp_count: 1,
+        is_outdoor: true,
+        has_vehicles: false,
+        default_view: ViewConfig::SWAMP_OUTDOOR,
+        next_mission_id: None,
+    },
 ];
 
 pub const fn mission_by_id(id: u8) -> &'static MissionDef {
@@ -451,10 +469,11 @@ pub enum MpMode {
     CrazyKing = 4,
     Oddball = 5,
     TeamOddball = 6,
+    Firefight = 7,
 }
 
 impl MpMode {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::SlayerFfa,
         Self::TeamSlayer,
         Self::CaptureTheFlag,
@@ -462,6 +481,7 @@ impl MpMode {
         Self::CrazyKing,
         Self::Oddball,
         Self::TeamOddball,
+        Self::Firefight,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -473,6 +493,7 @@ impl MpMode {
             Self::CrazyKing => "CRAZY KING",
             Self::Oddball => "ODDBALL",
             Self::TeamOddball => "TEAM ODDBALL",
+            Self::Firefight => "FIREFIGHT",
         }
     }
 
@@ -485,11 +506,16 @@ impl MpMode {
             Self::CrazyKing => "CRAZY KING",
             Self::Oddball => "ODDBALL",
             Self::TeamOddball => "TEAM ODDBALL",
+            Self::Firefight => "FIREFIGHT",
         }
     }
 
     pub const fn is_team(self) -> bool {
         matches!(self, Self::TeamSlayer | Self::CaptureTheFlag | Self::TeamOddball)
+    }
+
+    pub const fn is_firefight(self) -> bool {
+        matches!(self, Self::Firefight)
     }
 
     pub const fn is_objective(self) -> bool {
@@ -519,6 +545,7 @@ impl MpMode {
             Self::SlayerFfa | Self::TeamSlayer => [15, 25, 50],
             Self::CaptureTheFlag => [3, 5, 10],
             Self::KingOfTheHill | Self::CrazyKing | Self::Oddball | Self::TeamOddball => [60, 120, 180],
+            Self::Firefight => [0, 0, 0],
         }
     }
 
@@ -527,6 +554,7 @@ impl MpMode {
             Self::SlayerFfa | Self::TeamSlayer => 25,
             Self::CaptureTheFlag => 3,
             Self::KingOfTheHill | Self::CrazyKing | Self::Oddball | Self::TeamOddball => 120,
+            Self::Firefight => 0,
         }
     }
 
@@ -535,6 +563,7 @@ impl MpMode {
             Self::SlayerFfa | Self::TeamSlayer => "KILLS",
             Self::CaptureTheFlag => "CAPTURES",
             Self::KingOfTheHill | Self::CrazyKing | Self::Oddball | Self::TeamOddball => "SECS",
+            Self::Firefight => "PTS",
         }
     }
 
@@ -552,6 +581,7 @@ impl MpMode {
             Self::CrazyKing => Self::Oddball,
             Self::Oddball => Self::TeamOddball,
             Self::TeamOddball => Self::SlayerFfa,
+            Self::Firefight => Self::Firefight,
         }
     }
 
@@ -564,6 +594,7 @@ impl MpMode {
             Self::CrazyKing => Self::KingOfTheHill,
             Self::Oddball => Self::CrazyKing,
             Self::TeamOddball => Self::Oddball,
+            Self::Firefight => Self::Firefight,
         }
     }
 
@@ -576,13 +607,14 @@ impl MpMode {
             Self::CrazyKing => Self::Oddball,
             Self::Oddball => Self::TeamOddball,
             Self::TeamOddball => Self::SlayerFfa,
+            Self::Firefight => Self::Firefight,
         }
     }
 
     /// Authentic Bungie Halo CE multiplayer gametype HUD icon (`ui\shell\bitmaps\game_type_grafix`).
     pub const fn hud_icon(self) -> crate::hud_pack::HudSpriteId {
         match self {
-            Self::TeamSlayer | Self::SlayerFfa => crate::hud_pack::HudSpriteId::MpIconSlayer,
+            Self::TeamSlayer | Self::SlayerFfa | Self::Firefight => crate::hud_pack::HudSpriteId::MpIconSlayer,
             Self::CaptureTheFlag => crate::hud_pack::HudSpriteId::MpIconCtf,
             Self::KingOfTheHill | Self::CrazyKing => crate::hud_pack::HudSpriteId::MpIconKoth,
             Self::Oddball | Self::TeamOddball => crate::hud_pack::HudSpriteId::MpIconOddball,
@@ -793,7 +825,11 @@ impl MpMatchConfig {
     }
 
     pub const fn is_firefight_mission(mission_id: u8) -> bool {
-        mission_id == FIREFIGHT_HALO_MISSION_ID
+        mission_id == FIREFIGHT_HALO_MISSION_ID || mission_id == FIREFIGHT_SPARK_MISSION_ID
+    }
+
+    pub fn is_networkable_mission(mission_id: u8) -> bool {
+        Self::is_mp_mission(mission_id) || Self::is_firefight_mission(mission_id)
     }
 
     pub fn is_campaign_mission(mission_id: u8) -> bool {

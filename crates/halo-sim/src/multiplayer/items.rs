@@ -64,7 +64,13 @@ impl Items {
     pub(super) fn read(bytes: &[u8], map: u8, variant: pack_format::campaign::MpVariant) -> Result<Self, DuelError> {
         let mut out = Self { len: 0, records: [Spawn::default(); MAP_ITEMS],
                              models: [u16::MAX; 8], recycle: 0 };
-        if bytes.is_empty() { return Ok(out); }
+        if bytes.is_empty() || pack_format::campaign::MpMatchConfig::is_firefight_mission(map) {
+            // Firefight uses its own fort supply racks refreshed every round (`refresh_firefight_fort_pickups`).
+            if let Some(hdr) = parse_prop_header(bytes) {
+                out.models[..4].copy_from_slice(&hdr.pickup_model_idx[..4]);
+            }
+            return Ok(out);
+        }
         let hdr = parse_prop_header(bytes).ok_or(DuelError::InvalidItems)?;
         out.models[..4].copy_from_slice(&hdr.pickup_model_idx[..4]);
         let rows = prop_placements(bytes, hdr);
@@ -208,6 +214,7 @@ pub(super) fn show(w: &mut World, view: PickupView, old_notice: u16) {
         flash_kind: view.kind, flash_ticks: view.ticks,
         flash_weapon_sub: if view.kind == 5 { view.subtype } else { 0 },
         flash_equip_sub: if view.kind == 5 { 0 } else { view.subtype },
+        flash_amount: 0,
     };
     if view.notice != old_notice && view.ticks > 0 { props::pickup_sound(&mut w.audio_queue, view.kind); }
 }
@@ -355,7 +362,7 @@ impl Items {
             }
             for &i in &order[..n] {
                 if distances[i][id] > 0.95*0.95 { continue; }
-                if let Some((kind, sub, ticks)) = props::take_supply(&w.gameplay, &mut w.bipeds[i], &mut w.pickups[id]) {
+                if let Some((kind, sub, ticks, _gained)) = props::take_supply(&w.gameplay, &mut w.bipeds[i], &mut w.pickups[id]) {
                     if !w.pickups[id].active { self.retire(w, id); }
                     notice(&mut humans[i], kind, sub, ticks);
                     break;

@@ -148,12 +148,43 @@ class TestHaloMetricsAgent(unittest.TestCase):
         self.assertEqual(lines, lines2)
         self.assertEqual(streams2, [])
 
+    def test_hdir_v2_firefight_and_image_version_parsing(self) -> None:
+        self.assertEqual(agent.parse_image_version("halo-server:beta-1.0.1"), "BETA 1.0.1")
+        self.assertEqual(agent.parse_image_version("halo-server:beta-1.1.0"), "BETA 1.1.0")
+        self.assertEqual(agent.parse_image_version("halo-server:v1.2.0"), "1.2.0")
+        self.assertIsNone(agent.parse_image_version("halo-server:latest"))
+
+        req_id = 0x2233445566778899
+        ping_v2 = agent.build_hdir_ping(req_id, v2=True)
+        self.assertEqual(len(ping_v2), 14 + 33)
+        self.assertEqual(ping_v2[:6], b"HDIR\x02\x06")
+
+        raw_name = b"COVENANT FIREFIGHT  "
+        flags = 1 | 2 | 4 | 8 | 0x80  # Firefight + playing + open
+        info_v2 = (
+            raw_name
+            + bytes([0x80 | 1, 17, 3, 4, flags, 1, 1, 1, 0])
+            + struct.pack(">I", 22)
+        )
+        pong_v2 = b"HDIR\x02\x07" + struct.pack(">Q", req_id) + info_v2
+        parsed = agent.decode_hdir_pong(pong_v2, req_id)
+        self.assertEqual(parsed["name"], "COVENANT FIREFIGHT")
+        self.assertEqual(parsed["region"], "us-east")
+        self.assertTrue(parsed["locked"])
+        self.assertEqual(parsed["map"], "ff_halo")
+        self.assertEqual(parsed["mode"], "firefight")
+        self.assertEqual(parsed["players"], 3)
+        self.assertEqual(parsed["capacity"], 4)
+        self.assertEqual(parsed["version"], "BETA 1.1.0")
+        self.assertEqual(parsed["proto"], "v2")
+        self.assertEqual(parsed["simulation"], 22)
+
     def test_dashboard_json_valid_and_metrics_match(self) -> None:
         dash_path = MONITORING_DIR / "grafana-dashboard.json"
         dash = json.loads(dash_path.read_text(encoding="utf-8"))
         self.assertEqual(dash["uid"], "halo-handheld-servers")
         var_names = [v["name"] for v in dash["templating"]["list"]]
-        self.assertEqual(var_names, ["region", "host"])
+        self.assertEqual(var_names, ["region", "host", "version"])
 
         known_metrics = {
             "halo_host_cpu_percent",
@@ -171,7 +202,14 @@ class TestHaloMetricsAgent(unittest.TestCase):
             "halo_lobby_playing",
             "halo_lobby_open",
             "halo_lobby_rtt_ms",
+            "halo_lobby_simulation",
             "halo_directory_up",
+            "halo_directory_v1_up",
+            "halo_directory_v2_up",
+            "halo_directory_v1_lobbies",
+            "halo_directory_v2_lobbies",
+            "halo_directory_registered_lobbies",
+            "halo_directory_rtt_ms",
             "halo_events_joins_total",
             "halo_events_matches_started_total",
             "halo_matches_started_total",

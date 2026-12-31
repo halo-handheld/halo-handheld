@@ -51,16 +51,33 @@ _DEBUG_MAP_ALIASES = {
     "bloodgulch": "bloodgulch",
     "hangemhigh": "hangemhigh",
     "chillout": "chillout",
+    "wizard": "wizard",
+    "damnation": "damnation",
+    "sidewinder": "sidewinder",
+    "firefighthalo": "ff_halo",
+    "ff_halo": "ff_halo",
+    "firefightspark": "ff_spark",
+    "ff_spark": "ff_spark",
 }
 _DEBUG_MODE_ALIASES = {
     "teamslayer": "team",
     "team": "team",
     "slayer": "ffa",
+    "slayerffa": "ffa",
     "ffa": "ffa",
+    "capturetheflag": "ctf",
+    "ctf": "ctf",
+    "kingofthehill": "koth",
+    "koth": "koth",
+    "crazyking": "crazyking",
+    "oddball": "oddball",
+    "teamoddball": "teamoddball",
+    "firefight": "firefight",
 }
 
-# HDIR v1 wire constants (matches crates/halo-net/src/directory.rs)
+# HDIR v1 & v2 wire constants (matches crates/halo-net/src/directory.rs)
 HDIR_MAGIC = b"HDIR\x01"
+HDIR_V2_MAGIC = b"HDIR\x02"
 HDIR_TAG_QUERY = 4
 HDIR_TAG_LIST = 5
 HDIR_TAG_PING = 6
@@ -69,6 +86,12 @@ HDIR_HEADER = 14
 HDIR_INFO = 29
 HDIR_ROW = 35
 HDIR_MAX_PACKET = HDIR_HEADER + 16 * HDIR_ROW
+HDIR_V2_INFO = 33
+HDIR_V2_ROW = 39
+HDIR_V2_MAX_PACKET = HDIR_HEADER + 16 * HDIR_V2_ROW
+
+_IMAGE_VER_RE = re.compile(r":(alpha|beta|release)-v?(\d+)\.(\d+)\.(\d+)\b", re.IGNORECASE)
+_IMAGE_REL_RE = re.compile(r":v?(\d+)\.(\d+)\.(\d+)\b", re.IGNORECASE)
 
 REGIONS = ["LAN", "US-EAST", "US-WEST", "US-CENT", "EU-WEST", "EU-EAST", "AP-EAST", "SA-EAST"]
 MAP_IDS = {
@@ -76,6 +99,11 @@ MAP_IDS = {
     11: "beavercreek",
     12: "hangemhigh",
     13: "chillout",
+    14: "wizard",
+    15: "damnation",
+    16: "sidewinder",
+    17: "ff_halo",
+    18: "ff_spark",
 }
 RELEASE_PHASES = {0: "ALPHA", 1: "BETA", 2: "RELEASE"}
 
@@ -142,25 +170,62 @@ def normalize_loki_url(url: str) -> str:
     return f"{u}/loki/api/v1/push"
 
 
-# ── HDIR v1 UDP Probes ──────────────────────────────────────────────────────
+# ── HDIR v1 / v2 UDP Probes ─────────────────────────────────────────────────
+
+def parse_image_version(image: str) -> str | None:
+    """Extract a readable game version label (e.g. 'BETA 1.0.1', 'BETA 1.1.0') from a Docker image tag."""
+    s = (image or "").strip()
+    if m := _IMAGE_VER_RE.search(s):
+        phase, maj, mino, pat = m.group(1).upper(), m.group(2), m.group(3), m.group(4)
+        return f"{maj}.{mino}.{pat}" if phase == "RELEASE" else f"{phase} {maj}.{mino}.{pat}"
+    if m := _IMAGE_REL_RE.search(s):
+        return f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+    return None
+
 
 def parse_hdir_info(info: bytes) -> dict[str, Any]:
-    """Decode the 29-byte HDIR v1 Info struct."""
-    if len(info) != HDIR_INFO:
+    """Decode either a 29-byte HDIR v1 or 33-byte HDIR v2 Info struct."""
+    if len(info) == HDIR_INFO:
+        name_len, proto = 16, "v1"
+    elif len(info) == HDIR_V2_INFO:
+        name_len, proto = 20, "v2"
+    else:
         raise ValueError(f"invalid HDIR Info length: {len(info)}")
-    name = info[0:16].decode("ascii", errors="replace").strip()
-    region_idx = info[16]
-    map_id = info[17]
-    players = info[18]
-    capacity = info[19]
-    flags = info[20]
-    phase_id, major, minor, patch = info[21], info[22], info[23], info[24]
-    simulation = struct.unpack(">I", info[25:29])[0]
+
+    name = info[0:name_len].decode("ascii", errors="replace").strip()
+    region_byte = info[name_len]
+    locked = bool(region_byte & 0x80)
+    region_idx = region_byte & 0x7F
+    map_id = info[name_len + 1]
+    players = info[name_len + 2]
+    capacity = info[name_len + 3]
+    flags = info[name_len + 4]
+    phase_id, major, minor, patch = (
+        info[name_len + 5],
+        info[name_len + 6],
+        info[name_len + 7],
+        info[name_len + 8],
+    )
+    simulation = struct.unpack(">I", info[name_len + 9 : name_len + 13])[0]
 
     region = REGIONS[region_idx] if region_idx < len(REGIONS) else f"R{region_idx}"
     map_name = MAP_IDS.get(map_id, f"map_{map_id}")
     phase = RELEASE_PHASES.get(phase_id, f"P{phase_id}")
     ver = f"{major}.{minor}.{patch}" if phase == "RELEASE" else f"{phase} {major}.{minor}.{patch}"
+
+    team = bool(flags & 1)
+    objective = bool(flags & 8)
+    hi_bit = bool(flags & 0x80)
+    mode = {
+        (False, False, False): "ffa",
+        (True, False, False): "team",
+        (True, True, False): "ctf",
+        (False, True, False): "koth",
+        (False, True, True): "crazyking",
+        (False, False, True): "oddball",
+        (True, False, True): "teamoddball",
+        (True, True, True): "firefight",
+    }.get((team, objective, hi_bit), "team" if team else "ffa")
 
     return {
         "name": name,
@@ -168,25 +233,39 @@ def parse_hdir_info(info: bytes) -> dict[str, Any]:
         "map": map_name,
         "players": players,
         "capacity": capacity,
-        "team": bool(flags & 1),
-        "mode": "team" if (flags & 1) else "ffa",
+        "team": team,
+        "mode": mode,
         "playing": bool(flags & 2),
         "open": bool(flags & 4),
+        "locked": locked,
         "version": ver,
+        "min_version": ver,
         "simulation": simulation,
+        "proto": proto,
     }
 
 
-def build_hdir_ping(req_id: int) -> bytes:
-    return HDIR_MAGIC + bytes([HDIR_TAG_PING]) + struct.pack(">Q", req_id) + bytes(HDIR_INFO)
+def build_hdir_ping(req_id: int, v2: bool = False) -> bytes:
+    magic = HDIR_V2_MAGIC if v2 else HDIR_MAGIC
+    info_len = HDIR_V2_INFO if v2 else HDIR_INFO
+    return magic + bytes([HDIR_TAG_PING]) + struct.pack(">Q", req_id) + bytes(info_len)
 
 
-def build_hdir_query(req_id: int) -> bytes:
-    return HDIR_MAGIC + bytes([HDIR_TAG_QUERY]) + struct.pack(">Q", req_id) + bytes(HDIR_MAX_PACKET - HDIR_HEADER)
+def build_hdir_query(req_id: int, v2: bool = False) -> bytes:
+    magic = HDIR_V2_MAGIC if v2 else HDIR_MAGIC
+    max_pkt = HDIR_V2_MAX_PACKET if v2 else HDIR_MAX_PACKET
+    return magic + bytes([HDIR_TAG_QUERY]) + struct.pack(">Q", req_id) + bytes(max_pkt - HDIR_HEADER)
 
 
 def decode_hdir_pong(data: bytes, expected_id: int) -> dict[str, Any]:
-    if len(data) != HDIR_HEADER + HDIR_INFO or data[:5] != HDIR_MAGIC or data[5] != HDIR_TAG_PONG:
+    if len(data) < HDIR_HEADER or data[5] != HDIR_TAG_PONG:
+        raise ValueError(f"unexpected HDIR Pong ({len(data)} bytes)")
+    magic = data[:5]
+    if magic == HDIR_MAGIC and len(data) == HDIR_HEADER + HDIR_INFO:
+        pass
+    elif magic == HDIR_V2_MAGIC and len(data) == HDIR_HEADER + HDIR_V2_INFO:
+        pass
+    else:
         raise ValueError(f"unexpected HDIR Pong ({len(data)} bytes)")
     reply_id = struct.unpack(">Q", data[6:HDIR_HEADER])[0]
     if reply_id != expected_id:
@@ -195,41 +274,68 @@ def decode_hdir_pong(data: bytes, expected_id: int) -> dict[str, Any]:
 
 
 def decode_hdir_list(data: bytes, expected_id: int) -> list[dict[str, Any]]:
-    if len(data) < HDIR_HEADER or data[:5] != HDIR_MAGIC or data[5] != HDIR_TAG_LIST:
+    if len(data) < HDIR_HEADER or data[5] != HDIR_TAG_LIST:
         raise ValueError(f"unexpected HDIR List ({len(data)} bytes)")
+    magic = data[:5]
+    if magic == HDIR_MAGIC:
+        row_len = HDIR_ROW
+    elif magic == HDIR_V2_MAGIC:
+        row_len = HDIR_V2_ROW
+    else:
+        raise ValueError(f"unexpected HDIR List magic ({magic!r})")
     reply_id = struct.unpack(">Q", data[6:HDIR_HEADER])[0]
     if reply_id != expected_id:
         raise ValueError(f"mismatched HDIR List id: got {reply_id:#x}, want {expected_id:#x}")
     body = data[HDIR_HEADER:]
-    if len(body) % HDIR_ROW != 0:
+    if len(body) % row_len != 0:
         raise ValueError(f"malformed HDIR List body length: {len(body)}")
     rows: list[dict[str, Any]] = []
-    for i in range(0, len(body), HDIR_ROW):
-        row = body[i : i + HDIR_ROW]
+    for i in range(0, len(body), row_len):
+        row = body[i : i + row_len]
         ip = ".".join(str(b) for b in row[0:4])
         port = struct.unpack(">H", row[4:6])[0]
-        parsed = parse_hdir_info(row[6:HDIR_ROW])
+        parsed = parse_hdir_info(row[6:row_len])
         parsed["ip"] = ip
         parsed["port"] = port
         rows.append(parsed)
     return rows
 
 
-def probe_lobby_hdir(host: str, port: int, timeout: float = 2.0) -> tuple[dict[str, Any], float]:
-    req_id = int.from_bytes(os.urandom(8), "big")
-    req = build_hdir_ping(req_id)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(timeout)
-        t0 = time.monotonic()
-        sock.sendto(req, (host, port))
-        data, _ = sock.recvfrom(1500)
-        rtt_ms = (time.monotonic() - t0) * 1000.0
-    return decode_hdir_pong(data, req_id), rtt_ms
+def probe_lobby_hdir(
+    host: str,
+    port: int,
+    timeout: float = 2.0,
+    prefer_v1: bool = False,
+) -> tuple[dict[str, Any], float]:
+    """Probe a lobby over HDIR v2 and v1 (dual-stack), trying the expected version first."""
+    order = (False, True) if prefer_v1 else (True, False)
+    first_timeout = min(timeout, 0.5)
+    last_err: Exception | None = None
+    for idx, use_v2 in enumerate(order):
+        req_id = int.from_bytes(os.urandom(8), "big")
+        req = build_hdir_ping(req_id, v2=use_v2)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(first_timeout if idx == 0 else timeout)
+                t0 = time.monotonic()
+                sock.sendto(req, (host, port))
+                data, _ = sock.recvfrom(1500)
+                rtt_ms = (time.monotonic() - t0) * 1000.0
+            return decode_hdir_pong(data, req_id), rtt_ms
+        except Exception as exc:
+            last_err = exc
+    assert last_err is not None
+    raise last_err
 
 
-def probe_directory_hdir(host: str, port: int, timeout: float = 2.0) -> tuple[list[dict[str, Any]], float]:
+def probe_directory_hdir(
+    host: str,
+    port: int,
+    timeout: float = 2.0,
+    v2: bool = False,
+) -> tuple[list[dict[str, Any]], float]:
     req_id = int.from_bytes(os.urandom(8), "big")
-    req = build_hdir_query(req_id)
+    req = build_hdir_query(req_id, v2=v2)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(timeout)
         t0 = time.monotonic()
@@ -525,17 +631,93 @@ def collect_docker_metrics(base_tags: dict[str, str], timestamp_ns: int) -> tupl
     return lines, lobby_containers
 
 
-# ── Lobby & Directory HDIR Probes ───────────────────────────────────────────
+# ── Lobby & Directory HDIR Probes (Dynamic Docker Auto-Discovery + Dual-Stack) ──
+
+def _cli_flag(args: list[str], flag: str) -> str | None:
+    for idx, tok in enumerate(args):
+        if tok == flag and idx + 1 < len(args):
+            return args[idx + 1]
+    return None
+
+
+def discover_docker_lobbies(
+    lobby_containers: list[str],
+    default_region: str,
+) -> list[dict[str, Any]]:
+    """Auto-discover active halo-* lobby configs & Docker image versions directly from Docker.
+
+    Prevents stale config.json drift whenever lobbies are added, moved, upgraded, or retired.
+    """
+    if not lobby_containers:
+        return []
+    try:
+        ins = subprocess.run(
+            ["docker", "inspect", *lobby_containers],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if ins.returncode != 0 or not ins.stdout.strip():
+            return []
+        objs = json.loads(ins.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return []
+
+    discovered: list[dict[str, Any]] = []
+    for obj in objs:
+        cname = str(obj.get("Name", "")).lstrip("/")
+        if not cname or cname == "halo-directory":
+            continue
+        cfg_obj = obj.get("Config") or {}
+        args = [str(a) for a in (cfg_obj.get("Cmd") or [])]
+        bind = _cli_flag(args, "--bind")
+        if not bind or ":" not in bind:
+            continue
+        host_part, port_str = bind.rsplit(":", 1)
+        try:
+            port = int(port_str)
+        except ValueError:
+            continue
+        probe_host = "127.0.0.1" if host_part in ("0.0.0.0", "") else host_part
+        image = str(cfg_obj.get("Image", ""))
+        build_ver = parse_image_version(image)
+        req_ver = _cli_flag(args, "--require-version")
+        try:
+            max_players = int(_cli_flag(args, "--max-players") or 8)
+        except ValueError:
+            max_players = 8
+        discovered.append(
+            {
+                "name": cname,
+                "title": _cli_flag(args, "--name") or cname,
+                "region": (_cli_flag(args, "--region") or default_region).lower(),
+                "probe_host": probe_host,
+                "port": port,
+                "map": (_cli_flag(args, "--map") or "unknown").lower(),
+                "mode": (_cli_flag(args, "--mode") or "ffa").lower(),
+                "max_players": max_players,
+                "image": image,
+                "build_version": build_ver,
+                "require_version": req_ver,
+                "prefer_v1": bool(build_ver and ("1.0." in build_ver or build_ver.startswith("ALPHA"))),
+            }
+        )
+    discovered.sort(key=lambda x: (x["region"], x["port"], x["name"]))
+    return discovered
+
 
 def collect_hdir_metrics(
     cfg: dict[str, Any],
     base_tags: dict[str, str],
     timestamp_ns: int,
+    discovered_lobbies: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     lines: list[str] = []
     timeout = float(cfg.get("udp_timeout_secs", 2.0))
+    lobbies = discovered_lobbies if discovered_lobbies else cfg.get("lobbies", [])
 
-    for lobby in cfg.get("lobbies", []):
+    for lobby in lobbies:
         target_host = lobby.get("probe_host", "127.0.0.1")
         port = int(lobby["port"])
         lname = lobby["name"]
@@ -543,6 +725,8 @@ def collect_hdir_metrics(
         fallback_title = lobby.get("title", lname)
         fallback_map = lobby.get("map", "unknown")
         fallback_mode = lobby.get("mode", "ffa")
+        build_ver = lobby.get("build_version")
+        prefer_v1 = bool(lobby.get("prefer_v1", False))
 
         tags = {
             "host": base_tags["host"],
@@ -551,11 +735,14 @@ def collect_hdir_metrics(
             "port": str(port),
         }
         try:
-            info, rtt_ms = probe_lobby_hdir(target_host, port, timeout=timeout)
+            info, rtt_ms = probe_lobby_hdir(target_host, port, timeout=timeout, prefer_v1=prefer_v1)
             tags["title"] = info["name"] or fallback_title
             tags["map"] = info["map"]
             tags["mode"] = info["mode"]
-            tags["version"] = info["version"]
+            # Prefer exact Docker build version (e.g. BETA 1.0.1 vs BETA 1.1.0); keep wire min_version & proto too!
+            tags["version"] = build_ver or info["version"]
+            tags["min_version"] = info["min_version"]
+            tags["proto"] = info["proto"]
             fields: dict[str, int | float] = {
                 "up": 1,
                 "players": int(info["players"]),
@@ -569,6 +756,9 @@ def collect_hdir_metrics(
             tags["title"] = fallback_title
             tags["map"] = fallback_map
             tags["mode"] = fallback_mode
+            if build_ver:
+                tags["version"] = build_ver
+            tags["proto"] = "v1" if prefer_v1 else "v2"
             fields = {
                 "up": 0,
                 "players": 0,
@@ -583,20 +773,52 @@ def collect_hdir_metrics(
         dhost = dir_cfg.get("probe_host", "127.0.0.1")
         dport = int(dir_cfg.get("port", 27450))
         dtags = {**base_tags, "port": str(dport)}
+        v1_rows: list[dict[str, Any]] = []
+        v2_rows: list[dict[str, Any]] = []
+        v1_up = 0
+        v2_up = 0
+        rtts: list[float] = []
         try:
-            rows, rtt_ms = probe_directory_hdir(dhost, dport, timeout=timeout)
-            total_players = sum(int(r["players"]) for r in rows)
+            v2_rows, rtt2 = probe_directory_hdir(dhost, dport, timeout=timeout, v2=True)
+            v2_up = 1
+            rtts.append(rtt2)
+        except Exception:
+            pass
+        try:
+            v1_rows, rtt1 = probe_directory_hdir(dhost, dport, timeout=timeout, v2=False)
+            v1_up = 1
+            rtts.append(rtt1)
+        except Exception:
+            pass
+        if v1_up or v2_up:
+            v2_keys = {(r["ip"], r["port"]) for r in v2_rows}
+            v1_native = [r for r in v1_rows if (r["ip"], r["port"]) not in v2_keys]
+            all_unique = v2_rows + v1_native
+            v1_players = sum(int(r["players"]) for r in v1_native)
+            v2_players = sum(int(r["players"]) for r in v2_rows)
             dfields: dict[str, int | float] = {
                 "up": 1,
-                "registered_lobbies": len(rows),
-                "total_players": total_players,
-                "rtt_ms": rtt_ms,
+                "v1_up": v1_up,
+                "v2_up": v2_up,
+                "registered_lobbies": len(all_unique),
+                "v1_lobbies": len(v1_native),
+                "v2_lobbies": len(v2_rows),
+                "total_players": v1_players + v2_players,
+                "v1_players": v1_players,
+                "v2_players": v2_players,
+                "rtt_ms": min(rtts),
             }
-        except Exception:
+        else:
             dfields = {
                 "up": 0,
+                "v1_up": 0,
+                "v2_up": 0,
                 "registered_lobbies": 0,
+                "v1_lobbies": 0,
+                "v2_lobbies": 0,
                 "total_players": 0,
+                "v1_players": 0,
+                "v2_players": 0,
             }
         lines.append(format_line("halo_directory", dtags, dfields, timestamp_ns))
 
@@ -639,23 +861,31 @@ def collect_log_events_and_loki(
     state: dict[str, Any],
     timestamp_ns: int,
     ship_loki: bool,
+    discovered_lobbies: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Scan `docker logs` once per lobby to update persistent region join/match counters
     and optionally build Grafana Loki log push streams.
 
-    Counters stay low-cardinality (`host`, `region`, `lobby`, and `map` for matches).
+    Counters stay low-cardinality (`host`, `region`, `lobby`, `version`, and `map` for matches).
     Individual player names/client IDs remain exclusively in Loki logs.
     """
     filter_mode = cfg.get("loki_filter_mode", "stats")
     cursors: dict[str, str] = state.setdefault("log_cursors", {})
     lobby_counters: dict[str, dict[str, int]] = state.setdefault("lobby_counters", {})
     map_counters: dict[str, dict[str, int]] = state.setdefault("map_counters", {})
+    lobby_versions: dict[str, str] = state.setdefault("lobby_versions", {})
 
-    # Map container name -> configured region (fallback to host region)
+    # Map container name -> configured/discovered region & build version
+    lobby_list = discovered_lobbies if discovered_lobbies else cfg.get("lobbies", [])
     region_by_lobby = {
         str(lob.get("name", "")): str(lob.get("region", base_tags["region"])).lower()
-        for lob in cfg.get("lobbies", [])
+        for lob in lobby_list
     }
+    for lob in lobby_list:
+        lname = str(lob.get("name", ""))
+        bver = lob.get("build_version")
+        if lname and bver:
+            lobby_versions[lname] = str(bver)
 
     now_utc = dt.datetime.now(dt.timezone.utc)
     now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -766,6 +996,8 @@ def collect_log_events_and_loki(
     for cname, lc in sorted(lobby_counters.items()):
         lregion = region_by_lobby.get(cname, base_tags["region"])
         tags = {"host": base_tags["host"], "region": lregion, "lobby": cname}
+        if cname in lobby_versions:
+            tags["version"] = lobby_versions[cname]
         metric_lines.append(format_line("halo_events", tags, lc, timestamp_ns))
 
     for mk, mc in sorted(map_counters.items()):
@@ -781,6 +1013,8 @@ def collect_log_events_and_loki(
             "map": mname,
             "mode": mmode,
         }
+        if cname in lobby_versions:
+            tags["version"] = lobby_versions[cname]
         metric_lines.append(format_line("halo_matches", tags, mc, timestamp_ns))
 
     return metric_lines, streams
@@ -846,6 +1080,7 @@ def save_state(path: Path | None, state: dict[str, Any]) -> None:
             "log_cursor_ns": state.get("log_cursor_ns", {}),
             "lobby_counters": state.get("lobby_counters", {}),
             "map_counters": state.get("map_counters", {}),
+            "lobby_versions": state.get("lobby_versions", {}),
         }
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(persisted), encoding="utf-8")
@@ -872,7 +1107,8 @@ def run_once(cfg: dict[str, Any], prev_state: dict[str, Any], dry_run: bool, war
     lines.extend(collect_host_metrics(base_tags, prev_state, now_mono, timestamp_ns))
     docker_lines, lobby_containers = collect_docker_metrics(base_tags, timestamp_ns)
     lines.extend(docker_lines)
-    lines.extend(collect_hdir_metrics(cfg, base_tags, timestamp_ns))
+    discovered_lobbies = discover_docker_lobbies(lobby_containers, base_tags["region"])
+    lines.extend(collect_hdir_metrics(cfg, base_tags, timestamp_ns, discovered_lobbies=discovered_lobbies))
 
     loki_url = normalize_loki_url(cfg.get("loki_url", ""))
     loki_user = str(cfg.get("loki_user", "")).strip()
@@ -880,7 +1116,13 @@ def run_once(cfg: dict[str, Any], prev_state: dict[str, Any], dry_run: bool, war
     ship_loki = bool(loki_url and loki_user and (token or dry_run))
 
     event_lines, loki_streams = collect_log_events_and_loki(
-        cfg, base_tags, lobby_containers, prev_state, timestamp_ns, ship_loki=ship_loki
+        cfg,
+        base_tags,
+        lobby_containers,
+        prev_state,
+        timestamp_ns,
+        ship_loki=ship_loki,
+        discovered_lobbies=discovered_lobbies,
     )
     lines.extend(event_lines)
 

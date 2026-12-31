@@ -54,18 +54,19 @@ A Firefight arena must contain **ZERO campaign elements**. Verify every item bel
 
 ---
 
-## 3. Map Boundaries & Real PSP-3000 Hardware Barrier Rules
-
-Never rely on "assumed cliffs" without probing actual collision geometry!
+## 3. Map Boundaries & Immersion-First Containment Rules
 
 1. **Probe Every Meter of All 4 Perimeter Edges:**
-   - Before placing visual barriers, probe the cooked `bsp0.hpak` collision height along ALL 4 edges (`X_MIN`, `X_MAX`, `Y_MIN`, `Y_MAX`) in 2–4 wu steps. Any walkable floor gap (`z < cliff_height`) MUST have a visible containment barrier — **zero invisible walls!**
-2. **Hard Physical Clamping (`enforce_firefight_bounds`):**
-   - Apply an **inner capsule clearance (`PAD = 0.45 wu`)** inside the visual barrier coordinates (`x ∈ [X_MIN+0.45, X_MAX-0.45]`, `y ∈ [Y_MIN+0.45, Y_MAX-0.45]`) so player cameras and biped meshes can NEVER poke through the translucent energy walls.
-   - Zero outward velocity when touching a wall, trigger `boundary_warn_ticks = 45` (`"CONTAINMENT BARRIER - RETURN TO FORT"`), and include a **Z safety guard** (floor rescue to fort spawn if below valley floor; ceiling clamp if trying to climb over cliffs).
-3. **Real PSP-3000 GE Hardware Guard-Band Subdivision (`draw_firefight_barriers_3d`):**
-   - **CRITICAL PSP HARDWARE RULE:** Never draw a long barrier wall (20–55 wu) as a single 2-triangle quad! When a player walks within 1–2 wu of a long unsubdivided quad, its endpoints project outside the PSP GE's 4096×4096 screen guard-band and the entire wall disappears right in front of the player!
-   - Always subdivide each barrier wall horizontally into **`~4–5 wu` segments** (`SEGS_PER_WALL`), render from `sceGuGetMemory`, and strictly restore GU state afterward (`sceGuDepthMask(0)`, `Disable(Blend)`, `Enable(CullFace)`, `Enable(Texture2D)`, `Enable(Fog)` — `real-hw-gotchas.md §1c`).
+   - Probe the cooked `bsp0.hpak` collision height along ALL 4 edges (`X_MIN`, `X_MAX`, `Y_MIN`, `Y_MAX`) in 2–4 wu steps so the containment box tightly frames the playable bowl and matches the widened visual terrain skirt.
+2. **Hard Physical Clamping (`enforce_firefight_bounds`) — NO Visible Barrier Walls:**
+   - **Immersion Rule:** Do **NOT** render visible glowing barrier walls in 3D (keeps the Halo valley visually authentic and uncluttered!).
+   - Enforce an inner capsule clearance (`PAD = 0.45 wu`) on all 4 sides (`x ∈ [X_MIN+0.45, X_MAX-0.45]`, `y ∈ [Y_MIN+0.45, Y_MAX-0.45]`), zero outward velocity when touching the edge, show the HUD warning **`"CONTAINMENT ZONE - RETURN TO FORT"`** (`boundary_warn_ticks = 45`), and enforce a **Z safety guard** (floor rescue + ceiling clamp).
+3. **Full Covenant Audio Parity (`SoundId` + `sounds.hbnk`):**
+   - Always verify ALL Covenant vocalizations & arrival SFX are cooked with non-zero ADPCM amplitude in `sounds.hbnk`:
+     - **Elites:** `EliteAlert` (*"Wort, wort, wort!"*), `EliteBerserk`, `EliteGrenade`, `EliteMelee`, `ElitePain`, `EliteDeath`
+     - **Grunts:** `GruntAlert`, `GruntGrenade`, `GruntFlee`, `GruntPain`, `GruntDeath`
+     - **Jackals:** `JackalAlert`, `JackalPain`, `JackalDeath`
+     - **Dropship & Weapons:** `CovenantDropship` (`covydrop`), `PlasmaRifleFire`, `PlasmaRifleHit`, `PlasmaPistolFire`, `NeedlerFire`, `NeedlerSupercombine`, `ShieldPopExt`.
 
 ---
 

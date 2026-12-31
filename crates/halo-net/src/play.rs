@@ -17,6 +17,7 @@ pub mod pickups;
 pub mod projectiles;
 pub mod vehicles;
 pub mod objective;
+pub mod firefight;
 use projectiles::{ArenaProjectiles, Projectiles};
 use pickups::{PickupView, Pickups};
 use vehicles::ArenaVehicles;
@@ -868,6 +869,9 @@ impl Packet {
                 offset += projectiles.write(&mut data[offset..])?;
                 offset += vehicles.write(&mut data[offset..])?;
                 offset += objective.write(&mut data[offset..])?;
+                if offset + 16 > data.len() {
+                    return None;
+                }
                 (8, offset + effects.write(&mut data[offset..]))
             }
             Body::ArenaResultAck { player_count, winner, kills, deaths } => {

@@ -226,9 +226,9 @@ def roll_changelog(display: str, tag: str, sim: int, breaking: bool) -> str:
     compat_note = "breaking wire/sim cut" if breaking else "wire-compatible"
     fresh_unreleased = (
         "## [Unreleased]\n\n"
-        "### Bug fixes:\n\n"
         "### New features:\n\n"
         "### Improvements:\n\n"
+        "### Bug fixes:\n\n"
         "---\n\n"
         f"## [{display}] — {today}\n"
         f"*Tag: `{tag}` | `SIMULATION_REVISION = {sim}` ({compat_note})*\n\n"

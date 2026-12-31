@@ -691,7 +691,7 @@ impl Arena {
             }
             roster.count += 1;
         }
-        let other_ready = roster.count >= 2 && others_ready;
+        let other_ready = (roster.count >= 2 || self.rules.mode.is_firefight()) && others_ready;
         (roster, first_other.unwrap_or(self.manifest.profile), other_ready)
     }
 
@@ -1204,6 +1204,8 @@ impl Arena {
                         Map::Wizard => "WIZARD",
                         Map::Damnation => "DAMNATION",
                         Map::Sidewinder => "SIDEWINDER",
+                        Map::FirefightHalo => "HALO",
+                        Map::FirefightSpark => "343 SPARK",
                     };
                     let text = format!("{occupied}/{} {map_str}", self.max_players);
                     let mut label = [0u8; 16];
@@ -1637,11 +1639,12 @@ impl Arena {
             }
             let bots_needed = self.desired_seed_bots(joined_count);
             let effective_count = joined_count + bots_needed;
-            if self.warmup_enabled && self.seed_bots == 0 && warmup_req_count >= 1 && self.vote.is_none() {
+            let min_start = if self.rules.mode.is_firefight() { 1 } else { 2 };
+            if self.warmup_enabled && !self.rules.mode.is_firefight() && self.seed_bots == 0 && warmup_req_count >= 1 && self.vote.is_none() {
                 // Opt-in Warmup Arena: only load once a player explicitly presses READY -> WARMUP.
                 launch_now = true;
                 warmup_launch = true;
-            } else if joined_count >= 1 && effective_count >= 2 && !any_connecting && self.lobby_teams_balanced() {
+            } else if joined_count >= 1 && effective_count >= min_start && !any_connecting && self.lobby_teams_balanced() {
                 if all_ready && ready_count == joined_count && self.vote.is_none() {
                     if self.countdown_ms == 0 {
                         launch_now = true;
@@ -1960,7 +1963,7 @@ impl Arena {
                 active[count] = Some(slot);
                 count += 1;
             }
-            let min_humans = if self.seed_bots > 0 { 1 } else { 2 };
+            let min_humans = if self.rules.mode.is_firefight() || self.seed_bots > 0 { 1 } else { 2 };
             if count >= min_humans && all_ready {
                 let mut ok = true;
                 for slot in active[..count].iter().copied().flatten() {
@@ -1997,7 +2000,7 @@ impl Arena {
         }
 
         let count = self.loading_count;
-        let min_load = if self.loading_warmup || self.seed_bots > 0 { 1 } else { 2 };
+        let min_load = if self.rules.mode.is_firefight() || self.loading_warmup || self.seed_bots > 0 { 1 } else { 2 };
         if count < min_load {
             self.reset();
             return None;
@@ -2191,6 +2194,8 @@ fn run() -> Result<(), String> {
         .map(|s| s.trim().as_bytes().to_vec())
         .filter(|s| !s.is_empty());
     let mut name = String::from("SLAYER01");
+    let mut name_set = false;
+    let mut max_players_set = false;
     let mut region = String::from("LAN");
     let mut cfg = ServerConfig {
         advertiser: None,
@@ -2253,7 +2258,7 @@ fn run() -> Result<(), String> {
             }
             "--banlist" => cfg.banlist = Some(v.into()),
             "--password" => password_flag = Some(v),
-            "--name" => name = v,
+            "--name" => { name = v; name_set = true; }
             "--region" => region = v,
             "--bind" => cfg.bind = v,
             "--packs" => cfg.packs = v.into(),
@@ -2261,7 +2266,11 @@ fn run() -> Result<(), String> {
                 cfg.rules.map = Map::ALL
                     .into_iter()
                     .find(|m| mission_by_id(*m as u8).code == v)
-                    .ok_or("Unknown map")?
+                    .ok_or("Unknown map")?;
+                if cfg.rules.map.is_firefight() {
+                    cfg.rules.mode = MpMode::Firefight;
+                    cfg.rules.score_limit = 0;
+                }
             }
             "--rotation" => {
                 cfg.rotation.clear();
@@ -2283,6 +2292,7 @@ fn run() -> Result<(), String> {
             "--limit" => cfg.rules.score_limit = v.parse().map_err(|_| "Invalid score")?,
             "--max-players" => {
                 cfg.max_players = v.parse().map_err(|_| "Invalid max-players")?;
+                max_players_set = true;
                 if !(2..=MAX_PLAYERS).contains(&cfg.max_players) {
                     return Err(format!("--max-players must be between 2 and {MAX_PLAYERS}"));
                 }
@@ -2296,8 +2306,12 @@ fn run() -> Result<(), String> {
                     "crazy" | "crazyking" | "crazy-king" | "ckoth" => MpMode::CrazyKing,
                     "oddball" | "ball" => MpMode::Oddball,
                     "team-oddball" | "teamoddball" | "tball" => MpMode::TeamOddball,
-                    _ => return Err("Mode must be ffa, team, ctf, koth, crazy, oddball, or team-oddball".into()),
+                    "firefight" | "ff" | "coop" => MpMode::Firefight,
+                    _ => return Err("Mode must be ffa, team, ctf, koth, crazy, oddball, team-oddball, or firefight".into()),
                 };
+                if cfg.rules.mode.is_firefight() && !cfg.rules.map.is_firefight() {
+                    cfg.rules.map = Map::FirefightHalo;
+                }
                 if !cfg.rules.mode.valid_score_limit(cfg.rules.score_limit) {
                     cfg.rules.score_limit = cfg.rules.mode.default_score_limit();
                 }
@@ -2318,8 +2332,30 @@ fn run() -> Result<(), String> {
             _ => return Err(format!("Unknown option {k}")),
         }
     }
+    if cfg.rules.mode.is_firefight() {
+        if !cfg.rules.map.is_firefight() {
+            cfg.rules.map = Map::FirefightHalo;
+        }
+        cfg.rules.score_limit = 0;
+        cfg.rules.friendly_fire = false;
+        cfg.warmup = false;
+        cfg.seed_bots = 0;
+        cfg.bot_backfill = false;
+        if !name_set {
+            name = String::from(if cfg.rules.map == Map::FirefightSpark {
+                "FLOOD FIREFIGHT"
+            } else {
+                "COVENANT FIREFIGHT"
+            });
+        }
+        if !max_players_set {
+            cfg.max_players = halo_net::play::firefight::FF_MAX_PLAYERS;
+        } else {
+            cfg.max_players = cfg.max_players.clamp(2, halo_net::play::firefight::FF_MAX_PLAYERS);
+        }
+    }
     if !cfg.rules.valid() {
-        return Err("Score limit must be 15, 25 or 50".into());
+        return Err("Score limit must be valid for selected mode".into());
     }
     cfg.password = resolve_password(password_flag, std::env::var("HALO_SERVER_PASSWORD").ok())?;
     // `--no-discovery` only disables public `--master` registration. The advertiser
@@ -2520,6 +2556,8 @@ fn serve(cfg: ServerConfig) -> Result<(), String> {
                     Map::Wizard => "WIZARD",
                     Map::Damnation => "DAMNATION",
                     Map::Sidewinder => "SIDEWINDER",
+                    Map::FirefightHalo => "HALO",
+                    Map::FirefightSpark => "343 GUILTY SPARK",
                 };
                 arena.broadcast_system_chat(&format!("NEXT MAP: {map_label}"));
                 println!("Map vote winner -> {winner:?}");
@@ -2847,7 +2885,7 @@ mod tests {
             advertiser: None,
             socket,
             manifest: Manifest {
-                maps: Maps::new(123, 0, 0, 0, 0, 0, 0),
+                maps: Maps::new(123, 0, 0, 0, 0, 0, 0, 0, 0),
                 simulation: SIMULATION_REVISION,
                 capabilities: Capabilities::ARENA,
                 profile: PlayerProfile::DEFAULT,
@@ -4279,6 +4317,18 @@ mod tests {
         }
 
         #[test]
+        fn firefight_solo_ready_loads_without_seed_bots() {
+            let mut s = seeded_arena(4, 0, MpMode::Firefight);
+            s.manifest.maps = Maps::new(123, 0, 0, 0, 0, 0, 0, 456, 789);
+            s.rules.map = Map::FirefightHalo;
+            s.rules.score_limit = 0;
+            join_human(&mut s, 201, 34201, "HOST", true);
+            s.poll(100, None);
+            assert!(s.loading && !s.loading_warmup);
+            assert_eq!(s.loading_count, 1);
+        }
+
+        #[test]
         fn solo_ready_launches_six_seat_seeded_match_and_jip_swaps_one_for_one() {
             let mut s = seeded_arena(8, DEFAULT_SEED_BOTS, MpMode::TeamSlayer);
             let (slot0, sess0) = join_human(&mut s, 201, 34201, "CHIEF", true);
@@ -4428,6 +4478,332 @@ mod tests {
             s.disconnect(0, Some(&mut g));
             assert!(!g.can_continue(), "last human leaving aborts seeded round cleanly");
             assert_eq!(s.occupied_count(), 0);
+        }
+
+        #[test]
+        fn covenant_firefight_4p_coop_server_jip_and_difficulty_scaling() {
+            let dir = PathBuf::from("/Users/alexchung/.config/ppsspp/PSP/GAME/HALO/packs/ff_halo");
+            let (Ok(bsp), Ok(shared), Ok(props)) = (
+                std::fs::read(dir.join("bsp0.hpak")),
+                std::fs::read(dir.join("shared.hpak")),
+                std::fs::read(dir.join("props.hpak")),
+            ) else {
+                return;
+            };
+            let (bsp_base, _) = slayer::split(Map::FirefightHalo as u8, &bsp).expect("ff_halo SLYR tail");
+            let bsp_hdr = pack_format::validate_bsp(bsp_base).expect("ff_halo bsp hdr");
+            let nav = pack_format::pack_pathfinding(bsp_base, bsp_hdr)
+                .map(|(_, n, _)| n)
+                .unwrap_or(&[]);
+            let mut check = slayer::MapCheck::new(Map::FirefightHalo as u8, &bsp, &shared, &props)
+                .expect("ff_halo MapCheck");
+            let digest = loop {
+                if let Some(d) = check.step() { break d; }
+            };
+            let rules = Rules {
+                map: Map::FirefightHalo,
+                mode: MpMode::Firefight,
+                variant: pack_format::campaign::MpVariant::Classic,
+                score_limit: 0,
+                bots: Bots::Off,
+                friendly_fire: false,
+            };
+            assert!(rules.valid());
+
+            // 1. Solo human starts COVENANT FIREFIGHT immediately (max_players = 4, active_mask = 0b0001)
+            let mut world = World::new([0.0; 3], 0.0);
+            let duel = Duel::from_map_arena(&mut world, rules, 2, 0, 0, &bsp, &props)
+                .expect("Duel::from_map_arena for ff_halo");
+            let mut tickets = [None; MAX_PLAYERS];
+            tickets[0] = Some(LoadTicket {
+                session: 1, attempt: 1, revision: 1, round: 1, seat: Seat::Host, rules, digest,
+            });
+            let mut g = Round::new_seeded(duel, nav, 4, 1, 0, 0, 0, false, tickets, 9001);
+            assert_eq!(g.human_count(), 1);
+            assert!(g.can_continue(), "Solo human can play COVENANT FIREFIGHT immediately");
+
+            // 2. Echo countdown beacons & step into live Wave 1 Spirit Dropship deployment!
+            let mut now_ms = 1_000u32;
+            let mut got_ff_snap = false;
+            for _ in 0..240 {
+                if let crate::round::Step::Send(pkts) = g.step(now_ms) {
+                    if let Some(pkt) = pkts[0] {
+                        match pkt.body {
+                            halo_net::play::Body::ArenaCountdown { .. } => {
+                                let mut buf = [0u8; halo_net::play::MAX_BYTES];
+                                let ack = halo_net::play::Packet {
+                                    start: pkt.start,
+                                    tick: pkt.tick,
+                                    body: halo_net::play::Body::Ack,
+                                }
+                                .encode(tickets[0].unwrap(), &mut buf)
+                                .unwrap();
+                                g.receive(0, ack, now_ms + 8);
+                            }
+                            halo_net::play::Body::ArenaSnapshot {
+                                objective: halo_net::play::objective::ObjectiveState::Firefight(ff),
+                                ..
+                            } => {
+                                // Keep seat 0 alive with periodic empty input
+                                let mut buf = [0u8; halo_net::play::MAX_BYTES];
+                                let inp = halo_net::play::Packet {
+                                    start: pkt.start,
+                                    tick: pkt.tick.wrapping_add(1),
+                                    body: halo_net::play::Body::Input {
+                                        count: 1,
+                                        samples: [halo_net::play::Movement::default(); 3],
+                                    },
+                                }
+                                .encode(tickets[0].unwrap(), &mut buf)
+                                .unwrap();
+                                g.receive(0, inp, now_ms + 8);
+                                if ff.enemy_count > 0 {
+                                    got_ff_snap = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                now_ms += 34;
+                if got_ff_snap && g.accepts_jip() {
+                    break;
+                }
+            }
+            assert!(g.accepts_jip(), "Live COVENANT FIREFIGHT opens for JIP after countdown");
+            assert!(got_ff_snap, "Live server must stream Covenant enemies in ArenaSnapshot");
+            assert_eq!(g.duel.world().difficulty, pack_format::campaign::Difficulty::Normal);
+
+            // 3. Players 2, 3, 4 JIP mid-match -> live difficulty dynamically scales up to Legendary!
+            for idx in 1..4usize {
+                let prof = PlayerProfile::from_bytes(format!("SPARTAN{idx}").as_bytes(), idx as u8);
+                let t = LoadTicket {
+                    session: (idx + 1) as u32,
+                    attempt: 1,
+                    revision: 1,
+                    round: 1,
+                    seat: Seat::Host,
+                    rules,
+                    digest,
+                };
+                let seat = g.join_in_progress(t, prof, now_ms).expect("JIP into seats 1..3");
+                tickets[seat] = Some(t);
+                // Step 2 ticks so step_firefight updates difficulty dynamically
+                for _ in 0..2 {
+                    let _ = g.step(now_ms);
+                    now_ms += 34;
+                }
+            }
+            assert_eq!(g.human_count(), 4);
+            assert!(!g.accepts_jip(), "Full 4/4 COVENANT FIREFIGHT rejects 5th player");
+            assert_eq!(
+                g.duel.world().difficulty,
+                pack_format::campaign::Difficulty::Legendary,
+                "4 active players must dynamically scale Covenant AI difficulty to Legendary!"
+            );
+
+            // 4. Credit kills to seats 0 & 2, verify ArenaSnapshot encodes & decodes all 4 scores cleanly!
+            let cov_idx = (4..halo_sim::MAX_BIPEDS)
+                .find(|&i| g.duel.world().bipeds[i].active && g.duel.world().bipeds[i].team == halo_sim::ai::TEAM_COVENANT)
+                .expect("Active Covenant in slots 4..16");
+            g.duel.world_mut().on_firefight_enemy_killed(0, cov_idx, true);
+            g.duel.world_mut().on_firefight_enemy_killed(2, cov_idx, false);
+            assert!(g.duel.world().firefight.player_scores[0] > g.duel.world().firefight.player_scores[2]);
+
+            let snap = g
+                .duel
+                .arena_snapshot_body(0, None, [20; MAX_PLAYERS], halo_net::play::ArenaEvent::default())
+                .expect("4P Firefight ArenaSnapshot must build");
+            let mut wire = [0u8; halo_net::play::MAX_BYTES];
+            let guest_t = LoadTicket { seat: Seat::Guest, ..tickets[0].unwrap() };
+            let encoded = halo_net::play::Packet {
+                start: 9001,
+                tick: g.duel.world().tick_count,
+                body: snap,
+            }
+            .encode(guest_t, &mut wire)
+            .expect("4P live Firefight snapshot must fit 1344 B MTU");
+            let decoded = halo_net::play::Packet::decode(guest_t, encoded)
+                .expect("4P live Firefight snapshot must decode");
+            let halo_net::play::Body::ArenaSnapshot {
+                objective: halo_net::play::objective::ObjectiveState::Firefight(ff),
+                ..
+            } = decoded.body
+            else {
+                panic!("Expected ObjectiveState::Firefight");
+            };
+            assert_eq!(ff.player_scores[0], g.duel.world().firefight.player_scores[0]);
+            assert_eq!(ff.player_scores[2], g.duel.world().firefight.player_scores[2]);
+            assert!(ff.enemy_count > 0);
+            assert_eq!(g.duel.world().wall_crossings, 0, "Zero wall crossings in live 4P Firefight!");
+        }
+
+        #[test]
+        fn flood_firefight_4p_coop_server_jip_and_difficulty_scaling() {
+            let dir = PathBuf::from("/Users/alexchung/.config/ppsspp/PSP/GAME/HALO/packs/ff_spark");
+            let (Ok(bsp), Ok(shared), Ok(props)) = (
+                std::fs::read(dir.join("bsp0.hpak")),
+                std::fs::read(dir.join("shared.hpak")),
+                std::fs::read(dir.join("props.hpak")),
+            ) else {
+                return;
+            };
+            let (bsp_base, _) = slayer::split(Map::FirefightSpark as u8, &bsp).expect("ff_spark SLYR tail");
+            let bsp_hdr = pack_format::validate_bsp(bsp_base).expect("ff_spark bsp hdr");
+            let nav = pack_format::pack_pathfinding(bsp_base, bsp_hdr)
+                .map(|(_, n, _)| n)
+                .unwrap_or(&[]);
+            let mut check = slayer::MapCheck::new(Map::FirefightSpark as u8, &bsp, &shared, &props)
+                .expect("ff_spark MapCheck");
+            let digest = loop {
+                if let Some(d) = check.step() { break d; }
+            };
+            let rules = Rules {
+                map: Map::FirefightSpark,
+                mode: MpMode::Firefight,
+                variant: pack_format::campaign::MpVariant::Classic,
+                score_limit: 0,
+                bots: Bots::Off,
+                friendly_fire: false,
+            };
+            assert!(rules.valid());
+
+            // 1. Solo human starts FLOOD FIREFIGHT immediately (max_players = 4)
+            let mut world = World::new([0.0; 3], 0.0);
+            let duel = Duel::from_map_arena(&mut world, rules, 2, 0, 0, &bsp, &props)
+                .expect("Duel::from_map_arena for ff_spark");
+            let mut tickets = [None; MAX_PLAYERS];
+            tickets[0] = Some(LoadTicket {
+                session: 1, attempt: 1, revision: 1, round: 1, seat: Seat::Host, rules, digest,
+            });
+            let mut g = Round::new_seeded(duel, nav, 4, 1, 0, 0, 0, false, tickets, 9002);
+            assert_eq!(g.human_count(), 1);
+            assert!(g.can_continue(), "Solo human can play FLOOD FIREFIGHT immediately");
+
+            // 2. Echo countdown beacons & step into live Flood Wave 1 ambush!
+            let mut now_ms = 1_000u32;
+            let mut got_ff_snap = false;
+            for _ in 0..240 {
+                if let crate::round::Step::Send(pkts) = g.step(now_ms) {
+                    if let Some(pkt) = pkts[0] {
+                        match pkt.body {
+                            halo_net::play::Body::ArenaCountdown { .. } => {
+                                let mut buf = [0u8; halo_net::play::MAX_BYTES];
+                                let ack = halo_net::play::Packet {
+                                    start: pkt.start,
+                                    tick: pkt.tick,
+                                    body: halo_net::play::Body::Ack,
+                                }
+                                .encode(tickets[0].unwrap(), &mut buf)
+                                .unwrap();
+                                g.receive(0, ack, now_ms + 8);
+                            }
+                            halo_net::play::Body::ArenaSnapshot {
+                                objective: halo_net::play::objective::ObjectiveState::Firefight(ff),
+                                ..
+                            } => {
+                                let mut buf = [0u8; halo_net::play::MAX_BYTES];
+                                let inp = halo_net::play::Packet {
+                                    start: pkt.start,
+                                    tick: pkt.tick.wrapping_add(1),
+                                    body: halo_net::play::Body::Input {
+                                        count: 1,
+                                        samples: [halo_net::play::Movement::default(); 3],
+                                    },
+                                }
+                                .encode(tickets[0].unwrap(), &mut buf)
+                                .unwrap();
+                                g.receive(0, inp, now_ms + 8);
+                                if ff.enemy_count > 0 {
+                                    got_ff_snap = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                now_ms += 34;
+                if got_ff_snap && g.accepts_jip() {
+                    break;
+                }
+            }
+            assert!(g.accepts_jip(), "Live FLOOD FIREFIGHT opens for JIP after countdown");
+            assert!(got_ff_snap, "Live server must stream Flood enemies in ArenaSnapshot");
+            assert_eq!(g.duel.world().difficulty, pack_format::campaign::Difficulty::Normal);
+
+            // 3. Players 2, 3, 4 JIP mid-match -> live difficulty dynamically scales up to Legendary!
+            for idx in 1..4usize {
+                let prof = PlayerProfile::from_bytes(format!("SPARTAN{idx}").as_bytes(), idx as u8);
+                let t = LoadTicket {
+                    session: (idx + 1) as u32,
+                    attempt: 1,
+                    revision: 1,
+                    round: 1,
+                    seat: Seat::Host,
+                    rules,
+                    digest,
+                };
+                let seat = g.join_in_progress(t, prof, now_ms).expect("JIP into seats 1..3");
+                tickets[seat] = Some(t);
+                for _ in 0..2 {
+                    let _ = g.step(now_ms);
+                    now_ms += 34;
+                }
+            }
+            assert_eq!(g.human_count(), 4);
+            assert!(!g.accepts_jip(), "Full 4/4 FLOOD FIREFIGHT rejects 5th player");
+            assert_eq!(
+                g.duel.world().difficulty,
+                pack_format::campaign::Difficulty::Legendary,
+                "4 active players must dynamically scale Flood AI difficulty to Legendary!"
+            );
+
+            // 4. Credit kills to seats 0 & 2, verify ArenaSnapshot encodes, decodes, & applies on a guest!
+            let flood_idx = (4..halo_sim::MAX_BIPEDS)
+                .find(|&i| g.duel.world().bipeds[i].active && g.duel.world().bipeds[i].team == halo_sim::ai::TEAM_FLOOD)
+                .expect("Active Flood in slots 4..16");
+            g.duel.world_mut().on_firefight_enemy_killed(0, flood_idx, true);
+            g.duel.world_mut().on_firefight_enemy_killed(2, flood_idx, false);
+            assert!(g.duel.world().firefight.player_scores[0] > g.duel.world().firefight.player_scores[2]);
+
+            let snap = g
+                .duel
+                .arena_snapshot_body(0, None, [20; MAX_PLAYERS], halo_net::play::ArenaEvent::default())
+                .expect("4P Flood Firefight ArenaSnapshot must build");
+            let mut wire = [0u8; halo_net::play::MAX_BYTES];
+            let guest_t = LoadTicket { seat: Seat::Guest, ..tickets[0].unwrap() };
+            let encoded = halo_net::play::Packet {
+                start: 9002,
+                tick: g.duel.world().tick_count,
+                body: snap,
+            }
+            .encode(guest_t, &mut wire)
+            .expect("4P live Flood Firefight snapshot must fit 1344 B MTU");
+            let decoded = halo_net::play::Packet::decode(guest_t, encoded)
+                .expect("4P live Flood Firefight snapshot must decode");
+            let halo_net::play::Body::ArenaSnapshot {
+                objective: halo_net::play::objective::ObjectiveState::Firefight(ff),
+                ..
+            } = decoded.body
+            else {
+                panic!("Expected ObjectiveState::Firefight");
+            };
+            assert_eq!(ff.player_scores[0], g.duel.world().firefight.player_scores[0]);
+            assert_eq!(ff.player_scores[2], g.duel.world().firefight.player_scores[2]);
+            assert!(ff.enemy_count > 0);
+
+            // Verify guest-side reconstruction populates Flood bipeds (TEAM_FLOOD, model_id 20..=23)
+            let mut guest_world = World::new([0.0; 3], 0.0);
+            guest_world.script_vm.mission_id = pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID;
+            guest_world.apply_wire_firefight(&ff, true);
+            let guest_flood_count = (4..halo_sim::MAX_BIPEDS)
+                .filter(|&i| {
+                    let b = &guest_world.bipeds[i];
+                    b.active && b.team == halo_sim::ai::TEAM_FLOOD && (20..=23).contains(&b.model_id)
+                })
+                .count();
+            assert_eq!(guest_flood_count, ff.enemy_count as usize);
+            assert_eq!(g.duel.world().wall_crossings, 0, "Zero wall crossings in live 4P Flood Firefight!");
         }
     }
 }

@@ -72,7 +72,7 @@ impl<'a> MapCheck<'a> {
 
     pub fn new(mission: u8, bsp: &'a [u8], shared: &'a [u8], props: &'a [u8]) -> Option<Self> {
         let files = [bsp, shared, props];
-        if !MpMatchConfig::is_mp_mission(mission)
+        if !MpMatchConfig::is_networkable_mission(mission)
             || files.iter().any(|bytes| bytes.is_empty() || bytes.len() > u32::MAX as usize) {
             return None;
         }
@@ -150,7 +150,7 @@ pub fn verify_tail(
 ) -> Result<Table<'_>, Error> {
     if tail.len() != TAIL_BYTES || tail[..4] != MAGIC { return Err(Error::Missing); }
     if tail[4] != VERSION { return Err(Error::Version); }
-    if !MpMatchConfig::is_mp_mission(mission) || tail[5] != mission || tail[6] != 0 {
+    if !MpMatchConfig::is_networkable_mission(mission) || tail[5] != mission || tail[6] != 0 {
         return Err(Error::WrongMap);
     }
     if base_bytes == 0 || base_bytes != u32::from_le_bytes(tail[8..12].try_into().unwrap()) as usize {
@@ -177,7 +177,7 @@ pub fn split(mission: u8, pack: &[u8]) -> Result<(&[u8], Table<'_>), Error> {
 }
 
 pub fn encode(mission: u8, base: &[u8], rows: &[SlayerStart]) -> Result<[u8; TAIL_BYTES], Error> {
-    if !MpMatchConfig::is_mp_mission(mission) { return Err(Error::WrongMap); }
+    if !MpMatchConfig::is_networkable_mission(mission) { return Err(Error::WrongMap); }
     if !(2..=MAX_STARTS).contains(&rows.len()) { return Err(Error::Count); }
     let size = u32::try_from(base.len()).map_err(|_| Error::Length)?;
     if size == 0 { return Err(Error::Length); }

@@ -11,8 +11,8 @@ ssh_port: 22
 # Leave empty [] to allow TCP 22 in UFW and enforce source IP filtering in Linode Cloud Firewall.
 ssh_allowed_cidrs: []
 
-# Dedicated server UDP firewall range (covers up to 4 lobbies: 27400-27403)
-halo_udp_port_range: "27400:27403"
+# Dedicated server UDP firewall range (covers up to 6 lobbies: 27400-27405)
+halo_udp_port_range: "27400:27405"
 
 # UDP Server Discovery Directory (HDIR v1 on udp/27450)
 halo_directory_enabled: true
@@ -36,7 +36,7 @@ grafana_loki_filter_mode: "stats"
 # ── Host Paths & Build Strategy ──────────────────────────────────────────────
 halo_dir: /opt/halo
 halo_packs_dir: /opt/halo/packs
-halo_server_image: "halo-server:beta-1.0.1"
+halo_server_image: "halo-server:beta-1.1.0"
 
 # `remote`: streams clean `git archive HEAD` (~2 MB, zero game assets) and builds on the VPS
 #           (requires NO Docker on your Mac!).
@@ -49,21 +49,22 @@ local_packs_dir: "{{ lookup('env', 'HOME') }}/.config/ppsspp/PSP/GAME/HALO/packs
 
 # ── Data-Driven Lobby Definitions ────────────────────────────────────────────
 # Flip `enabled: true` on any lobby to spin it up (and run `ansible-playbook deploy.yml`).
-# `title` must be 1-16 printable ASCII chars (shown in the PSP Server Browser).
+# `title` must be 1-20 printable ASCII chars (shown in the PSP Server Browser).
 halo_lobbies:
   - name: halo-beavercreek
-    title: "CTF 3V3"
+    title: "CTF 4V4"
     region: "us-east"
     enabled: true
     port: 27400
     map: beavercreek
-    rotation: "beavercreek,bloodgulch,hangemhigh,chillout,wizard,damnation"
+    rotation: "beavercreek,bloodgulch,sidewinder,hangemhigh,chillout,wizard,damnation"
     mode: ctf
-    max_players: 6
+    max_players: 8
     score_limit: 3
     countdown_secs: 5
-    bot_backfill: false
-    require_version: "BETA:1.0.0"
+    bot_backfill: true
+    seed_bots: 4
+    require_version: "BETA:1.1.0"
 
   - name: halo-bloodgulch
     title: "TEAM SLAYER 4V4"
@@ -71,38 +72,68 @@ halo_lobbies:
     enabled: false
     port: 27401
     map: bloodgulch
-    rotation: "bloodgulch,hangemhigh,beavercreek,chillout,wizard,damnation"
+    rotation: "bloodgulch,sidewinder,hangemhigh,beavercreek,chillout,wizard,damnation"
     mode: team
     max_players: 8
     score_limit: 25
     countdown_secs: 5
-    bot_backfill: false
-    require_version: "BETA:1.0.0"
+    bot_backfill: true
+    seed_bots: 4
+    require_version: "BETA:1.1.0"
 
   - name: halo-damnation
     title: "FFA SLAYER"
     region: "us-east"
-    enabled: true
+    enabled: false
     port: 27402
     map: damnation
-    rotation: "damnation,hangemhigh,beavercreek,bloodgulch,chillout,wizard"
+    rotation: "damnation,hangemhigh,beavercreek,bloodgulch,chillout,wizard,sidewinder"
     mode: ffa
     max_players: 6
     score_limit: 15
     countdown_secs: 5
     bot_backfill: false
-    require_version: "BETA:1.0.0"
+    require_version: "BETA:1.1.0"
 
   - name: halo-chillout
-    title: "TEAM SLAYER 3V3"
+    title: "TEAM SLAYER 4V4"
     region: "us-east"
     enabled: true
     port: 27403
     map: chillout
-    rotation: "chillout,beavercreek,bloodgulch,hangemhigh,wizard,damnation"
+    rotation: "chillout,sidewinder,beavercreek,bloodgulch,hangemhigh,wizard,damnation"
     mode: team
-    max_players: 6
+    max_players: 8
     score_limit: 25
     countdown_secs: 5
+    bot_backfill: true
+    seed_bots: 4
+    require_version: "BETA:1.1.0"
+
+  - name: halo-firefight
+    title: "COVENANT FIREFIGHT"
+    region: "us-east"
+    enabled: true
+    port: 27404
+    map: ff_halo
+    rotation: "ff_halo"
+    mode: firefight
+    max_players: 4
+    score_limit: 0
+    countdown_secs: 5
     bot_backfill: false
-    require_version: "BETA:1.0.0"
+    require_version: "BETA:1.1.0"
+
+  - name: halo-firefight-flood
+    title: "FLOOD FIREFIGHT"
+    region: "us-east"
+    enabled: true
+    port: 27405
+    map: ff_spark
+    rotation: "ff_spark"
+    mode: firefight
+    max_players: 4
+    score_limit: 0
+    countdown_secs: 5
+    bot_backfill: false
+    require_version: "BETA:1.1.0"

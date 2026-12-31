@@ -154,7 +154,7 @@ fn mp08a_preflight_rejects_stale_truncated_or_swapped_starts_per_map() {
         assert_eq!(packs.maps[Map::BattleCreek].unwrap_err().reason, Failure::Starts(expected), "{fault}");
         assert_eq!(
             packs.manifest().available(),
-            Map::BloodGulch.mask() | Map::HangEmHigh.mask() | Map::ChillOut.mask() | Map::Wizard.mask() | Map::Damnation.mask() | Map::Sidewinder.mask()
+            Map::BloodGulch.mask() | Map::HangEmHigh.mask() | Map::ChillOut.mask() | Map::Wizard.mask() | Map::Damnation.mask() | Map::Sidewinder.mask() | Map::FirefightHalo.mask() | Map::FirefightSpark.mask()
         );
     }
 }

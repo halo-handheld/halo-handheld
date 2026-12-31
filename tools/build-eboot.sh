@@ -25,6 +25,8 @@ done
 
 CARGO_ARGS=()
 if [[ "$PROFILE" == "release" ]]; then
+  # Keep the PSP binary below the PRX cap and within MIPS branch range.
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}"
   CARGO_ARGS+=(--release)
 fi
 

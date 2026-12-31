@@ -633,25 +633,25 @@ pub fn eval_dyn_light_abgr(pos: [f32; 3], lights: &[DynLight]) -> u32 {
             continue;
         }
         let att = 1.0 - psp_math::sqrtf_approx(d2) / l.radius;
-        let w = att * att;
+        let w = att * (0.45 + 0.55 * att);
         r += l.color[0] * w;
         g += l.color[1] * w;
         b += l.color[2] * w;
     }
-    if r < 0.04 && g < 0.04 && b < 0.04 {
+    if r < 0.03 && g < 0.03 && b < 0.03 {
         return 0;
     }
-    let ri = (r.min(0.85) * 255.0) as u32;
-    let gi = (g.min(0.85) * 255.0) as u32;
-    let bi = (b.min(0.85) * 255.0) as u32;
+    let ri = (r.min(0.98) * 255.0) as u32;
+    let gi = (g.min(0.98) * 255.0) as u32;
+    let bi = (b.min(0.98) * 255.0) as u32;
     (bi << 16) | (gi << 8) | ri
 }
 
 #[inline]
 fn add_abgr_clamped(a: u32, b: u32) -> u32 {
-    let r = ((a & 0xFF) + (b & 0xFF)).min(220);
-    let g = (((a >> 8) & 0xFF) + ((b >> 8) & 0xFF)).min(220);
-    let bl = (((a >> 16) & 0xFF) + ((b >> 16) & 0xFF)).min(220);
+    let r = ((a & 0xFF) + (b & 0xFF)).min(248);
+    let g = (((a >> 8) & 0xFF) + ((b >> 8) & 0xFF)).min(248);
+    let bl = (((a >> 16) & 0xFF) + ((b >> 16) & 0xFF)).min(248);
     (bl << 16) | (g << 8) | r
 }
 

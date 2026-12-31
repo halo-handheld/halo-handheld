@@ -306,10 +306,10 @@ fn make_ts_mat(center: [f32; 3], scale: [f32; 3]) -> sys::ScePspFMatrix4 {
 fn shared_vram_cap_for_mission(mission_id: u8) -> usize {
     if pack_format::campaign::MpMatchConfig::is_mp_mission(mission_id) {
         352 * 1024 // MP live shared (with 256px Spartan/Warthog/Ghost!) -> leaves 624 KB for MP BSP (100% in VRAM!)
-    } else if mission_id == 0 {
-        576 * 1024 // a10 live shared -> leaves 400 KB for a10 BSP + indoor detail maps!
+    } else if mission_id == 0 || mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+        576 * 1024 // a10 / ff_spark live shared (574 KB Flood tex!) -> leaves 440 KB for BSP (435 KB = 100% in VRAM!)
     } else {
-        480 * 1024 // a30/b30: mipmapped 256px hero Covenant + vehicles -> leaves 496 KB for BSP + detail maps!
+        480 * 1024 // a30/b30/ff_halo: mipmapped 256px hero Covenant + vehicles -> leaves 496 KB for BSP + detail maps!
     }
 }
 
@@ -1225,9 +1225,11 @@ unsafe fn psp_main_inner() {
     let prefer_bc = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && file_exists_z(b"map_beavercreek.flag\0");
     let prefer_bg = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && file_exists_z(b"map_bloodgulch.flag\0");
     let prefer_b30 = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && file_exists_z(b"map_b30.flag\0");
+    let test_firefight_spark_flag = file_exists_z(b"test_firefight_spark.flag\0");
     let test_firefight_flag = file_exists_z(b"test_firefight.flag\0");
-    let prefer_ff = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && test_firefight_flag;
-    let prefer_a30 = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && !prefer_ff && file_exists_z(b"map_a30.flag\0");
+    let prefer_ff_spark = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && test_firefight_spark_flag;
+    let prefer_ff = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && !prefer_ff_spark && test_firefight_flag;
+    let prefer_a30 = !prefer_sw && !prefer_dm && !prefer_wz && !prefer_co && !prefer_hh && !prefer_bc && !prefer_bg && !prefer_b30 && !prefer_ff_spark && !prefer_ff && file_exists_z(b"map_a30.flag\0");
     let pack_loaded = if prefer_sw {
         try_load_file(
             &[
@@ -1308,6 +1310,16 @@ unsafe fn psp_main_inner() {
         )
         .filter(|&(n, _)| pack_format::validate_bsp(&boot_mem.section_slot_a.as_slice()[..n]).is_ok())
         .map(|(n, ci)| (n, if ci == 0 { 3 } else { 0 }))
+    } else if prefer_ff_spark {
+        try_load_file(
+            &[
+                b"packs/ff_spark/bsp0.hpak\0",
+                b"packs/a10/bsp0.hpak\0",
+            ],
+            boot_mem.section_slot_a.as_mut_slice(),
+        )
+        .filter(|&(n, _)| pack_format::validate_bsp(&boot_mem.section_slot_a.as_slice()[..n]).is_ok())
+        .map(|(n, ci)| (n, if ci == 0 { pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID as usize } else { 0 }))
     } else if prefer_ff {
         try_load_file(
             &[
@@ -1352,6 +1364,7 @@ unsafe fn psp_main_inner() {
         Some((n, 15)) => (Some(n), "DM"),
         Some((n, 16)) => (Some(n), "SW"),
         Some((n, 17)) => (Some(n), "FF"),
+        Some((n, 18)) => (Some(n), "FFS"),
         Some((n, _)) => (Some(n), "B30"),
         None => (None, "NONE"),
     };
@@ -1385,7 +1398,9 @@ unsafe fn psp_main_inner() {
     if let Ok(buf_ptr) = boot_mem.mission_arena.alloc(shared_pack_cap) {
         shared_buf_ptr = buf_ptr;
         let slice = core::slice::from_raw_parts_mut(buf_ptr, shared_pack_cap);
-        let sh_paths: &[&[u8]] = if map_tag == "FF" {
+        let sh_paths: &[&[u8]] = if map_tag == "FFS" {
+            &[b"packs/ff_spark/shared.hpak\0"]
+        } else if map_tag == "FF" {
             &[b"packs/ff_halo/shared.hpak\0"]
         } else if map_tag == "SW" {
             &[b"packs/sidewinder/shared.hpak\0", b"packs/a10/shared.hpak\0"]
@@ -1533,7 +1548,9 @@ unsafe fn psp_main_inner() {
     // Optional video burst flag (`record_video.flag` triggers 36-frame 15 fps capture to perf/vid_NNN.ppm)
     let record_video = paths::app_file_exists("record_video.flag");
     let voice_stress = paths::app_file_exists("voice_stress.flag");
-    let mut active_mission_id: u8 = if map_tag == "FF" {
+    let mut active_mission_id: u8 = if map_tag == "FFS" {
+        pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID
+    } else if map_tag == "FF" {
         pack_format::campaign::FIREFIGHT_HALO_MISSION_ID
     } else if map_tag == "SW" {
         pack_format::campaign::SIDEWINDER_MISSION_ID
@@ -1618,7 +1635,7 @@ unsafe fn psp_main_inner() {
     let mut a30_lz_walked = false;
     let installed_mask = discover_installed_missions();
     let has_chk = file_exists_z(b"checkpoint-v2.bin\0");
-    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || test_firefight_flag || prefer_a30 || prefer_bg || prefer_bc || prefer_hh || prefer_co || prefer_wz || prefer_dm || prefer_sw;
+    let automated_run = input_file_len > 0 || voice_stress || record_video || test_bsp_flag || test_cutscene_flag || test_firefight_flag || test_firefight_spark_flag || prefer_a30 || prefer_bg || prefer_bc || prefer_hh || prefer_co || prefer_wz || prefer_dm || prefer_sw;
     if pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id) && input_file_len == 0 {
         world.seed_mp_rng(mp_match_entropy(active_mission_id as u32));
     }
@@ -1664,6 +1681,16 @@ unsafe fn psp_main_inner() {
         let (sy, cy) = sim_sin_cos(world.player().yaw);
         world.mp_objective.ball.pos = [p0[0] + cy * 3.5, p0[1] + sy * 3.5, p0[2]];
         world.mp_objective.ball.base_pos = world.mp_objective.ball.pos;
+    } else if test_firefight_spark_flag && active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+        let init_col = pack_len.and_then(|plen| {
+            let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
+            let hdr = parse_header(bytes)?;
+            let (ch, cells, tris) = pack_collision(bytes, hdr)?;
+            Some(CollisionWorld::from_pack(ch, cells, tris))
+        });
+        script_loader::clear_scripts();
+        world.hs_vm.loaded = false;
+        world.init_c10_firefight(pack_format::campaign::Difficulty::Normal, init_col);
     } else if test_firefight_flag && active_mission_id == pack_format::campaign::FIREFIGHT_HALO_MISSION_ID {
         let init_col = pack_len.and_then(|plen| {
             let bytes = &boot_mem.section_slot_a.as_slice()[..plen];
@@ -1672,6 +1699,7 @@ unsafe fn psp_main_inner() {
             Some(CollisionWorld::from_pack(ch, cells, tris))
         });
         script_loader::clear_scripts();
+        world.hs_vm.loaded = false;
         world.init_a30_firefight(pack_format::campaign::Difficulty::Normal, init_col);
     }
     #[cfg(feature = "trailer-cam")]
@@ -2000,7 +2028,7 @@ unsafe fn psp_main_inner() {
         let select_down = (pad_tick.buttons & halo_sim::controls::btn::SELECT) != 0;
         let use_is_select = controls_cfg.table.bindings[halo_sim::controls::Action::Use as usize].primary
             == halo_sim::controls::btn::SELECT;
-        let (near_veh_now, in_veh_now, pickup_prompt_active, in_any_cutscene) = {
+        let (near_veh_now, in_veh_now, pickup_prompt_active, in_any_cutscene, online_ff) = {
             let w_ro: &World = duel_session.playing_world().unwrap_or(&*world_ptr);
             let pi_sel = w_ro.player_index;
             (
@@ -2012,20 +2040,32 @@ unsafe fn psp_main_inner() {
                         || w_ro.hs_vm.camera_control
                         || w_ro.hs_vm.letterbox
                         || w_ro.script_vm.cutscene.active),
+                w_ro.firefight.coop_online && w_ro.firefight.active,
             )
         };
         if !select_down {
             select_wait_release = false;
             select_hold_ticks = 0;
-        } else if near_veh_now || (use_is_select && (pickup_prompt_active || in_veh_now)) {
+        } else if !online_ff && (near_veh_now || (use_is_select && (pickup_prompt_active || in_veh_now))) {
             // Holding Select next to a Warthog/Ghost (or pickup / exiting vehicle) must NEVER pop up the leaderboard!
             select_wait_release = true;
             select_hold_ticks = 0;
         } else if !menu.is_open()
-            && pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id)
+            && (pack_format::campaign::MpMatchConfig::is_mp_mission(active_mission_id)
+                || online_ff)
             && !select_wait_release
         {
             select_hold_ticks = select_hold_ticks.saturating_add(1);
+            if online_ff
+                && active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID
+                && select_hold_ticks == 18
+            {
+                // Holding SELECT long enough to view the Co-op Leaderboard undoes the tick-9 flashlight toggle
+                // so checking scores never leaves you in the dark!
+                if let mp_session::DuelSession::Playing { duel, .. } = &mut duel_session {
+                    duel.toggle_local_flashlight(false);
+                }
+            }
         } else {
             select_hold_ticks = 0;
         }
@@ -2434,6 +2474,8 @@ unsafe fn psp_main_inner() {
                         halo_net::lobby::Map::Wizard => 2560 * 1024,
                         halo_net::lobby::Map::Damnation => 3200 * 1024,
                         halo_net::lobby::Map::Sidewinder => 4096 * 1024,
+                        halo_net::lobby::Map::FirefightHalo => 2560 * 1024,
+                        halo_net::lobby::Map::FirefightSpark => 2560 * 1024,
                     };
                     let prop_slab_opt = prop_renderer::ensure_duel_prop_slab(prop_need);
                     if let (true, Some(prop_slab)) = (drained && !shared_buf_ptr.is_null(), prop_slab_opt) {
@@ -2586,6 +2628,9 @@ unsafe fn psp_main_inner() {
                                 duel.set_visors([dp[0].visor_color, dp[1].visor_color]);
                             }
                             hud::set_mp_profiles(menu.profile, duel_profiles);
+                        }
+                        if ticket.rules.map == halo_net::lobby::Map::FirefightSpark {
+                            duel.set_local_flashlight(true);
                         }
                         duel_session = mp_session::DuelSession::Playing {
                             duel,
@@ -3074,16 +3119,18 @@ unsafe fn psp_main_inner() {
             if world_ff.firefight.active && world_ff.firefight.game_over {
                 if (pad_tick.buttons & halo_sim::controls::btn::CROSS) != 0 {
                     queued_firefight = true;
-                    queued_launch = Some(pack_format::campaign::FIREFIGHT_HALO_MISSION_ID);
+                    queued_launch = Some(menu.firefight_replay_mission_id());
                 } else if (pad_tick.buttons & halo_sim::controls::btn::CIRCLE) != 0 {
                     world_ff.firefight.active = false;
+                    audio::stop_all_streams();
                     menu.screen = MenuScreen::MainMenu;
                     menu.cursor = 3;
                 }
             }
         } else if menu.screen == MenuScreen::MainMenu && (*world_ptr).firefight.active {
-            // Clear Firefight active state cleanly whenever returning to Main Menu (e.g., via Pause -> END FIREFIGHT)
+            // Clear Firefight active state & close any Firefight music/ambience streams cleanly on return to Main Menu!
             (*world_ptr).firefight.active = false;
+            audio::stop_script_dialog();
         }
 
         // Stop consumers before overwriting any of the fixed mission slabs.
@@ -3195,7 +3242,7 @@ unsafe fn psp_main_inner() {
                 let prop_len = prop_renderer::loaded_prop_bytes().len();
                 if prop_len == 0 { break 'launch Some("INVALID PROPS.HPAK"); }
                 mark!("PROPS bytes={} machines={} pickups={}", prop_len, mach, picks);
-                let script_ok = if campaign && !start_firefight {
+                let script_ok = if campaign && !is_ff_launch {
                     script_loader::load_map_scripts(world, adir)
                 } else {
                     script_loader::clear_scripts();
@@ -3203,7 +3250,7 @@ unsafe fn psp_main_inner() {
                     false
                 };
                 mark!("SCRIPTS loaded={} bytes={}", script_ok, script_loader::loaded_script_bytes().len());
-                if campaign && !start_firefight && (!script_ok || !world.hs_vm.loaded) {
+                if campaign && !is_ff_launch && (!script_ok || !world.hs_vm.loaded) {
                     break 'launch Some("INVALID SCRIPTS.HPAK");
                 }
                 if restore_chk {
@@ -3216,7 +3263,11 @@ unsafe fn psp_main_inner() {
                 } else if is_ff_launch {
                     let ff_col = pack_collision(bytes, h)
                         .map(|(ch_c, cells_c, tris_c)| CollisionWorld::from_pack(ch_c, cells_c, tris_c));
-                    world.init_a30_firefight(menu.selected_difficulty, ff_col);
+                    if m.id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+                        world.init_c10_firefight(menu.selected_difficulty, ff_col);
+                    } else {
+                        world.init_a30_firefight(menu.selected_difficulty, ff_col);
+                    }
                     loaded_encounters = 0;
                 } else {
                     if !campaign {
@@ -3249,8 +3300,8 @@ unsafe fn psp_main_inner() {
                 tile_is_far = [false; 256];
                 active_mission_id = m.id;
                 menu.active_mission_id = m.id;
-                map_tag = match m.id { 0 => "A10", 1 => "A30", 3 => "B30", 10 => "BG", 11 => "BC", 12 => "HH", 13 => "CO", 14 => "WZ", 15 => "DM", 16 => "SW", 17 => "FF", _ => "MAP" };
-                local_mp_countdown_ticks = if !campaign && !is_ff_launch && !harness_mode { 90 } else { 0 };
+                map_tag = match m.id { 0 => "A10", 1 => "A30", 3 => "B30", 10 => "BG", 11 => "BC", 12 => "HH", 13 => "CO", 14 => "WZ", 15 => "DM", 16 => "SW", 17 => "FF", 18 => "FFS", _ => "MAP" };
+                local_mp_countdown_ticks = if !campaign && !harness_mode { 90 } else { 0 };
                 last_local_cd_sec = 0;
                 trace_step("LOAD_DONE");
                 mission_trace_frames = if TRACE_ENABLED { 3 } else { 0 };
@@ -3356,6 +3407,10 @@ unsafe fn psp_main_inner() {
         // - Damnation / Chill Out / Hang 'Em High: subtle deep violet-teal / purple-indigo depth fog
         let (sky_abgr, sky_mid_abgr, sky_zenith_abgr) = if frontend_3d {
             (0xFF12_0602, 0xFF12_0602, 0xFF12_0602)
+        } else if active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+            // Retail Xbox 343 Guilty Spark (`c10`): cool haunting indigo-slate twilight swamp mist
+            // (0 extra GPU passes — creates iconic Bungie dark tree & vine silhouettes against dusky purple-blue fog!)
+            (0xFF60_413E, 0xFF52_3430, 0xFF3A_221E)
         } else if is_outdoor {
             if active_mission_id == pack_format::campaign::SIDEWINDER_MISSION_ID {
                 (0xFFF0_DCC6, 0xFFD8_B494, 0xFFC0_885C)
@@ -3415,7 +3470,13 @@ unsafe fn psp_main_inner() {
             0.0
         };
         let in_space_cutscene = hs_cam_active && !is_outdoor && bsp_max_span > 160.0;
-        let clear_abgr = if !is_outdoor { 0xFF08_0402 } else { sky_abgr };
+        let clear_abgr = if active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+            sky_abgr
+        } else if !is_outdoor {
+            0xFF08_0402
+        } else {
+            sky_abgr
+        };
         sys::sceGuClearColor(clear_abgr);
         sys::sceGuClearDepth(0);
         sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT | ClearBuffer::FAST_CLEAR_BIT);
@@ -3432,6 +3493,7 @@ unsafe fn psp_main_inner() {
                 pack_format::campaign::DAMNATION_MISSION_ID
                     | pack_format::campaign::CHILL_OUT_MISSION_ID
                     | pack_format::campaign::HANG_EM_HIGH_MISSION_ID
+                    | pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID
             );
         let disable_cutscene_fog = (!is_outdoor && !indoor_depth_fog)
             || in_space_cutscene
@@ -3482,6 +3544,10 @@ unsafe fn psp_main_inner() {
                     (0.48f32, (map_far * 0.48) * zoom_mul, (map_far * 0.92) * zoom_mul, map_far * zoom_mul)
                 }
             }
+        } else if active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+            // Retail 343 Guilty Spark (`ff_spark`): performant PSP hardware twilight indigo fog (1.8 -> 22.5 wu)
+            // — dark mossy hills & giant tree trunks silhouette vividly against thick rolling swamp mist!
+            (0.36f32, 1.8f32 * zoom_mul, 22.5f32 * zoom_mul, 46.0f32 * zoom_mul)
         } else if active_mission_id == pack_format::campaign::DAMNATION_MISSION_ID {
             (0.32f32, 24.0f32 * zoom_mul, 90.0f32 * zoom_mul, 120.0f32 * zoom_mul)
         } else if active_mission_id == pack_format::campaign::CHILL_OUT_MISSION_ID {
@@ -4065,6 +4131,22 @@ unsafe fn psp_main_inner() {
                             Some((far_plane * 0.65).clamp(40.0, 180.0)),
                             &mut texture_changes,
                         );
+                    }
+                    if active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+                        // Dim the overcast `c10` skybox into brooding dark night-swamp mist matching `sky_abgr`!
+                        sys::sceGuDisable(GuState::Texture2D);
+                        sys::sceGuDisable(GuState::DepthTest);
+                        sys::sceGuDisable(GuState::CullFace);
+                        sys::sceGuDisable(GuState::Fog);
+                        sys::sceGuDepthMask(1);
+                        sys::sceGuEnable(GuState::Blend);
+                        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+                        // Blend the overcast `c10` skybox seamlessly into retail twilight indigo-slate swamp mist (`sky_abgr`)!
+                        font::draw_rect(0, 0, 480, 272, 0xB860_413E);
+                        sys::sceGuDisable(GuState::Blend);
+                        sys::sceGuDepthMask(0);
+                        sys::sceGuEnable(GuState::DepthTest);
+                        sys::sceGuEnable(GuState::CullFace);
                     }
                 }
                 if disable_cutscene_fog {
@@ -4897,18 +4979,19 @@ unsafe fn psp_main_inner() {
                 }
             }
 
-            // Tier 3: Collect up to 4 nearest dynamic point lights (muzzle flash, flashlight, explosions, plasma bolts)
+            // Tier 3: Collect up to 4 dynamic point lights (prioritizing combat impact: muzzle flash,
+            // explosions, plasma/needle/grenade projectiles, enemy fire, then subtle flashlight bounce!)
             let mut dyn_lights = [prop_renderer::DynLight { pos: [0.0; 3], radius: 0.0, color: [0.0; 3] }; 4];
             let mut dyn_light_cnt = 0usize;
             if player.fire_anim_ticks > 0 {
                 let wk = player.weapons[player.active_weapon as usize].kind;
                 let (col, rad) = match wk {
-                    WeaponKind::PlasmaRifle => ([0.16, 0.56, 0.78], 6.0),
-                    WeaponKind::PlasmaPistol => ([0.18, 0.72, 0.28], 6.0),
-                    WeaponKind::Needler => ([0.72, 0.24, 0.78], 5.5),
-                    WeaponKind::RocketLauncher => ([1.0, 0.52, 0.14], 8.5),
-                    WeaponKind::Shotgun => ([0.95, 0.62, 0.22], 7.0),
-                    _ => ([0.68, 0.44, 0.16], 5.5),
+                    WeaponKind::PlasmaRifle => ([0.22, 0.78, 1.00], 8.5),
+                    WeaponKind::PlasmaPistol => ([0.24, 0.96, 0.38], 8.0),
+                    WeaponKind::Needler => ([0.95, 0.30, 1.00], 7.5),
+                    WeaponKind::RocketLauncher => ([1.00, 0.58, 0.16], 12.0),
+                    WeaponKind::Shotgun => ([1.00, 0.72, 0.28], 10.5),
+                    _ => ([1.00, 0.68, 0.24], 8.5),
                 };
                 dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
                     pos: [cam_pos[0] + fwd[0] * 0.65, cam_pos[1] + fwd[1] * 0.65, cam_pos[2] + fwd[2] * 0.65],
@@ -4917,15 +5000,63 @@ unsafe fn psp_main_inner() {
                 };
                 dyn_light_cnt += 1;
             }
-            if player.flashlight && dyn_light_cnt < 4 {
-                dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
-                    pos: [cam_pos[0] + fwd[0] * 2.8, cam_pos[1] + fwd[1] * 2.8, cam_pos[2] + fwd[2] * 2.8],
-                    radius: 8.5,
-                    color: [0.42, 0.48, 0.54],
-                };
-                dyn_light_cnt += 1;
+            // Bright emissive explosions & fiery blast particles get top priority for dramatic flash!
+            for pt in &world.particles {
+                if dyn_light_cnt >= 4 { break; }
+                if pt.active && pt.size >= 0.15 {
+                    let a = (pt.color_abgr >> 24) & 0xFF;
+                    if a >= 0xE0 {
+                        let r = (pt.color_abgr & 0xFF) as u16;
+                        let g = ((pt.color_abgr >> 8) & 0xFF) as u16;
+                        let b = ((pt.color_abgr >> 16) & 0xFF) as u16;
+                        let hi = r.max(g).max(b);
+                        let lo = r.min(g).min(b);
+                        if hi >= 0xC0 && hi.saturating_sub(lo) >= 0x58 {
+                            dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
+                                pos: pt.pos,
+                                radius: 11.5,
+                                color: [
+                                    (r as f32 / 255.0).min(1.0),
+                                    (g as f32 / 255.0).min(1.0),
+                                    (b as f32 / 255.0).min(1.0),
+                                ],
+                            };
+                            dyn_light_cnt += 1;
+                        }
+                    }
+                }
             }
-            // Add dynamic muzzle point light for firing remote Spartans & nearby NPCs!
+            // Flying glowing projectiles: Rockets, Fuel Rods, Plasma Bolts, Sticky Plasma Grenades & Needles!
+            for pr in &world.projectiles {
+                if dyn_light_cnt >= 4 { break; }
+                if pr.active
+                    && matches!(
+                        pr.kind,
+                        halo_sim::ProjectileKind::PlasmaBolt
+                            | halo_sim::ProjectileKind::OverchargedPlasma
+                            | halo_sim::ProjectileKind::PlasmaGrenade
+                            | halo_sim::ProjectileKind::Needle
+                            | halo_sim::ProjectileKind::FuelRod
+                            | halo_sim::ProjectileKind::Rocket
+                    )
+                {
+                    let (rad, col_rgb) = match pr.kind {
+                        halo_sim::ProjectileKind::Rocket => (12.0, [1.00, 0.60, 0.18]),
+                        halo_sim::ProjectileKind::FuelRod => (10.5, [0.24, 1.00, 0.32]),
+                        halo_sim::ProjectileKind::OverchargedPlasma => (8.5, [0.26, 1.00, 0.42]),
+                        halo_sim::ProjectileKind::PlasmaGrenade => (6.8, [0.20, 0.82, 1.00]),
+                        halo_sim::ProjectileKind::Needle => (4.8, [0.95, 0.28, 1.00]),
+                        _ => (7.5, [0.22, 0.74, 1.00]),
+                    };
+                    dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
+                        pos: pr.pos,
+                        radius: rad,
+                        color: col_rgb,
+                    };
+                    dyn_light_cnt += 1;
+                }
+            }
+            // Dynamic muzzle point light for firing remote Spartans & nearby NPCs!
             for (bi, b) in world.bipeds.iter().enumerate() {
                 if dyn_light_cnt >= 4 { break; }
                 if bi == world.player_index || !b.active || b.health <= 0.0 || b.fire_anim_ticks < 4 {
@@ -4946,11 +5077,11 @@ unsafe fn psp_main_inner() {
                     world.ai[bi].weapon_kind
                 };
                 let (col, rad) = match wkind {
-                    2 => ([0.16, 0.56, 0.78], 5.5),
-                    3 => ([0.18, 0.72, 0.28], 5.0),
-                    5 => ([0.72, 0.24, 0.78], 4.8),
-                    6 => ([1.0, 0.52, 0.14], 8.0),
-                    _ => ([0.78, 0.48, 0.16], 5.5),
+                    2 => ([0.22, 0.76, 1.00], 8.0),
+                    3 => ([0.24, 0.94, 0.38], 7.5),
+                    5 => ([0.95, 0.30, 1.00], 7.0),
+                    6 => ([1.00, 0.58, 0.16], 11.5),
+                    _ => ([1.00, 0.66, 0.22], 8.0),
                 };
                 dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
                     pos: [bpos[0] + cy * 0.48, bpos[1] + sy * 0.48, bpos[2] + 0.50],
@@ -4959,56 +5090,26 @@ unsafe fn psp_main_inner() {
                 };
                 dyn_light_cnt += 1;
             }
-            for pr in &world.projectiles {
-                if dyn_light_cnt >= 4 { break; }
-                if pr.active && matches!(pr.kind, halo_sim::ProjectileKind::PlasmaBolt | halo_sim::ProjectileKind::OverchargedPlasma | halo_sim::ProjectileKind::FuelRod | halo_sim::ProjectileKind::Rocket) {
-                    let (rad, col_rgb) = match pr.kind {
-                        halo_sim::ProjectileKind::Rocket => (9.5, [1.0, 0.52, 0.14]),
-                        halo_sim::ProjectileKind::FuelRod => (8.0, [0.18, 0.92, 0.24]),
-                        halo_sim::ProjectileKind::OverchargedPlasma => (6.0, [0.22, 0.88, 0.34]),
-                        _ => (5.0, [0.16, 0.54, 0.78]),
-                    };
-                    dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
-                        pos: pr.pos,
-                        radius: rad,
-                        color: col_rgb,
-                    };
-                    dyn_light_cnt += 1;
-                }
-            }
-            for pt in &world.particles {
-                if dyn_light_cnt >= 4 { break; }
-                // Only true bright emissive fire/plasma/flash particles emit dynamic point lights —
-                // skip matte Warthog tire dust (`a=0xB8`) and dark vehicle damage smoke (`a=0xCC/0xA8`)
-                // so driving/bouncing a Warthog never strobes orange explosion lights underneath it!
-                if pt.active && pt.size >= 0.16 {
-                    let a = (pt.color_abgr >> 24) & 0xFF;
-                    if a >= 0xE0 {
-                        let r = (pt.color_abgr & 0xFF) as u16;
-                        let g = ((pt.color_abgr >> 8) & 0xFF) as u16;
-                        let b = ((pt.color_abgr >> 16) & 0xFF) as u16;
-                        let hi = r.max(g).max(b);
-                        let lo = r.min(g).min(b);
-                        if hi >= 0xC0 && hi.saturating_sub(lo) >= 0x60 {
-                            dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
-                                pos: pt.pos,
-                                radius: 8.0,
-                                color: [
-                                    (r as f32 / 255.0) * 0.85,
-                                    (g as f32 / 255.0) * 0.85,
-                                    (b as f32 / 255.0) * 0.85,
-                                ],
-                            };
-                            dyn_light_cnt += 1;
-                        }
-                    }
-                }
+            // Subtle, diffused helmet flashlight bounce (placed after combat lights so explosions/plasma always pop!)
+            if player.flashlight && dyn_light_cnt < 4 {
+                let spark_night = active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID;
+                let fwd_off = if spark_night { 4.2 } else { 2.8 };
+                dyn_lights[dyn_light_cnt] = prop_renderer::DynLight {
+                    pos: [cam_pos[0] + fwd[0] * fwd_off, cam_pos[1] + fwd[1] * fwd_off, cam_pos[2] + fwd[2] * fwd_off],
+                    radius: if spark_night { 13.5 } else { 8.0 },
+                    color: if spark_night { [0.54, 0.58, 0.64] } else { [0.30, 0.34, 0.38] },
+                };
+                dyn_light_cnt += 1;
             }
             let active_dyn_lights = &dyn_lights[..dyn_light_cnt];
 
             // Per-mission Halo CE key-light direction, sun tint, specular & sky/bounce rim fill
             // (shared by V5 3P hardware-lit characters/vehicles, V4 outdoor sun flare & V1 FP weapons!)
-            let (sun_dir_world, sun_base, spec_base, rim_base, amb_floor) = if !is_outdoor {
+            let (sun_dir_world, sun_base, spec_base, rim_base, amb_floor) = if active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+                // Retail 343 Guilty Spark (`ff_spark`): dim cool twilight moonlight — dark enough that your
+                // helmet flashlight genuinely illuminates boulders, foliage & Flood in the gloom!
+                ([0.26, -0.34, 0.903], [0.30, 0.34, 0.44], [0.36, 0.40, 0.52], [0.16, 0.18, 0.28], 0.14)
+            } else if !is_outdoor {
                 if active_mission_id == pack_format::campaign::HANG_EM_HIGH_MISSION_ID {
                     // Hang 'Em High: moody violet-slate Forerunner overhead lighting
                     ([0.22, -0.30, 0.928], [0.76, 0.74, 0.88], [0.85, 0.84, 0.96], [0.24, 0.24, 0.34], 0.34)
@@ -5144,23 +5245,34 @@ unsafe fn psp_main_inner() {
             let t_fp_0 = sys::sceKernelGetSystemTimeLow();
             us_prop = elapsed_us(t_prop_0, t_fp_0);
 
-            // V6B-2: Live Projected Helmet Flashlight Spotlight onto nearby BSP walls/floors!
-            if player.flashlight
+            // 343 Guilty Spark (`ff_spark`): swamp gloom comes from dense hardware fog + moonlit lightmap
+            // (no black fullscreen veil so near-field mud, bark, foliage & Flood details stay crisp!).
+
+            // Dynamic lighting (muzzle flashes, plasma bolts, explosions, helmet flashlight) is applied
+            // cleanly via true 3D hardware GE lights on enemies, vehicles, props, trees, rocks & FP weapons —
+            // zero flat projected ground/wall quad stickers that clip uneven terrain or water!
+
+            if active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID
                 && !hs_cam_active
                 && !world.hs_vm.cinematic_active
                 && !in_death_cam
-                && !world.hs_vm.player_in_cryotube
-                && !col_world.tris.is_empty()
             {
-                if let Some(fhit) = raycast_world(cam_pos, fwd, 18.0, col_world) {
-                    triangles_drawn += models::draw_flashlight_spot(
-                        fhit.point,
-                        fhit.normal,
-                        fhit.t,
-                        is_outdoor,
-                        sky_abgr,
-                    );
-                }
+                let right = [
+                    fwd[1] * cam_up[2] - fwd[2] * cam_up[1],
+                    fwd[2] * cam_up[0] - fwd[0] * cam_up[2],
+                    fwd[0] * cam_up[1] - fwd[1] * cam_up[0],
+                ];
+                let rlen = psp_math::sqrtf_approx(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]).max(1e-4);
+                let r_unit = [right[0] / rlen, right[1] / rlen, right[2] / rlen];
+                triangles_drawn += models::draw_swamp_atmosphere(
+                    cam_pos,
+                    fwd,
+                    r_unit,
+                    cam_up,
+                    player.flashlight,
+                    frame_idx,
+                    sky_abgr,
+                );
             }
 
             // Wave 3: 3D CTF Flags + Base Halos & 3D King of the Hill Perimeter Ring
@@ -5169,9 +5281,8 @@ unsafe fn psp_main_inner() {
             {
                 triangles_drawn += models::draw_mp_objectives_3d(world);
             }
-            if world.firefight.active {
-                triangles_drawn += models::draw_firefight_barriers_3d(world);
-            }
+            // Immersion-first Firefight: physical containment bounds remain enforced with the
+            // HUD "CONTAINMENT ZONE - RETURN TO FORT" warning, with zero visual barrier walls!
 
             // V4 Outdoor Halo CE Sun Corona & 3-Ghost Lens Flare (1 occlusion raycast, 1 additive 2D GE call!)
             if is_outdoor && !hs_cam_active && !world.hs_vm.cinematic_active && !world.hs_vm.player_in_cryotube && cam_pos[2] > -2.0 {
@@ -5351,11 +5462,16 @@ unsafe fn psp_main_inner() {
                 hud::draw_local_countdown_overlay(
                     local_mp_countdown_ticks,
                     &menu.profile,
-                    world.mp_config,
+                    world,
                 );
             }
         }
-        if !menu.is_open() && select_hold_ticks >= halo_sim::controls::HOLD_TICKS as u16 && world.mp_winner < 0 {
+        let sb_hold_req = if online_ff && active_mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+            18u16
+        } else {
+            halo_sim::controls::HOLD_TICKS as u16
+        };
+        if !menu.is_open() && select_hold_ticks >= sb_hold_req && world.mp_winner < 0 {
             hud::draw_mp_scoreboard(world);
         }
         if menu.is_open() {

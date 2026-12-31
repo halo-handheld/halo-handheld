@@ -548,3 +548,74 @@ fn covenant_ai_never_use_human_weapons_or_frag_grenades() {
     }
     assert!(saw_plasma_drop, "Dead Covenant Grunts/Elites must drop Covenant Plasma Grenades!");
 }
+
+#[test]
+fn ai_bots_and_elites_melee_reach_matches_human_parity() {
+    let tris = flat_floor_tris(40.0);
+    let col = CollisionWorld::from_flat(&tris);
+
+    // 1. MP Spartan Bot at 1.60 wu MUST NOT trigger melee (previously smacked from 2.05 wu!)
+    {
+        let mut world = World::new([1.60, 0.0, 0.0], std::f32::consts::PI);
+        world.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        let bot = world
+            .spawn_ai_actor(ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [0.0, 0.0, 0.0], 0.0, 0, 0)
+            .expect("spawn spartan bot");
+        world.bipeds[bot].on_ground = true;
+        world.ai[bot].melee_cd = 0;
+        world.ai[bot].fire_cd = 60;
+        world.ai[bot].seen_target = true;
+        world.ai[bot].target_idx = world.player_index as i16;
+        world.ai[bot].behavior = AiBehavior::Attack;
+        let view = AiViewParams::from_player(&world);
+        world.step_ai(col, &[], &[], view, false);
+        assert_eq!(
+            world.bipeds[bot].melee_cooldown, 0,
+            "MP Spartan bot must NOT melee from 1.60 wu (human melee reach is 1.20 wu)"
+        );
+    }
+
+    // 2. MP Spartan Bot at 1.05 wu facing player MUST trigger melee
+    {
+        let mut world = World::new([1.05, 0.0, 0.0], std::f32::consts::PI);
+        world.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        let bot = world
+            .spawn_ai_actor(ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [0.0, 0.0, 0.0], 0.0, 0, 0)
+            .expect("spawn spartan bot");
+        world.bipeds[bot].on_ground = true;
+        world.ai[bot].melee_cd = 0;
+        world.ai[bot].fire_cd = 60;
+        world.ai[bot].seen_target = true;
+        world.ai[bot].target_idx = world.player_index as i16;
+        world.ai[bot].behavior = AiBehavior::Attack;
+        let view = AiViewParams::from_player(&world);
+        world.step_ai(col, &[], &[], view, false);
+        assert!(
+            world.bipeds[bot].melee_cooldown > 0,
+            "MP Spartan bot at point-blank 1.05 wu facing target should melee"
+        );
+    }
+
+    // 3. Elite at 1.65 wu MUST NOT melee, and MP Spartan Bot separated by a wall at 1.05 wu MUST NOT melee through wall!
+    {
+        let tris_wall = floor_with_wall_at_x(40.0, 0.55, 3.0);
+        let col_wall = CollisionWorld::from_flat(&tris_wall);
+        let mut world = World::new([1.05, 0.0, 0.0], std::f32::consts::PI);
+        world.script_vm.mission_id = BLOOD_GULCH_MISSION_ID;
+        let bot = world
+            .spawn_ai_actor(ACTOR_SPARTAN_BOT, TEAM_COVENANT, 0, [0.0, 0.0, 0.0], 0.0, 0, 0)
+            .expect("spawn spartan bot");
+        world.bipeds[bot].on_ground = true;
+        world.ai[bot].melee_cd = 0;
+        world.ai[bot].fire_cd = 60;
+        world.ai[bot].seen_target = true;
+        world.ai[bot].target_idx = world.player_index as i16;
+        world.ai[bot].behavior = AiBehavior::Attack;
+        let view = AiViewParams::from_player(&world);
+        world.step_ai(col_wall, &[], &[], view, false);
+        assert_eq!(
+            world.bipeds[bot].melee_cooldown, 0,
+            "AI bot must NOT melee through a solid wall"
+        );
+    }
+}

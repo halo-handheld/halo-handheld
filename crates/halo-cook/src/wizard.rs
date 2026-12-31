@@ -861,6 +861,22 @@ fn build_worker(
                     reader.extract_file(entry, &dest)?;
                     extracted.insert(stem.to_string(), dest);
                 }
+                // Also extract optional Flood Firefight source maps (`c10.map` + sibling `c20.map` for Flood Carrier) if present in ISO.
+                for &stem in &["c10", "c20"] {
+                    if state.lock().unwrap().cancelled {
+                        return Err("Cancelled by user.".to_string());
+                    }
+                    if let Some(entry) = entries.get(stem) {
+                        let dest = tmp.join(format!("{}.map", stem));
+                        state.lock().unwrap().log(format!(
+                            "  Extracting {} ({:.1} MB)...",
+                            entry.name,
+                            entry.size as f64 / (1024.0 * 1024.0)
+                        ));
+                        reader.extract_file(entry, &dest)?;
+                        extracted.insert(stem.to_string(), dest);
+                    }
+                }
                 extracted
             }
         };
@@ -908,6 +924,23 @@ fn build_worker(
                 &[
                     a30_src,
                     "--firefight-halo".into(),
+                    "--out".into(),
+                    ff_out.to_string_lossy().into_owned(),
+                ],
+            )?;
+        }
+
+        // 3c. Auto-cook standalone sliced Flood Firefight arena (`packs/ff_spark/`) whenever `c10.map` is present
+        if let Ok(c10_src) = s("c10") {
+            let ff_out = packs_dir.join("ff_spark");
+            fs::create_dir_all(&ff_out)
+                .map_err(|e| format!("Could not create {}: {}", ff_out.display(), e))?;
+            advance(&state, &mut step_idx, "Building Flood Firefight arena (ff_spark)...".to_string());
+            run_self_cook(
+                &state,
+                &[
+                    c10_src,
+                    "--firefight-spark".into(),
                     "--out".into(),
                     ff_out.to_string_lossy().into_owned(),
                 ],
@@ -1476,11 +1509,16 @@ fn handle_client(mut stream: TcpStream, token: &str, state: &Arc<Mutex<BuildStat
                 MapSource::Folder { files, .. } => files.contains_key("a30"),
                 MapSource::Iso { entries, .. } => entries.contains_key("a30"),
             };
-            // Step counts: (1 if ISO) + 3 (ui, hud, fp) + 6 (MP maps) + (1 if ff_halo) + (1 if EBOOT) + (1 if install)
+            let has_c10 = match &source {
+                MapSource::Folder { files, .. } => files.contains_key("c10"),
+                MapSource::Iso { entries, .. } => entries.contains_key("c10"),
+            };
+            // Step counts: (1 if ISO) + 3 (ui, hud, fp) + MP_MAPS + (1 if ff_halo) + (1 if ff_spark) + (1 if EBOOT) + (1 if install)
             let total_steps = (if matches!(source, MapSource::Iso { .. }) { 1 } else { 0 })
                 + 3
                 + MP_MAPS.len()
                 + (if has_a30 { 1 } else { 0 })
+                + (if has_c10 { 1 } else { 0 })
                 + (if packs_only { 0 } else { 1 })
                 + (if install_target.is_some() { 1 } else { 0 });
 

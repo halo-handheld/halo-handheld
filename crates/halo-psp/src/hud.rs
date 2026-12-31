@@ -308,7 +308,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         return state;
     }
     let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
-    if is_mp && world.mp_winner >= 0 {
+    let is_ff_mp = world.mp_config.mode.is_firefight() && world.firefight.coop_online;
+    if (is_mp || is_ff_mp) && world.mp_winner >= 0 {
         // The last death is final. No respawn prompt, reticle or live
         // score ticker belongs under the postgame board.
         draw_mp_scoreboard(world);
@@ -399,7 +400,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         };
         draw_sprite(HudSpriteId::GrenadeBg, 97, 7, 136, 21, HALO_CYAN_BG);
         draw_sprite(HudSpriteId::GrenadeOutline, 97, 7, 136, 21, g_tint);
-        draw_sprite(HudSpriteId::IconFragGrenade, 104, 9, 115, 19, g_tint);
+        let g_icon = if show_plasma_g {
+            HudSpriteId::IconPlasmaGrenade
+        } else {
+            HudSpriteId::IconFragGrenade
+        };
+        draw_sprite(g_icon, 104, 9, 115, 19, g_tint);
         draw_hud_number(118, 10, 10, 8, g_cnt as u32, 1, g_tint);
 
         // Individual Bungie slanted magazine bullets directly beneath (`x: 11..96`)
@@ -1235,7 +1241,11 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     // ---------------------------------------------------------------------
     // 9. Compact Bungie HUD Prompts, Status & Understated Chapter Titles
     // ---------------------------------------------------------------------
-    if !is_mp_dead && !world.fp_weapon.unarmed && handheld_seat {
+    let ammo_status_vis = !is_mp_dead
+        && !world.fp_weapon.unarmed
+        && handheld_seat
+        && (p.reload_timer > 0 || (w.mag_ammo == 0 && w.reserve_ammo == 0) || low_mag_prompt(w));
+    if ammo_status_vis {
         if p.reload_timer > 0 {
             draw_text_hud_compact(12, 46, HALO_AMBER, "Reloading...");
         } else if w.mag_ammo == 0 && w.reserve_ammo == 0 {
@@ -1273,6 +1283,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                             pack_format::campaign::MpMode::TeamOddball => "TEAM ODDBALL - HOLD THE SKULL",
                             pack_format::campaign::MpMode::SlayerFfa => "SLAYER - SCORE KILLS TO WIN",
                             pack_format::campaign::MpMode::TeamSlayer => "TEAM SLAYER - ELIMINATE ENEMIES",
+                            pack_format::campaign::MpMode::Firefight => {
+                                if world.script_vm.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+                                    "FLOOD FIREFIGHT - SURVIVE"
+                                } else {
+                                    "COVENANT FIREFIGHT - SURVIVE"
+                                }
+                            }
                         }
                     } else {
                         world.script_vm.current_objective_text()
@@ -1305,64 +1322,126 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         }
     }
 
-    // Phase 10D: Authentic Halo CE top-left pickup notification ("Picked up <Item>") & weapon swap prompt
-    if world.pickup_hud.flash_ticks > 0 {
-        let fmsg = match world.pickup_hud.flash_kind {
-            1 => "Picked up Health Pack",
-            2 => "Picked up Overshield",
-            3 => match world.pickup_hud.flash_equip_sub {
-                pack_format::prop_pack::EQIP_SUB_AR_AMMO => "Picked up Assault Rifle Ammo",
-                pack_format::prop_pack::EQIP_SUB_PISTOL_AMMO => "Picked up Pistol Ammo",
-                pack_format::prop_pack::EQIP_SUB_SNIPER_AMMO => "Picked up Sniper Ammo",
-                pack_format::prop_pack::EQIP_SUB_NEEDLER_AMMO => "Picked up Needler Ammo",
-                pack_format::prop_pack::EQIP_SUB_ROCKET_AMMO => "Picked up Rocket Ammo",
-                pack_format::prop_pack::EQIP_SUB_SHOTGUN_AMMO => "Picked up Shotgun Shells",
-                _ => "Picked up Ammo",
-            },
-            4 => "Picked up Frag Grenade",
-            5 => match world.pickup_hud.flash_weapon_sub {
-                1 => "Picked up Pistol",
-                2 => "Picked up Plasma Rifle",
-                3 => "Picked up Plasma Pistol",
-                4 => "Picked up Sniper Rifle",
-                5 => "Picked up Needler",
-                6 => "Picked up Rocket Launcher",
-                7 => "Picked up Shotgun",
-                _ => "Picked up Assault Rifle",
-            },
-            6 => "Picked up Plasma Grenade",
-            7 => "Picked up Active Camouflage",
-            _ => "",
-        };
-        if !fmsg.is_empty() {
-            let chk_vis = world.script_vm.banner_kind == BANNER_CHECKPOINT && world.script_vm.banner_ticks > 0;
-            let py_flash = if chk_vis { 70 } else { 56 };
-            let fcol = match world.pickup_hud.flash_kind {
-                2 => 0xFF78_FF88,
-                7 => 0xFFE8_F4FF,
-                _ => HALO_CYAN_BRIGHT,
+    // Phase 10D: Authentic 1:1 Halo CE top-left HUD state message & pickup feed
+    // Line 1 (State Message): `Hold [btn] to swap for <HOLO ICON>`, `Hold [btn] to pick up <HOLO ICON>`,
+    //                         or `Press [btn] to switch to <HOLO ICON>` when current weapon is empty.
+    // Line 2 (Item Feed):     `Picked up <N> rounds for ...` / `Picked up a ...` with smooth Halo CE fadeout.
+    // Mirrors `ChupathingyCE` `hud.c` + `hud_messaging.c` so pickup toasts NEVER hide the swap prompt!
+    let mut state_prompt_active = false;
+    let prompt_y: i16 = if ammo_status_vis { 59 } else { 51 };
+    let obj_carrying = world.mp_objective.is_carrying_objective_weapon(world.player_index);
+    if !is_mp_dead && p.health > 0.0 && handheld_seat && !obj_carrying {
+        if world.pickup_hud.prompt_active {
+            let sub = world.pickup_hud.prompt_weapon_sub;
+            let use_b = world.controls.bindings[Action::Use as usize].primary;
+            let use_verb = world.controls.action_verb(Action::Use);
+            let action_phrase = if world.fp_weapon.unarmed {
+                "to pick up"
+            } else {
+                "to swap for"
             };
-            draw_text_hud_compact(14, py_flash, fcol, fmsg);
+            let mut pbuf = StackBuf::<64>::new();
+            let _ = write!(&mut pbuf, "{} [{}] {}", use_verb, button_name(use_b), action_phrase);
+            draw_weapon_msg_prompt(14, prompt_y, pbuf.as_str(), sub);
+            state_prompt_active = true;
+        } else if !world.fp_weapon.unarmed && w.mag_ammo == 0 && w.reserve_ammo == 0 {
+            let other_idx = 1usize - (p.active_weapon as usize).min(1);
+            let other = p.weapons[other_idx];
+            if other.mag_ammo > 0 || other.reserve_ammo > 0 {
+                let sw_b = world.controls.bindings[Action::ChangeWeapon as usize].primary;
+                let mut pbuf = StackBuf::<64>::new();
+                let _ = write!(&mut pbuf, "Press [{}] to switch to", button_name(sw_b));
+                draw_weapon_msg_prompt(14, prompt_y, pbuf.as_str(), other.kind as u8);
+                state_prompt_active = true;
+            }
         }
-    } else if world.pickup_hud.prompt_active && p.health > 0.0 {
-        let wname = match world.pickup_hud.prompt_weapon_sub {
-            1 => "Pistol",
-            2 => "Plasma Rifle",
-            3 => "Plasma Pistol",
-            4 => "Sniper Rifle",
-            5 => "Needler",
-            6 => "Rocket Launcher",
-            7 => "Shotgun",
-            _ => "Assault Rifle",
-        };
-        let use_b = world.controls.bindings[Action::Use as usize].primary;
-        let use_verb = world.controls.action_verb(Action::Use);
-        let mut pbuf = StackBuf::<64>::new();
-        let _ = write!(&mut pbuf, "{} [{}] to pick up {}", use_verb, button_name(use_b), wname);
-        draw_text_hud_compact(14, 56, HALO_CYAN_BRIGHT, pbuf.as_str());
     }
 
-    if p.health <= 0.0 {
+    if !is_mp_dead && world.pickup_hud.flash_ticks > 0 {
+        let mut fbuf = StackBuf::<64>::new();
+        let amt = world.pickup_hud.flash_amount;
+        match world.pickup_hud.flash_kind {
+            1 => {
+                let _ = fbuf.write_str("Picked up a health pack");
+            }
+            2 => {
+                let _ = fbuf.write_str("Picked up an overshield");
+            }
+            3 => {
+                let wlabel = match world.pickup_hud.flash_equip_sub {
+                    pack_format::prop_pack::EQIP_SUB_AR_AMMO => Some("assault rifle"),
+                    pack_format::prop_pack::EQIP_SUB_PISTOL_AMMO => Some("pistol"),
+                    pack_format::prop_pack::EQIP_SUB_SNIPER_AMMO => Some("sniper rifle"),
+                    pack_format::prop_pack::EQIP_SUB_NEEDLER_AMMO => Some("needler"),
+                    pack_format::prop_pack::EQIP_SUB_ROCKET_AMMO => Some("rocket launcher"),
+                    pack_format::prop_pack::EQIP_SUB_SHOTGUN_AMMO => Some("shotgun"),
+                    _ => None,
+                };
+                match (wlabel, amt) {
+                    (Some(name), n) if n > 0 => {
+                        let _ = write!(&mut fbuf, "Picked up {} rounds for {}", n, name);
+                    }
+                    (Some(name), _) => {
+                        let _ = write!(&mut fbuf, "Picked up {} ammo", name);
+                    }
+                    _ => {
+                        let _ = fbuf.write_str("Picked up ammo");
+                    }
+                }
+            }
+            4 => {
+                let _ = fbuf.write_str("Picked up a fragmentation grenade");
+            }
+            5 => {
+                let msg = match world.pickup_hud.flash_weapon_sub {
+                    1 => "Picked up a pistol",
+                    2 => "Picked up a plasma rifle",
+                    3 => "Picked up a plasma pistol",
+                    4 => "Picked up a sniper rifle",
+                    5 => "Picked up a needler",
+                    6 => "Picked up a rocket launcher",
+                    7 => "Picked up a shotgun",
+                    _ => "Picked up an assault rifle",
+                };
+                let _ = fbuf.write_str(msg);
+            }
+            6 => {
+                let _ = fbuf.write_str("Picked up a plasma grenade");
+            }
+            7 => {
+                let _ = fbuf.write_str("Picked up active camouflage");
+            }
+            _ => {}
+        }
+        if !fbuf.as_str().is_empty() {
+            let chk_vis = world.script_vm.banner_kind == BANNER_CHECKPOINT && world.script_vm.banner_ticks > 0;
+            let py_flash = if state_prompt_active {
+                prompt_y + 18
+            } else if chk_vis {
+                70
+            } else if ammo_status_vis {
+                59
+            } else {
+                53
+            };
+            // Retail Halo CE (`hud_messaging.c:1858`): smooth quadratic fade-out over the final 20 ticks.
+            let fade = if world.pickup_hud.flash_ticks < 20 {
+                let t = (world.pickup_hud.flash_ticks as f32) / 20.0;
+                t * t
+            } else {
+                1.0
+            };
+            let base_rgb: u32 = match world.pickup_hud.flash_kind {
+                2 => 0x0078_FF88, // Overshield green
+                7 => 0x00F0_F4FF, // Active Camo ice-white
+                _ => 0x00FF_BA75, // Retail Halo CE `hudg.text_color` (R=117, G=186, B=255)
+            };
+            let alpha = ((232.0 * fade) as u32).clamp(16, 232);
+            draw_text_hud_compact(14, py_flash, (alpha << 24) | base_rgb, fbuf.as_str());
+        }
+    }
+
+    if p.health <= 0.0 && !world.firefight.active {
         if is_mp {
             let mut sbuf = StackBuf::<64>::new();
             let mut scol = HALO_CYAN_BRIGHT;
@@ -1582,6 +1661,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                 pack_format::campaign::MpMode::SlayerFfa => {
                     let _ = write!(&mut sbuf, "SLAYER  K:{}  D:{}  (TO {})", world.bipeds[world.player_index].kills, world.bipeds[world.player_index].deaths, cfg.score_limit);
                 }
+                pack_format::campaign::MpMode::Firefight => {}
             }
             let wu = warmup_hud();
             let mut wbar = StackBuf::<72>::new();
@@ -1660,7 +1740,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
     // Firefight Mode HUD (Halo a30 enclosed Covenant survival waves — ODST / Reach parity)
     if world.firefight.active {
         use halo_sim::firefight::{
-            FF_BANNER_BONUS_COMPLETE, FF_BANNER_BONUS_ROUND, FF_BANNER_LAST_LIFE,
+            FF_BANNER_BONUS_COMPLETE, FF_BANNER_BONUS_ROUND, FF_BANNER_FLOOD_BONUS_ROUND,
+            FF_BANNER_FLOOD_REINFORCEMENTS, FF_BANNER_FLOOD_WAVE_START, FF_BANNER_LAST_LIFE,
             FF_BANNER_ROUND_COMPLETE, FF_BANNER_SET_COMPLETE, FF_BANNER_SKULL_CATCH,
             FF_BANNER_SKULL_MYTHIC, FF_BANNER_SKULL_TOUGH_LUCK, FF_SKULL_CATCH,
             FF_SKULL_GRUNT_BIRTHDAY, FF_SKULL_MYTHIC, FF_SKULL_TOUGH_LUCK,
@@ -1714,7 +1795,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         // Subtle floating Score & Lives right-aligned beneath the shield bar (no opaque box)
         let mut score_buf = StackBuf::<24>::new();
         let mut lives_buf = StackBuf::<24>::new();
-        let _ = write!(&mut score_buf, "Score: {}", ff.score);
+        let my_ff_score = if ff.coop_online {
+            ff.player_scores[world.player_index.min(halo_net::play::firefight::FF_MAX_PLAYERS - 1)]
+        } else {
+            ff.score
+        };
+        let _ = write!(&mut score_buf, "Score: {}", my_ff_score);
         let _ = write!(&mut lives_buf, "Lives: {}", ff.lives);
         let score_txt = score_buf.as_str();
         let lives_txt = lives_buf.as_str();
@@ -1729,13 +1815,21 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         };
 
         // Active ODST/Reach Skulls badge (top-center subtle amber pill)
+        // Flood Firefight (`ff_spark`) shows Flood-specific Skull names (`FRENZIED`, `BLOATED`, `MYTHIC`, `POPCORN`).
+        let is_spark_sk = world.script_vm.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID;
         let mut skull_buf = StackBuf::<64>::new();
         if ff.skulls != 0 && !ff.game_over {
             let _ = write!(&mut skull_buf, "SKULLS:");
-            if (ff.skulls & FF_SKULL_TOUGH_LUCK) != 0 { let _ = write!(&mut skull_buf, " TOUGH LUCK"); }
-            if (ff.skulls & FF_SKULL_CATCH) != 0 { let _ = write!(&mut skull_buf, " CATCH"); }
+            if (ff.skulls & FF_SKULL_TOUGH_LUCK) != 0 {
+                let _ = write!(&mut skull_buf, "{}", if is_spark_sk { " FRENZIED" } else { " TOUGH LUCK" });
+            }
+            if (ff.skulls & FF_SKULL_CATCH) != 0 {
+                let _ = write!(&mut skull_buf, "{}", if is_spark_sk { " BLOATED" } else { " CATCH" });
+            }
             if (ff.skulls & FF_SKULL_MYTHIC) != 0 { let _ = write!(&mut skull_buf, " MYTHIC"); }
-            if (ff.skulls & FF_SKULL_GRUNT_BIRTHDAY) != 0 { let _ = write!(&mut skull_buf, " BIRTHDAY"); }
+            if (ff.skulls & FF_SKULL_GRUNT_BIRTHDAY) != 0 {
+                let _ = write!(&mut skull_buf, "{}", if is_spark_sk { " POPCORN" } else { " BIRTHDAY" });
+            }
         }
         let sk_txt = skull_buf.as_str();
         let sk_w = if !sk_txt.is_empty() {
@@ -1746,7 +1840,7 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         let sk_x = (240 - sk_w / 2).clamp(32, (448 - sk_w).max(32));
 
         let btxt = if ff.banner_ticks > 0 && !ff.game_over {
-            halo_sim::firefight::firefight_banner_text(ff.banner_kind)
+            halo_sim::firefight::firefight_banner_text_for(ff.banner_kind, is_spark_sk)
         } else {
             ""
         };
@@ -1755,7 +1849,12 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
         let bcol = match ff.banner_kind {
             FF_BANNER_LAST_LIFE => 0xFF48_58FFu32,
             FF_BANNER_ROUND_COMPLETE | FF_BANNER_SET_COMPLETE | FF_BANNER_BONUS_COMPLETE => 0xFF70_FF98u32,
-            FF_BANNER_BONUS_ROUND | FF_BANNER_SKULL_TOUGH_LUCK | FF_BANNER_SKULL_CATCH | FF_BANNER_SKULL_MYTHIC => HALO_AMBER,
+            FF_BANNER_FLOOD_WAVE_START | FF_BANNER_FLOOD_REINFORCEMENTS => 0xFF68_F488u32,
+            FF_BANNER_BONUS_ROUND
+            | FF_BANNER_FLOOD_BONUS_ROUND
+            | FF_BANNER_SKULL_TOUGH_LUCK
+            | FF_BANNER_SKULL_CATCH
+            | FF_BANNER_SKULL_MYTHIC => HALO_AMBER,
             _ => 0xFF60_EAFFu32,
         };
         if !btxt.is_empty() {
@@ -1763,8 +1862,13 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             bx = (240 - bw / 2).clamp(40, (440 - bw).max(40));
         }
 
+        let is_spark_ff = world.script_vm.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID;
         let warn_txt = if ff.boundary_warn_ticks > 0 && !ff.game_over {
-            "CONTAINMENT BARRIER - RETURN TO FORT"
+            if is_spark_ff {
+                "CONTAINMENT ZONE - RETURN TO HOLD"
+            } else {
+                "CONTAINMENT ZONE - RETURN TO FORT"
+            }
         } else {
             ""
         };
@@ -1782,6 +1886,8 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
             let secs = ((world.respawn_timer as u32) + 29) / 30;
             if ff.bonus_round {
                 let _ = write!(&mut rbuf, "RESPAWNING IN {}s  (NO LIFE LOSS)", secs.max(1));
+            } else if ff.coop_online && ff.lives == 0 {
+                let _ = write!(&mut rbuf, "DOWNED - REVIVE ON WAVE CLEAR");
             } else {
                 let _ = write!(&mut rbuf, "RESPAWNING IN {}s   LIVES: {}", secs.max(1), ff.lives);
             }
@@ -1867,6 +1973,9 @@ pub unsafe fn draw_hud(world: &World, ctx: &HudViewContext) -> HudDrawnState {
                             | halo_sim::firefight::FF_POPUP_BONUS_CLEAR => HALO_AMBER,
                             halo_sim::firefight::FF_POPUP_HEADSHOT
                             | halo_sim::firefight::FF_POPUP_ROUND_CLEAR => 0xFF70_FF98u32,
+                            halo_sim::firefight::FF_POPUP_FLOOD_COMBAT
+                            | halo_sim::firefight::FF_POPUP_FLOOD_CARRIER
+                            | halo_sim::firefight::FF_POPUP_FLOOD_INFECTION => 0xFF78_FFA0u32,
                             _ => 0xFFE8_F8FFu32,
                         };
                         draw_text_hud_compact(px, 78 + row * 12, pcol, pbuf.as_str());
@@ -1982,6 +2091,60 @@ fn low_mag_prompt(w: halo_sim::WeaponSlot) -> bool {
         WeaponKind::Shotgun => w.mag_ammo <= 3,
         WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol => w.mag_ammo <= 15,
     }
+}
+
+/// Render an authentic 1:1 Halo CE top-left weapon state prompt (`"Hold [■] to swap for <ICON>"`,
+/// `"Hold [■] to pick up <ICON>"`, or `"Press [D-Right] to switch to <ICON>"`) with the glowing
+/// holographic Bungie weapon bitmap from `ui\hud\bitmaps\combined\hud_msg_icons`.
+unsafe fn draw_weapon_msg_prompt(x: i16, y: i16, prefix: &str, weapon_sub: u8) {
+    // Authentic retail Halo CE `hudg.messaging.state_color` (`R=0.459, G=0.729, B=1.0`, crisp HUD alpha).
+    const HALO_MSG_STATE_COLOR: u32 = 0xECFF_BA75;
+    draw_text_hud_compact(x, y, HALO_MSG_STATE_COLOR, prefix);
+    let prefix_w = ((measure_text(prefix, false) as f32) * 0.78 + 0.5) as i16;
+    let icon_x = x + prefix_w + 5;
+    let icon_id = HudSpriteId::weapon_msg_icon(weapon_sub);
+    if let Some(rc) = sprite_rect(icon_id) {
+        if begin_hud_atlas() {
+            let iw = rc.w as i16;
+            let ih = rc.h as i16;
+            let cy = y + 5;
+            let iy0 = (cy - ih / 2).max(2);
+            let iy1 = iy0 + ih;
+            // Pass 1: Crisp ice-blue translucent hologram body (stays legible on bright daylight terrain).
+            draw_sprite(icon_id, icon_x, iy0, icon_x + iw, iy1, 0xB4FF_C87A);
+            // Pass 2: Halo CE `_shader_framebuffer_blend_function_alpha_multiply_add` additive glow!
+            sys::sceGuBlendFunc(
+                BlendOp::Add,
+                BlendFactor::SrcAlpha,
+                BlendFactor::Fix,
+                0,
+                0x00FF_FFFF,
+            );
+            draw_sprite(icon_id, icon_x, iy0, icon_x + iw, iy1, 0xD8FF_EAB8);
+            // Real PSP hardware invariant (§1c): always restore SrcAlpha/OneMinusSrcAlpha after Fix blend!
+            sys::sceGuBlendFunc(
+                BlendOp::Add,
+                BlendFactor::SrcAlpha,
+                BlendFactor::OneMinusSrcAlpha,
+                0,
+                0,
+            );
+            end_hud_atlas();
+            return;
+        }
+    }
+    // Graceful text fallback if running with an older un-recooked `packs/ui/hud.hpak`.
+    let wname = match weapon_sub {
+        1 => "Pistol",
+        2 => "Plasma Rifle",
+        3 => "Plasma Pistol",
+        4 => "Sniper Rifle",
+        5 => "Needler",
+        6 => "Rocket Launcher",
+        7 => "Shotgun",
+        _ => "Assault Rifle",
+    };
+    draw_text_hud_compact(icon_x, y, HALO_MSG_STATE_COLOR, wname);
 }
 
 unsafe fn draw_mp_medal_icon(x: i16, y: i16, kind: u8) {
@@ -2229,7 +2392,10 @@ unsafe fn draw_mp_combat_feed_and_medals(world: &World) {
             _ => "KILL",
         };
         let mut line = StackBuf::<64>::new();
-        if e.is_suicide {
+        if e.is_suicide && world.firefight.coop_online {
+            // The arena feed has no killer seat for Covenant or environmental damage.
+            let _ = write!(&mut line, "{} DOWN", vname);
+        } else if e.is_suicide {
             let _ = write!(&mut line, "{} [SUICIDE]", vname);
         } else {
             let _ = write!(&mut line, "{} [{}] {}", kname, cause_tag, vname);
@@ -2508,44 +2674,74 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
     let mut rows = [0usize; MP_BOT_NAMES.len()];
     let mut rcnt = 0usize;
     let net_count = unsafe { *core::ptr::addr_of!(ARENA_PLAYER_COUNT) };
+    let is_ff_sb = world.mp_config.mode.is_firefight() || world.firefight.active;
     let is_net_mp = net_count >= 2
+        || world.firefight.coop_online
         || (world.mp_config.team1_bots == 0
             && world.mp_config.team2_bots == 0
             && (0..halo_net::play::MAX_PLAYERS).filter(|&i| world.bipeds[i].is_player).count() >= 2);
-    for i in 0..halo_sim::MAX_BIPEDS {
-        let include_left_human = is_net_mp
-            && i < net_count
-            && world.bipeds[i].is_player
-            && (world.bipeds[i].kills > 0 || world.bipeds[i].deaths > 0);
-        if (world.bipeds[i].active || world.mp_bot_respawn[i] > 0 || include_left_human)
-            && rcnt < rows.len()
-        {
-            rows[rcnt] = i;
-            rcnt += 1;
+    if is_ff_sb {
+        let cap = if world.firefight.coop_online {
+            halo_net::play::firefight::FF_MAX_PLAYERS
+        } else {
+            1
+        };
+        for i in 0..cap {
+            let b = &world.bipeds[i];
+            let has_stats = b.kills > 0 || b.deaths > 0 || world.firefight.player_scores[i] > 0;
+            if (b.active && b.is_player) || (b.is_player && has_stats) || i == world.player_index {
+                rows[rcnt] = i;
+                rcnt += 1;
+            }
+        }
+    } else {
+        for i in 0..halo_sim::MAX_BIPEDS {
+            let include_left_human = is_net_mp
+                && i < net_count
+                && world.bipeds[i].is_player
+                && (world.bipeds[i].kills > 0 || world.bipeds[i].deaths > 0);
+            if (world.bipeds[i].active || world.mp_bot_respawn[i] > 0 || include_left_human)
+                && rcnt < rows.len()
+            {
+                rows[rcnt] = i;
+                rcnt += 1;
+            }
         }
     }
     let is_koth_sb = world.mp_config.mode.is_koth();
     let is_ball_sb = world.mp_config.mode.is_oddball();
     for a in 1..rcnt {
         let key = rows[a];
-        let ks = if is_koth_sb {
-            world.mp_objective.hill_seconds[key]
+        let ks: u32 = if is_ff_sb {
+            if key < halo_net::play::firefight::FF_MAX_PLAYERS {
+                world.firefight.player_scores[key]
+            } else {
+                0
+            }
+        } else if is_koth_sb {
+            world.mp_objective.hill_seconds[key] as u32
         } else if is_ball_sb {
-            world.mp_objective.ball_seconds[key]
+            world.mp_objective.ball_seconds[key] as u32
         } else {
-            world.bipeds[key].kills
+            world.bipeds[key].kills as u32
         };
         let kk = world.bipeds[key].kills;
         let kd = world.bipeds[key].deaths;
         let mut j = a;
         while j > 0 {
             let prev = rows[j - 1];
-            let ps = if is_koth_sb {
-                world.mp_objective.hill_seconds[prev]
+            let ps: u32 = if is_ff_sb {
+                if prev < halo_net::play::firefight::FF_MAX_PLAYERS {
+                    world.firefight.player_scores[prev]
+                } else {
+                    0
+                }
+            } else if is_koth_sb {
+                world.mp_objective.hill_seconds[prev] as u32
             } else if is_ball_sb {
-                world.mp_objective.ball_seconds[prev]
+                world.mp_objective.ball_seconds[prev] as u32
             } else {
-                world.bipeds[prev].kills
+                world.bipeds[prev].kills as u32
             };
             let pk = world.bipeds[prev].kills;
             let pd = world.bipeds[prev].deaths;
@@ -2665,8 +2861,41 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
                 let _ = write!(hdr, "TEAM SLAYER   {} {}  -  {} {}   (LIMIT {})", c1, world.mp_scores[0], world.mp_scores[1], c2, cfg.score_limit);
             }
         }
+        MpMode::Firefight => {
+            let ff = &world.firefight;
+            let ff_title = if world.script_vm.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+                "FLOOD FIREFIGHT"
+            } else {
+                "COVENANT FIREFIGHT"
+            };
+            if world.mp_winner >= 0 || ff.game_over {
+                let _ = write!(
+                    hdr,
+                    "FIREFIGHT COMPLETE   SQUAD: {}   WAVES: {}",
+                    ff.score, ff.total_waves_cleared
+                );
+            } else {
+                let _ = write!(
+                    hdr,
+                    "{}  S{} R{} W{}  SQUAD: {}",
+                    ff_title, ff.set, ff.round, ff.wave, ff.score
+                );
+            }
+        }
         MpMode::SlayerFfa => {
-            if world.mp_winner >= 0 {
+            if is_ff_sb {
+                let ff = &world.firefight;
+                let ff_title = if world.script_vm.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+                    "FLOOD FIREFIGHT"
+                } else {
+                    "COVENANT FIREFIGHT"
+                };
+                let _ = write!(
+                    hdr,
+                    "{}  S{} R{} W{}  SCORE: {}",
+                    ff_title, ff.set, ff.round, ff.wave, ff.score
+                );
+            } else if world.mp_winner >= 0 {
                 let widx = world.mp_winner as usize;
                 let wn = mp_seat_name(widx, is_ad_hoc_duel, world.player_index, world.bipeds[widx].name_id);
                 let _ = write!(hdr, "SLAYER VICTORY: {}  (LIMIT {})", wn, cfg.score_limit);
@@ -2685,22 +2914,31 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let _ = write!(hdr, "WARMUP  -  NOT SCORED");
     }
     draw_text_hud_compact(46, 31, HALO_AMBER, hdr.as_str());
-    let (x_color, x_kills, x_deaths, x_diff) = if is_net_mp {
+    let (x_color, x_kills, x_deaths, x_diff) = if is_ff_sb {
+        (192i16, 266i16, 316i16, 356i16)
+    } else if is_net_mp {
         (178i16, 246i16, 290i16, 344i16)
     } else {
         (218i16, 314i16, 364i16, 414i16)
     };
     draw_text_hud_compact(46, 53, HALO_CYAN_BRIGHT, "PLAYER");
     let sb_team = cfg.mode.is_team() && !world.is_warmup;
-    draw_text_hud_compact(x_color, 53, HALO_CYAN_BRIGHT, if sb_team { "TEAM" } else { "COLOR" });
-    draw_text_hud_compact(x_kills, 53, HALO_CYAN_BRIGHT, "KILLS");
-    draw_text_hud_compact(x_deaths, 53, HALO_CYAN_BRIGHT, "DEATHS");
     draw_text_hud_compact(
-        x_diff,
+        x_color,
         53,
         HALO_CYAN_BRIGHT,
-        if is_koth_sb { "HILL" } else if is_ball_sb { "BALL" } else { "+/-" },
+        if is_ff_sb { "SCORE" } else if sb_team { "TEAM" } else { "COLOR" },
     );
+    draw_text_hud_compact(x_kills, 53, HALO_CYAN_BRIGHT, "KILLS");
+    draw_text_hud_compact(x_deaths, 53, HALO_CYAN_BRIGHT, "DEATHS");
+    if !is_ff_sb {
+        draw_text_hud_compact(
+            x_diff,
+            53,
+            HALO_CYAN_BRIGHT,
+            if is_koth_sb { "HILL" } else if is_ball_sb { "BALL" } else { "+/-" },
+        );
+    }
     if is_net_mp {
         draw_text_hud_compact(392, 53, HALO_CYAN_BRIGHT, "PING");
     }
@@ -2716,26 +2954,39 @@ pub unsafe fn draw_mp_scoreboard(world: &World) {
         let mut lbuf = StackBuf::<28>::new();
         let plabel = tagged_label(&mut lbuf, pname, mp_seat_tag(bi, is_ad_hoc_duel, world.player_index));
         draw_text_hud_compact(59, y, tcol, plabel);
-        draw_text_hud_compact(x_color, y, MP_COLOR_ABGR[cidx], tname);
+        if is_ff_sb {
+            let pscore = if bi < halo_net::play::firefight::FF_MAX_PLAYERS {
+                world.firefight.player_scores[bi]
+            } else {
+                0
+            };
+            let mut psb = StackBuf::<12>::new();
+            let _ = write!(psb, "{}", pscore);
+            draw_text_hud_compact(x_color, y, HALO_AMBER, psb.as_str());
+        } else {
+            draw_text_hud_compact(x_color, y, MP_COLOR_ABGR[cidx], tname);
+        }
         let mut kb = StackBuf::<8>::new();
         let _ = write!(kb, "{}", b.kills);
         draw_text_hud_compact(x_kills + 8, y, tcol, kb.as_str());
         let mut db = StackBuf::<8>::new();
         let _ = write!(db, "{}", b.deaths);
         draw_text_hud_compact(x_deaths + 12, y, tcol, db.as_str());
-        let mut sb = StackBuf::<8>::new();
-        let scol = if is_koth_sb {
-            let _ = write!(sb, "{}s", world.mp_objective.hill_seconds[bi]);
-            0xFF58_EAFF
-        } else if is_ball_sb {
-            let _ = write!(sb, "{}s", world.mp_objective.ball_seconds[bi]);
-            0xFF58_EAFF
-        } else {
-            let diff = (b.kills as i32) - (b.deaths as i32);
-            let _ = write!(sb, "{:+}", diff);
-            if diff > 0 { 0xFF60_FF80 } else if diff < 0 { HALO_RED_ALERT } else { tcol }
-        };
-        draw_text_hud_compact(x_diff, y, scol, sb.as_str());
+        if !is_ff_sb {
+            let mut sb = StackBuf::<8>::new();
+            let scol = if is_koth_sb {
+                let _ = write!(sb, "{}s", world.mp_objective.hill_seconds[bi]);
+                0xFF58_EAFF
+            } else if is_ball_sb {
+                let _ = write!(sb, "{}s", world.mp_objective.ball_seconds[bi]);
+                0xFF58_EAFF
+            } else {
+                let diff = (b.kills as i32) - (b.deaths as i32);
+                let _ = write!(sb, "{:+}", diff);
+                if diff > 0 { 0xFF60_FF80 } else if diff < 0 { HALO_RED_ALERT } else { tcol }
+            };
+            draw_text_hud_compact(x_diff, y, scol, sb.as_str());
+        }
         if is_net_mp {
             let is_bot = bi < halo_net::play::MAX_PLAYERS && (world.mp_bot_mask & (1 << bi)) != 0;
             let ping = if bi < halo_net::play::MAX_PLAYERS { world.mp_pings[bi] } else { u16::MAX };
@@ -2846,7 +3097,7 @@ pub unsafe fn draw_duel_overlay(
 pub unsafe fn draw_local_countdown_overlay(
     remaining: u16,
     profile: &pack_format::campaign::PlayerProfile,
-    cfg: pack_format::campaign::MpMatchConfig,
+    world: &World,
 ) {
     if remaining == 0 {
         return;
@@ -2865,17 +3116,33 @@ pub unsafe fn draw_local_countdown_overlay(
 
     let secs = ((remaining as u32) + 29) / 30;
     let mut msg = StackBuf::<40>::new();
-    let _ = write!(msg, "MATCH STARTS IN {}", secs.clamp(1, 3));
-    let mw = measure_text(msg.as_str(), false);
-    draw_text_hud_compact((480 - mw) / 2, 108, HALO_AMBER, msg.as_str());
-
     let mut sub = StackBuf::<56>::new();
-    if cfg.variant == pack_format::campaign::MpVariant::Classic {
-        let _ = write!(sub, "{}  -  {} ({})", profile.as_str(), cfg.mode.name(), cfg.score_limit);
+    if world.firefight.active {
+        let _ = write!(msg, "FIREFIGHT STARTS IN {}", secs.clamp(1, 3));
+        let arena = if world.firefight.is_flood_firefight() {
+            "343 GUILTY SPARK  -  THE FLOOD"
+        } else {
+            "HALO  -  COVENANT"
+        };
+        let diff = match world.difficulty {
+            pack_format::campaign::Difficulty::Easy => "EASY",
+            pack_format::campaign::Difficulty::Normal => "NORMAL",
+            pack_format::campaign::Difficulty::Heroic => "HEROIC",
+            pack_format::campaign::Difficulty::Legendary => "LEGENDARY",
+        };
+        let _ = write!(sub, "{} ({})", arena, diff);
     } else {
-        let _ = write!(sub, "{}  -  {} ({})", profile.as_str(), cfg.variant.name(), cfg.score_limit);
+        let cfg = world.mp_config;
+        let _ = write!(msg, "MATCH STARTS IN {}", secs.clamp(1, 3));
+        if cfg.variant == pack_format::campaign::MpVariant::Classic {
+            let _ = write!(sub, "{}  -  {} ({})", profile.as_str(), cfg.mode.name(), cfg.score_limit);
+        } else {
+            let _ = write!(sub, "{}  -  {} ({})", profile.as_str(), cfg.variant.name(), cfg.score_limit);
+        }
     }
-    let sw = measure_text(sub.as_str(), false);
+    let mw = ((measure_text(msg.as_str(), false) as f32) * 0.78) as i16;
+    draw_text_hud_compact((480 - mw) / 2, 108, HALO_AMBER, msg.as_str());
+    let sw = ((measure_text(sub.as_str(), false) as f32) * 0.78) as i16;
     draw_text_hud_compact((480 - sw) / 2, 134, HALO_CYAN_BRIGHT, sub.as_str());
 }
 

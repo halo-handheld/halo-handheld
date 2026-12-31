@@ -489,7 +489,14 @@ unsafe fn ensure_fp_vram_uploaded(
             }
         }
     }
-    let mtex_idx = hdr.muzzle_flash_tex[if (weap.weapon_id as usize) < 4 { weap.weapon_id as usize } else { 0 }];
+    let mslot = if weap.weapon_id == 5 {
+        2usize // Needler uses plasma starburst sprite tinted vivid pink-magenta
+    } else if (weap.weapon_id as usize) < 4 {
+        weap.weapon_id as usize
+    } else {
+        0usize
+    };
+    let mtex_idx = hdr.muzzle_flash_tex[mslot];
     if (mtex_idx as usize) < 64 && (mtex_idx as usize) < textures.len() {
         mask |= 1u64 << mtex_idx;
     }
@@ -640,11 +647,23 @@ pub unsafe fn draw_fp_weapon_rig(
         return None;
     }
 
-    // Select matching real Bungie `antr` clip (falling back cleanly to Idle if a clip is absent)
+    // Select matching real Bungie `antr` clip (falling back cleanly to Idle if a clip is absent).
+    // Retail Halo CE omits `first-person put-away` on 7 of 8 weapons (only AR has one); when absent,
+    // we smoothly lower the weapon during the 11-tick PutAway window instead of freezing in Idle!
     let want_kind = world.fp_weapon.active_clip_kind() as u8;
-    let clip = clips
-        .iter()
-        .find(|c| c.kind == want_kind)
+    let exact_clip = clips.iter().find(|c| c.kind == want_kind);
+    let synth_putaway = exact_clip.is_none() && world.fp_weapon.state == FpAnimState::PutAway;
+    let clip = exact_clip
+        .or_else(|| {
+            // If an older `fp_weapons.hpak` lacks `Overheated`/`OverheatExit`/`FireCharged`, fall back smartly
+            if want_kind == 13 || want_kind == 14 {
+                clips.iter().find(|c| c.kind == 3)
+            } else if want_kind == 16 {
+                clips.iter().find(|c| c.kind == 2)
+            } else {
+                None
+            }
+        })
         .or_else(|| clips.iter().find(|c| c.kind == 0))
         .unwrap_or(&clips[0]);
 
@@ -871,9 +890,15 @@ pub unsafe fn draw_fp_weapon_rig(
     } else {
         (0.0, 0.0)
     };
-    let tx = weap.center[0];
+    let putaway_drop = if synth_putaway {
+        let u = (world.fp_weapon.state_ticks as f32 / (world.fp_weapon.state_duration.max(1) as f32)).clamp(0.0, 1.0);
+        u * u
+    } else {
+        0.0
+    };
+    let tx = weap.center[0] - putaway_drop * 0.05;
     let ty = weap.center[1] + js * jitter_mag;
-    let tz = weap.center[2] + jc * jitter_mag;
+    let tz = weap.center[2] + jc * jitter_mag - putaway_drop * 0.16;
     let base_model_mat = ScePspFMatrix4 {
         x: ScePspFVector4 { x: 0.0, y: 0.0, z: -weap.scale[0], w: 0.0 },
         y: ScePspFVector4 { x: -weap.scale[1], y: 0.0, z: 0.0, w: 0.0 },
@@ -987,7 +1012,7 @@ pub unsafe fn draw_fp_weapon_rig(
     } else if weap.weapon_id == 5 && mag_ammo > 0 {
         (true, [0.40, 0.10, 0.44], [0.55, 0.16, 0.60])
     } else if p.flashlight {
-        (true, [0.22, 0.26, 0.30], [0.26, 0.30, 0.34])
+        (true, [0.13, 0.15, 0.18], [0.16, 0.18, 0.21])
     } else {
         (false, [0.0; 3], [0.0; 3])
     };
@@ -1055,6 +1080,60 @@ pub unsafe fn draw_fp_weapon_rig(
     let mut last_tex: u16 = u16::MAX;
     let mut model_is_base = true;
     let mut lighting_on = false;
+
+    // Active Camo depth-only prepass: writes ONLY frontmost FP Z-buffer depth (0*src + 1*dst leaves
+    // framebuffer pixels untouched), so the translucent camo pass below uses `DepthFunc::Equal` with
+    // zero internal hand/weapon self-overdraw artifacts on real PSP-3000 hardware!
+    if p.active_camo_ticks > 0 {
+        sys::sceGuDisable(GuState::Texture2D);
+        sys::sceGuDisable(GuState::Lighting);
+        sys::sceGuEnable(GuState::Blend);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, 0x0000_0000, 0x00FF_FFFF);
+        sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+        sys::sceGuDepthMask(0);
+        sys::sceGuEnable(GuState::CullFace);
+        for part in parts {
+            let vcnt = part.vert_count as usize;
+            let voff = part.vert_off as usize;
+            if vcnt < 3 || voff >= bytes.len() || part.blend != FP_BLEND_OPAQUE {
+                continue;
+            }
+            let vptr = bytes.as_ptr().add(voff) as *const c_void;
+            let bc = (part.bone_count as usize).min(8);
+            let has_normals = (part._pad[1] & FP_PART_FLAG_NORMALS) != 0;
+            let compacted = part._pad[0] != 0;
+            let norm_flag = if has_normals { VertexType::NORMAL_8BIT } else { VertexType::empty() };
+            let draw_vtype_bits = if compacted && bc == 1 {
+                let gb0 = (part.bone_map[0] as usize).min(ncnt - 1);
+                let rigid_m = mul_psp_mat(&base_model_mat, &ge_bones[gb0]);
+                sys::sceGuSetMatrix(MatrixMode::Model, &rigid_m);
+                model_is_base = false;
+                (VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | norm_flag | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D).bits()
+            } else {
+                if !model_is_base {
+                    sys::sceGuSetMatrix(MatrixMode::Model, &base_model_mat);
+                    model_is_base = true;
+                }
+                let bone_n = if compacted { bc.max(1) } else { 8 };
+                for k in 0..bone_n {
+                    let gb = if k < bc { (part.bone_map[k] as usize).min(ncnt - 1) } else { 0 };
+                    sys::sceGuBoneMatrix(k as u32, &ge_bones[gb]);
+                }
+                let wv = if compacted { weights_vtype(bc) } else { VertexType::WEIGHT_8BIT | VertexType::WEIGHTS8 };
+                (wv | VertexType::TEXTURE_16BIT | VertexType::COLOR_5650 | norm_flag | VertexType::VERTEX_16BIT | VertexType::TRANSFORM_3D).bits()
+            };
+            sys::sceGuDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::from_bits_truncate(draw_vtype_bits),
+                vcnt as i32,
+                ptr::null_mut(),
+                vptr,
+            );
+        }
+        sys::sceGuEnable(GuState::Texture2D);
+        sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
+        sys::sceGuDisable(GuState::Blend);
+    }
 
     for part in parts {
         let vcnt = part.vert_count as usize;
@@ -1151,10 +1230,12 @@ pub unsafe fn draw_fp_weapon_rig(
                     let inv_fix = (inv << 16) | (inv << 8) | inv;
                     sys::sceGuEnable(GuState::Blend);
                     sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, c_fix, inv_fix);
+                    sys::sceGuDepthFunc(DepthFunc::Equal);
                     sys::sceGuDepthMask(1);
                 } else {
                     sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                     sys::sceGuDisable(GuState::Blend);
+                    sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
                     sys::sceGuDepthMask(0);
                 }
                 if part.special != FP_SPECIAL_NONE {
@@ -1291,6 +1372,8 @@ pub unsafe fn draw_fp_weapon_rig(
     }
 
     // Restore unlit single-color GE state before hardware env-map pass & emissive muzzle flash!
+    sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+    sys::sceGuDepthMask(0);
     if lighting_on {
         sys::sceGuDisable(GuState::Lighting);
         sys::sceGuLightMode(LightMode::SingleColor);
@@ -1427,7 +1510,14 @@ pub unsafe fn draw_fp_weapon_rig(
     let plasma_charging = weap.weapon_id == 3 && p.plasma_charge > 0.08;
     let plasma_heating = weap.weapon_id == 2 && p.plasma_heat > 0.12;
     if weap.weapon_id != 8 && (p.fire_anim_ticks >= flash_thresh || plasma_charging || plasma_heating) {
-        let mtex_idx = hdr.muzzle_flash_tex[if (weap.weapon_id as usize) < 4 { weap.weapon_id as usize } else { 0 }];
+        let mslot = if weap.weapon_id == 5 {
+        2usize // Needler uses plasma starburst sprite tinted vivid pink-magenta
+    } else if (weap.weapon_id as usize) < 4 {
+        weap.weapon_id as usize
+    } else {
+        0usize
+    };
+    let mtex_idx = hdr.muzzle_flash_tex[mslot];
         if let Some(td) = textures.get(mtex_idx as usize) {
             // Convert Halo camera space -> PSP View space (`psp_x = -hy, psp_y = +hz, psp_z = -hx`)
             let px = -mh[1];
@@ -1490,6 +1580,18 @@ pub unsafe fn draw_fp_weapon_rig(
                     (if is_peak { 0.058 } else { 0.038 }, if is_peak { 0xF0FF_C040 } else { 0xA0FF_9828 })
                 } else if weap.weapon_id == 3 {
                     (if is_peak { 0.062 } else { 0.040 }, if is_peak { 0xF060_FF80 } else { 0xA038_E850 })
+                } else if weap.weapon_id == 5 {
+                    // Iconic Halo CE Covenant Needler neon pink-magenta crystal muzzle flash!
+                    (if is_peak { 0.052 } else { 0.034 }, if is_peak { 0xF0FF_54FF } else { 0xA0E0_34E0 })
+                } else if weap.weapon_id == 6 {
+                    // M41 SPNKr Rocket Launcher heavy fiery ignition flash!
+                    (if is_peak { 0.092 } else { 0.064 }, if is_peak { 0xF448_A8FF } else { 0xA824_70E8 })
+                } else if weap.weapon_id == 7 {
+                    // M90 Shotgun wide close-range muzzle burst!
+                    (if is_peak { 0.082 } else { 0.056 }, if is_peak { 0xF0C0_E8FF } else { 0x9C88_C0F0 })
+                } else if weap.weapon_id == 4 {
+                    // S2 AM Sniper Rifle crisp bright flash
+                    (if is_peak { 0.066 } else { 0.042 }, if is_peak { 0xF0E8_F6FF } else { 0x98B8_DCFF })
                 } else {
                     (if is_peak { 0.048 } else { 0.034 }, if is_peak { 0xE8D8_F2FF } else { 0x90A0_D4FF })
                 };

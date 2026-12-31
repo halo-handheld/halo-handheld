@@ -568,27 +568,30 @@ impl Driver for NetworkDuel<'_> {
                 } else {
                     None
                 };
-                let shot_deltas = self.duel.world.restore_arena_vehicles_ex(&vehicles, vcol, suppress_fire_veh);
-                if let Some(vi) = suppress_fire_veh {
-                    self.pred.veh_unacked_shots = self.pred.veh_unacked_shots.saturating_sub(shot_deltas[vi]);
-                    if self.pred.veh_unacked_shots == 0 {
-                        self.pred.veh_unacked_ttl = 0;
+                let is_ff_snap = matches!(objective, halo_net::play::objective::ObjectiveState::Firefight(_));
+                if !is_ff_snap {
+                    let shot_deltas = self.duel.world.restore_arena_vehicles_ex(&vehicles, vcol, suppress_fire_veh);
+                    if let Some(vi) = suppress_fire_veh {
+                        self.pred.veh_unacked_shots = self.pred.veh_unacked_shots.saturating_sub(shot_deltas[vi]);
+                        if self.pred.veh_unacked_shots == 0 {
+                            self.pred.veh_unacked_ttl = 0;
+                        }
                     }
-                }
-                if !first {
-                    for vi in 0..halo_net::play::vehicles::ARENA_VEHICLES {
-                        self.veh_motions[vi].push(
-                            prev_tick,
-                            &prev_vehicles[vi],
-                            tick,
-                            &self.duel.world.vehicles[vi],
-                            snap_dt_ms,
-                            true,
-                        );
+                    if !first {
+                        for vi in 0..halo_net::play::vehicles::ARENA_VEHICLES {
+                            self.veh_motions[vi].push(
+                                prev_tick,
+                                &prev_vehicles[vi],
+                                tick,
+                                &self.duel.world.vehicles[vi],
+                                snap_dt_ms,
+                                true,
+                            );
+                        }
+                    } else {
+                        self.veh_motions = core::array::from_fn(|_| vehicle_motion::VehicleMotion::default());
+                        self.veh_smooth.reset();
                     }
-                } else {
-                    self.veh_motions = core::array::from_fn(|_| vehicle_motion::VehicleMotion::default());
-                    self.veh_smooth.reset();
                 }
                 self.flights.restore_arena(
                     self.duel.world,
@@ -935,6 +938,27 @@ impl NetworkDuel<'_> {
     /// `zoom_level` directly inside `Biped::apply_look`.
     pub fn scales_zoom_in_movement(&self) -> bool {
         self.ticket.seat == Seat::Guest
+    }
+
+    /// Client-local helmet flashlight setter for dark online co-op maps (`ff_spark`) — zero wire overhead.
+    pub fn set_local_flashlight(&mut self, on: bool) {
+        let lseat = self.local_seat();
+        let w = &mut *self.duel.world;
+        if lseat < w.bipeds.len() {
+            w.bipeds[lseat].flashlight = on;
+        }
+    }
+
+    /// Client-local helmet flashlight toggle for dark online co-op maps (`ff_spark`) with click SFX.
+    pub fn toggle_local_flashlight(&mut self, play_sfx: bool) {
+        let lseat = self.local_seat();
+        let w = &mut *self.duel.world;
+        if lseat < w.bipeds.len() {
+            w.bipeds[lseat].flashlight = !w.bipeds[lseat].flashlight;
+            if play_sfx {
+                w.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+            }
+        }
     }
 
     /// Apply local `[SELECT]` scope toggle and Offline-identical descope rules
@@ -1345,7 +1369,7 @@ impl NetworkDuel<'_> {
             kills[i] = self.duel.world.bipeds[i].kills;
             deaths[i] = self.duel.world.bipeds[i].deaths;
         }
-        let Some(res) = (if self.ticket.rules.mode.is_objective() {
+        let Some(res) = (if self.ticket.rules.mode.is_objective() || self.ticket.rules.mode.is_firefight() {
             let winner = self.duel.world.mp_winner;
             if winner >= 0 {
                 ArenaRoundResult::from_objective(
@@ -2595,8 +2619,16 @@ impl Duel<'_> {
             remotes,
             pickups: self.items.snapshot(self.world()),
             projectiles: projectiles::snapshot_arena(self.world(), self.player_count)?,
-            vehicles: self.world().snapshot_arena_vehicles(),
-            objective: self.world().mp_objective.to_wire(self.world().mp_config.mode, self.player_count),
+            vehicles: if self.world().mp_config.mode.is_firefight() {
+                halo_net::play::vehicles::ArenaVehicles::default()
+            } else {
+                self.world().snapshot_arena_vehicles()
+            },
+            objective: if self.world().mp_config.mode.is_firefight() {
+                halo_net::play::objective::ObjectiveState::Firefight(self.world().snapshot_wire_firefight())
+            } else {
+                self.world().mp_objective.to_wire(self.world().mp_config.mode, self.player_count)
+            },
             effects: self.effects,
         })
     }

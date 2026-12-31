@@ -19,6 +19,7 @@ pub const MAX_SOUND_EVENTS: usize = 16;
 
 pub const TEAM_HUMAN: u8 = 0;
 pub const TEAM_COVENANT: u8 = 1;
+pub const TEAM_FLOOD: u8 = 2;
 pub const ACTOR_MARINE: u8 = 0;
 pub const ACTOR_CREWMAN: u8 = 1;
 pub const ACTOR_ELITE: u8 = 2;
@@ -29,11 +30,39 @@ pub const ACTOR_MARINE_UNARMORED: u8 = 6;
 pub const ACTOR_SPARTAN_BOT: u8 = 7;
 pub const ACTOR_HUNTER: u8 = 8;
 pub const ACTOR_JOHNSON: u8 = 9;
+pub const ACTOR_FLOOD_COMBAT_HUMAN: u8 = 10;
+pub const ACTOR_FLOOD_COMBAT_ELITE: u8 = 11;
+pub const ACTOR_FLOOD_CARRIER: u8 = 12;
+pub const ACTOR_FLOOD_INFECTION: u8 = 13;
 
 /// True for all authentic Covenant combatant archetypes (never human Marines/Crewmen/Spartan bots).
 #[inline]
 pub const fn is_covenant_actor(actor_kind: u8) -> bool {
     matches!(actor_kind, ACTOR_ELITE | ACTOR_GRUNT | ACTOR_JACKAL | ACTOR_HUNTER)
+}
+
+/// True for all Halo CE Flood parasite archetypes (Combat Human/Elite, Carrier, Infection).
+#[inline]
+pub const fn is_flood_actor(actor_kind: u8) -> bool {
+    matches!(
+        actor_kind,
+        ACTOR_FLOOD_COMBAT_HUMAN
+            | ACTOR_FLOOD_COMBAT_ELITE
+            | ACTOR_FLOOD_CARRIER
+            | ACTOR_FLOOD_INFECTION
+    )
+}
+
+/// True for bipedal Flood Combat Forms (Human & Shielded Elite) capable of weapons, leaps, and whip-melee.
+#[inline]
+pub const fn is_flood_combat_actor(actor_kind: u8) -> bool {
+    matches!(actor_kind, ACTOR_FLOOD_COMBAT_HUMAN | ACTOR_FLOOD_COMBAT_ELITE)
+}
+
+/// True for hostile Firefight enemy factions (Covenant on `ff_halo`, Flood on `ff_spark`).
+#[inline]
+pub const fn is_firefight_enemy_team(team: u8) -> bool {
+    team == TEAM_COVENANT || team == TEAM_FLOOD
 }
 
 /// Enforce Halo CE Covenant arsenal law: Covenant AI NEVER wield human weapons (`AR`, `Pistol`,
@@ -107,7 +136,7 @@ pub struct AiState {
     /// Slice of `PackFiringPos` belonging to this actor's encounter.
     pub fp_slice_start: u16,
     pub fp_slice_count: u16,
-    /// Chosen firing position index (`-1` = none).
+    /// Chosen firing position index (nav node in online Firefight, which has no scripted firing positions) (`-1` = none).
     pub chosen_fp: i16,
     /// Current & next walkable nav node indices (`-1` = unset).
     pub nav_node: i16,
@@ -169,6 +198,22 @@ pub struct AiState {
     /// Recent attacker index (`-1` = none) & persistence ticks so bots immediately return fire at elevated snipers!
     pub revenge_idx: i16,
     pub revenge_ticks: u16,
+    /// Flood Carrier proximity swell countdown before toxic spore detonation (`> 0`: swelling).
+    pub carrier_swell_ticks: u8,
+    /// True once a Flood Carrier has already detonated (prevents double-detonation & double parasite spawns).
+    pub carrier_detonated: bool,
+    /// Flood Combat / Infection Form active parabolic leap timer (`> 0`: preserves airborne leap momentum).
+    pub flood_leap_ticks: u8,
+    /// Authentic Halo CE `units.c:5603` Flood Combat feign-death lie-down timer (`> 0`: downed, about to resurrect!).
+    pub flood_feign_ticks: u8,
+    /// Flood Combat rising-from-prone resurrection timer (`> 0`: playing `ANIM_CLIP_RESURRECT = 63`).
+    pub flood_resurrect_ticks: u8,
+    /// True once a Flood Combat Form has already resurrected once (prevents infinite revives).
+    pub flood_resurrected: bool,
+    /// True when the lethal hit came from Shotgun, Headshot, Sniper, Melee, or Explosive (kills permanently!).
+    pub flood_perma_kill: bool,
+    /// Authentic Halo CE weapon-arm dismemberment: once disarmed, drops its weapon and switches to pure melee rush!
+    pub flood_disarmed: bool,
 }
 
 impl AiState {
@@ -225,6 +270,14 @@ impl AiState {
         repath_cd: 0,
         revenge_idx: -1,
         revenge_ticks: 0,
+        carrier_swell_ticks: 0,
+        carrier_detonated: false,
+        flood_leap_ticks: 0,
+        flood_feign_ticks: 0,
+        flood_resurrect_ticks: 0,
+        flood_resurrected: false,
+        flood_perma_kill: false,
+        flood_disarmed: false,
     };
 }
 
@@ -1667,22 +1720,29 @@ fn actor_sight_range_wu(actor_kind: u8, weapon_kind: u8) -> f32 {
         return 55.0; // Sniper Rifle marksman (~168 m)
     }
     match actor_kind {
-        7 => 42.0,             // Spartan Bot (~128 m base; extends to 82-98 wu vs elevated/revenge snipers!)
-        2 => 40.0,             // Elite (exact `a30.map` actr max_vision = 40.0 wu)
-        0 | 1 | 5 | 6 => 40.0, // Marine / Crewman / Captain (exact `a30.map` max_vision = 40.0 wu)
-        _ => 36.0,             // Grunt / Jackal (`a30.map` max_vision = 40.0 wu, slight outdoor dropoff)
+        7 => 42.0,                                               // Spartan Bot
+        ACTOR_FLOOD_COMBAT_HUMAN | ACTOR_FLOOD_COMBAT_ELITE => 42.0, // Relentless Flood Combat hunters
+        ACTOR_FLOOD_CARRIER => 38.0,                             // Flood Carrier waddler
+        ACTOR_FLOOD_INFECTION => 36.0,                           // Flood Infection swarmer
+        2 => 40.0,                                               // Elite
+        0 | 1 | 5 | 6 => 40.0,                                   // Marine / Crewman / Captain
+        _ => 36.0,                                               // Grunt / Jackal
     }
 }
 
 fn actor_move_speed_wu(actor_kind: u8, behavior: AiBehavior, evading: bool) -> f32 {
     let base = match actor_kind {
-        ACTOR_SPARTAN_BOT => 1.85, // Spartan Bot (agile tactical stride, not hyper-sprint tanking)
-        ACTOR_ELITE => 1.80,       // Elite (agile Covenant warrior)
-        ACTOR_HUNTER => 1.12,      // Hunter (heavy deliberate Mgalekgolo armored march)
-        ACTOR_JOHNSON => 1.62,     // Sergeant Johnson
+        ACTOR_SPARTAN_BOT => 1.85,          // Spartan Bot
+        ACTOR_ELITE => 1.80,                // Elite
+        ACTOR_FLOOD_COMBAT_ELITE => 1.95,   // Flood Elite Combat Form: menacing pursuit speed (fair PSP kiting!)
+        ACTOR_FLOOD_COMBAT_HUMAN => 1.85,   // Flood Human Combat Form: relentless shambling rush!
+        ACTOR_FLOOD_CARRIER => 0.92,        // Flood Carrier Form: slow menacing waddle
+        ACTOR_FLOOD_INFECTION => 2.65,      // Flood Infection Form: tiny fast scurrying swarmer!
+        ACTOR_HUNTER => 1.12,               // Hunter
+        ACTOR_JOHNSON => 1.62,              // Sergeant Johnson
         ACTOR_MARINE | ACTOR_CREWMAN | ACTOR_CAPTAIN | ACTOR_MARINE_UNARMORED => 1.55,
-        ACTOR_JACKAL => 1.22,      // Jackal crouched shield pace
-        _ => 1.25,                 // Grunt
+        ACTOR_JACKAL => 1.22,               // Jackal crouched shield pace
+        _ => 1.25,                          // Grunt
     };
     let mult = if evading {
         1.55
@@ -1921,16 +1981,20 @@ impl World {
         let b = &mut self.bipeds[idx];
         b.team = team;
         b.model_id = match actor_kind {
-            1 => 10,        // Crewman (UNSC Cryo Tech / Sam / Bridge Crew)
-            2 => 3,         // Elite
-            3 => 4,         // Grunt
-            4 => 11,        // Jackal
-            5 => 12,        // Captain Keyes
-            6 => 13,        // Unarmored Marine
-            7 => 14,        // Spartan Bot (Cyborg MJOLNIR MP)
-            8 => 15,        // Hunter (Mgalekgolo heavy armored unit)
-            9 => 17,        // Sergeant Avery Johnson (`sgt_johnson-100`)
-            _ => 5,         // Armored Marine
+            1 => 10,                        // Crewman (UNSC Cryo Tech / Sam / Bridge Crew)
+            2 => 3,                         // Elite
+            3 => 4,                         // Grunt
+            4 => 11,                        // Jackal
+            5 => 12,                        // Captain Keyes
+            6 => 13,                        // Unarmored Marine
+            7 => 14,                        // Spartan Bot (Cyborg MJOLNIR MP)
+            8 => 15,                        // Hunter (Mgalekgolo heavy armored unit)
+            9 => 17,                        // Sergeant Avery Johnson (`sgt_johnson-100`)
+            ACTOR_FLOOD_COMBAT_HUMAN => 20, // Flood Combat Form (Human)
+            ACTOR_FLOOD_COMBAT_ELITE => 21, // Flood Combat Form (Shielded Elite)
+            ACTOR_FLOOD_CARRIER => 22,      // Flood Carrier Form
+            ACTOR_FLOOD_INFECTION => 23,    // Flood Infection Form
+            _ => 5,                         // Armored Marine
         };
         b.grenades = 0;
         b.plasma_grenades = 0;
@@ -1942,6 +2006,34 @@ impl World {
                 b.shield = 75.0;
                 b.max_shield = 75.0;
                 b.plasma_grenades = 2;
+            }
+            ACTOR_FLOOD_COMBAT_HUMAN => {
+                // Authentic tanky Halo CE Flood Human Combat Form (~12 AR rounds or 1-2 close Shotgun blasts)
+                b.health = 115.0;
+                b.max_health = 115.0;
+                b.shield = 0.0;
+                b.max_shield = 0.0;
+            }
+            ACTOR_FLOOD_COMBAT_ELITE => {
+                // Authentic tanky Halo CE Shielded Flood Elite Combat Form (shred 75 shields + 130 HP body)
+                b.health = 130.0;
+                b.max_health = 130.0;
+                b.shield = 75.0;
+                b.max_shield = 75.0;
+            }
+            ACTOR_FLOOD_CARRIER => {
+                // Flood Carrier Form: bloated spore sac pops reliably if spotted in the mist!
+                b.health = 50.0;
+                b.max_health = 50.0;
+                b.shield = 0.0;
+                b.max_shield = 0.0;
+            }
+            ACTOR_FLOOD_INFECTION => {
+                // Retail `c10.map` Flood Infection Form (`actv body_vitality = 0.01`): always pops cleanly in 1 hit!
+                b.health = 1.0;
+                b.max_health = 1.0;
+                b.shield = 0.0;
+                b.max_shield = 0.0;
             }
             7 => {
                 // MP Spartan Bot
@@ -1988,7 +2080,7 @@ impl World {
                 b.grenades = 1;
             }
         }
-        if team == TEAM_COVENANT && actor_kind != 7 {
+        if is_firefight_enemy_team(team) && actor_kind != 7 && actor_kind != ACTOR_FLOOD_INFECTION {
             let difficulty = self.difficulty as usize;
             let vscale = self.gameplay.diff_enemy_vitality[difficulty];
             let shield_scale = self.gameplay.diff_enemy_shield[difficulty];
@@ -2015,6 +2107,11 @@ impl World {
             };
             b.weapons[0] = cov_slot;
             b.weapons[1] = cov_slot;
+            b.active_weapon = 0;
+        } else if is_flood_combat_actor(actor_kind) && weapon_kind <= 7 {
+            let flood_slot = default_mp_bot_slot(weapon_kind);
+            b.weapons[0] = flood_slot;
+            b.weapons[1] = flood_slot;
             b.active_weapon = 0;
         }
 
@@ -2046,6 +2143,11 @@ impl World {
             0
         };
         ai.strafe_dir = if (idx & 1) == 0 { 1 } else { -1 };
+        if is_flood_combat_actor(actor_kind) || actor_kind == ACTOR_FLOOD_INFECTION {
+            // Brief 0–5 tick stagger so packs don't leap in identical frame lockstep,
+            // while remaining ready to pounce immediately on entering `2.5..5.5 wu`!
+            ai.jump_cd = (idx as u8) % 6;
+        }
         self.ai[idx] = ai;
         Ok(idx)
     }
@@ -2173,6 +2275,7 @@ impl World {
 
     /// Step 4.3 – 4.7: Advance AI perception, pathfinding, combat, grenades, and tiered scheduler.
     /// Timed separately from `tick_controls_world` so `cpu_ai_ms` measures AI cost directly.
+    #[inline(never)]
     pub fn step_ai(
         &mut self,
         col: CollisionWorld<'_>,
@@ -2296,6 +2399,60 @@ impl World {
         stats
     }
 
+    #[inline(never)]
+    fn update_mp_bot_duel_crouch(
+        &mut self,
+        idx: usize,
+        actor_kind: u8,
+        weapon_kind: u8,
+        can_crouch: bool,
+        dist: f32,
+    ) {
+        if actor_kind != ACTOR_SPARTAN_BOT {
+            return;
+        }
+        if can_crouch
+            && self.bipeds[idx].on_ground
+            && matches!(
+                self.difficulty,
+                pack_format::campaign::Difficulty::Heroic
+                    | pack_format::campaign::Difficulty::Legendary
+            )
+            && matches!(weapon_kind, 1 | 4)
+            && dist > 6.0
+            && dist < 24.0
+        {
+            let cycle = (self.tick_count.wrapping_add((idx as u32) * 19)) % 64;
+            self.bipeds[idx].crouching = cycle < 14;
+        } else {
+            self.bipeds[idx].crouching = false;
+        }
+    }
+
+    #[inline(never)]
+    fn apply_ai_horizontal_velocity(
+        &mut self,
+        idx: usize,
+        actor_kind: u8,
+        nx: f32,
+        ny: f32,
+        spd: f32,
+        dt_scale: u16,
+    ) {
+        // Preserve Flood ballistic leaping velocity mid-air so high athletic lunges carry across the arena!
+        if self.ai[idx].flood_leap_ticks > 0 && !self.bipeds[idx].on_ground {
+            return;
+        }
+        // Retail Halo CE Plasma Stun slowdown (`0.62x`) + crisp AI horizontal steering
+        let eff_spd = if self.bipeds[idx].stun_ticks > 0 { spd * 0.62 } else { spd };
+        let target_vx = nx * eff_spd;
+        let target_vy = ny * eff_spd;
+        let _ = (actor_kind, dt_scale);
+        self.bipeds[idx].vel[0] = target_vx;
+        self.bipeds[idx].vel[1] = target_vy;
+    }
+
+    #[inline(never)]
     fn update_one_ai(
         &mut self,
         idx: usize,
@@ -2318,6 +2475,7 @@ impl World {
         let weapon_kind = self.ai[idx].weapon_kind;
         let is_mp_bot = actor_kind == ACTOR_SPARTAN_BOT
             || pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
+        let is_flood = is_flood_actor(actor_kind);
         let is_unarmed_crew = !is_mp_bot && actor_kind == ACTOR_CREWMAN && weapon_kind != 1;
         let dt_u8 = dt_scale as u8;
 
@@ -2330,6 +2488,45 @@ impl World {
         self.bipeds[idx].melee_cooldown = self.bipeds[idx].melee_cooldown.saturating_sub(dt_u8);
         self.ai[idx].react_ticks = self.ai[idx].react_ticks.saturating_sub(dt_u8);
         self.ai[idx].jump_cd = self.ai[idx].jump_cd.saturating_sub(dt_u8);
+        self.ai[idx].flood_leap_ticks = self.ai[idx].flood_leap_ticks.saturating_sub(dt_u8);
+        if self.bipeds[idx].on_ground && self.ai[idx].flood_leap_ticks < 28 {
+            self.ai[idx].flood_leap_ticks = 0;
+        }
+        // Hold position while a resurrected Flood Combat Form rises back up from prone (`ANIM_CLIP_RESURRECT = 63`)!
+        if self.ai[idx].flood_resurrect_ticks > 0 {
+            self.ai[idx].flood_resurrect_ticks = self.ai[idx].flood_resurrect_ticks.saturating_sub(dt_u8);
+            self.bipeds[idx].vel[0] *= 0.25;
+            self.bipeds[idx].vel[1] *= 0.25;
+            self.bipeds[idx].wake();
+            self.ai[idx].prev_pos = my_pos;
+            return;
+        }
+        // Flood Carrier Form active proximity swell -> toxic green spore detonation + 4-6 Infection Forms!
+        if actor_kind == ACTOR_FLOOD_CARRIER && self.ai[idx].carrier_swell_ticks > 0 {
+            self.bipeds[idx].vel[0] *= 0.45;
+            self.bipeds[idx].vel[1] *= 0.45;
+            self.bipeds[idx].melee_cooldown = self.bipeds[idx].melee_cooldown.max(18);
+            self.bipeds[idx].wake();
+            if (self.tick_count & 1) == 0 {
+                let ang = (self.tick_count as f32) * 1.3;
+                let (sa, ca) = sim_sin_cos(ang);
+                self.spawn_particle(
+                    [my_pos[0] + ca * 0.25, my_pos[1] + sa * 0.25, my_pos[2] + 0.48],
+                    [ca * 0.6, sa * 0.6, 0.9],
+                    0xE044_F058,
+                    0.085,
+                    8,
+                );
+            }
+            if self.ai[idx].carrier_swell_ticks <= dt_u8 {
+                self.ai[idx].carrier_swell_ticks = 0;
+                self.detonate_flood_carrier(idx, col);
+            } else {
+                self.ai[idx].carrier_swell_ticks -= dt_u8;
+            }
+            self.ai[idx].prev_pos = my_pos;
+            return;
+        }
         self.ai[idx].magic_sight_player_ticks = self.ai[idx].magic_sight_player_ticks.saturating_sub(dt_scale);
         self.ai[idx].magic_sight_enc_ticks = self.ai[idx].magic_sight_enc_ticks.saturating_sub(dt_scale);
         self.ai[idx].evade_cd = self.ai[idx].evade_cd.saturating_sub(dt_u8);
@@ -2852,6 +3049,9 @@ impl World {
                     ACTOR_JACKAL => if is_ambush { 16.0f32 } else { 10.0f32 },
                     ACTOR_ELITE => if is_ambush { 14.0f32 } else { 7.0f32 },
                     ACTOR_HUNTER => 14.0f32,
+                    ACTOR_FLOOD_COMBAT_HUMAN | ACTOR_FLOOD_COMBAT_ELITE => 5.0f32,
+                    ACTOR_FLOOD_CARRIER => 6.0f32,
+                    ACTOR_FLOOD_INFECTION => 2.0f32,
                     _ => if is_ambush { 14.0f32 } else { 8.0f32 },
                 };
                 let ticks = ((base_surp * diff_f) as u8).saturating_add((self.next_rand_u32() % 6) as u8);
@@ -2862,6 +3062,23 @@ impl World {
                     self.ai[idx].flee_ticks = 58;
                     self.ai[idx].blind_panic = false;
                     self.audio_queue.push_3d(pack_format::SoundId::GruntFlee, my_pos, 0.85);
+                } else {
+                    // Authentic Halo CE Covenant & Flood enemy-sighted battle cries!
+                    match actor_kind {
+                        ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::EliteAlert, my_pos, 0.95),
+                        ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntAlert, my_pos, 0.88),
+                        ACTOR_JACKAL => self.audio_queue.push_3d(pack_format::SoundId::JackalAlert, my_pos, 0.88),
+                        ACTOR_FLOOD_COMBAT_HUMAN | ACTOR_FLOOD_COMBAT_ELITE => {
+                            self.audio_queue.push_3d(pack_format::SoundId::FloodCombatAlert, my_pos, 0.96);
+                        }
+                        ACTOR_FLOOD_CARRIER => {
+                            self.audio_queue.push_3d(pack_format::SoundId::FloodCarrierAlert, my_pos, 0.94);
+                        }
+                        ACTOR_FLOOD_INFECTION => {
+                            self.audio_queue.push_3d(pack_format::SoundId::FloodInfectionMove, my_pos, 0.72);
+                        }
+                        _ => {}
+                    }
                 }
             } else if switched_tgt && !was_seen {
                 let base_react = if is_mp_bot && ti == self.player_index {
@@ -2992,9 +3209,9 @@ impl World {
             self.ai[idx].perceived_danger += (inst_danger - self.ai[idx].perceived_danger) * alpha;
         }
 
-        // OpenCE `action_avoid.c`: detect landed enemy grenades (Hunters ignore grenades: retail `gren_dive = 0.0`)
+        // OpenCE `action_avoid.c`: detect landed enemy grenades (Hunters & Flood ignore grenades!)
         let mut danger_grenade: Option<[f32; 3]> = None;
-        if actor_kind != ACTOR_HUNTER {
+        if actor_kind != ACTOR_HUNTER && !is_flood {
             for p in &self.projectiles {
                 if p.active
                     && matches!(p.kind, ProjectileKind::FragGrenade | ProjectileKind::PlasmaGrenade)
@@ -3035,7 +3252,7 @@ impl World {
                 // Retail `elite minor/major`: `grenade_attached_chance = 0.30–0.45` -> berserk charge, else panic!
                 if (self.next_rand_u32() % 100) < 40 {
                     self.bipeds[idx].berserk = true;
-                    self.audio_queue.push_3d(pack_format::SoundId::ElitePain, my_pos, 0.95);
+                    self.audio_queue.push_3d(pack_format::SoundId::EliteBerserk, my_pos, 0.98);
                 } else if self.ai[idx].flee_ticks == 0 {
                     self.ai[idx].flee_ticks = 105;
                     self.ai[idx].blind_panic = true;
@@ -3045,7 +3262,7 @@ impl World {
                 || (my_max_shield > 0.0 && my_shield <= 0.0 && close_enemy && self.bipeds[idx].shield_depleted_ticks > 36)
             {
                 self.bipeds[idx].berserk = true;
-                self.audio_queue.push_3d(pack_format::SoundId::ElitePain, my_pos, 0.95);
+                self.audio_queue.push_3d(pack_format::SoundId::EliteBerserk, my_pos, 0.98);
             }
         }
         // OpenCE `actor_type_grunt.c:66-71, 99-108`: Grunt panic on Elite death / stuck plasma / heavy wounds,
@@ -3068,7 +3285,7 @@ impl World {
             if nearby_elite_close && !self.ai[idx].blind_panic && self.ai[idx].flee_ticks > 0 {
                 self.ai[idx].flee_ticks = 0; // Rallied by nearby living Elite!
             }
-        } else if stuck_proj && !is_mp_bot && actor_kind != ACTOR_HUNTER && actor_kind != ACTOR_ELITE {
+        } else if stuck_proj && !is_mp_bot && actor_kind != ACTOR_HUNTER && actor_kind != ACTOR_ELITE && !is_flood {
             self.ai[idx].flee_ticks = 105;
             self.ai[idx].blind_panic = true;
         }
@@ -3076,6 +3293,7 @@ impl World {
         // OpenCE `actions.c:4321-4401`: Reticle-aim / perceived-danger combat roll evade!
         if !is_mp_bot
             && actor_kind != ACTOR_HUNTER
+            && !is_flood
             && !self.bipeds[idx].berserk
             && self.ai[idx].evade_ticks == 0
             && self.ai[idx].evade_cd == 0
@@ -3143,6 +3361,16 @@ impl World {
 
         let new_behavior = if self.bipeds[idx].retreating {
             AiBehavior::Flee
+        } else if is_flood {
+            // Authentic Halo CE `actor_type_flood.c` & `actor_type_carrier.c`:
+            // Flood NEVER flee and NEVER take cover — relentless swarming aggression!
+            if self.ai[idx].alert_ticks == 0 && self.ai[idx].target_idx < 0 {
+                AiBehavior::Idle
+            } else if best_seen.is_some() {
+                AiBehavior::Attack
+            } else {
+                AiBehavior::MoveToFiringPos
+            }
         } else if actor_kind == ACTOR_HUNTER {
             if self.ai[idx].alert_ticks == 0 && self.ai[idx].target_idx < 0 {
                 AiBehavior::Idle
@@ -3211,7 +3439,7 @@ impl World {
         // - Jackals crouch behind their gauntlet shield while advancing/holding (standing slightly while firing/charging)
         // - Grunts crouch intermittently during steady mid-range bursts
         // - Hunters NEVER crouch to hide
-        self.bipeds[idx].crouching = if actor_kind == ACTOR_HUNTER {
+        self.bipeds[idx].crouching = if actor_kind == ACTOR_HUNTER || is_flood {
             false
         } else if duck_for_player_lof {
             true
@@ -3245,6 +3473,7 @@ impl World {
         let flush_grens = if is_cov_actor { self.bipeds[idx].plasma_grenades } else { self.bipeds[idx].grenades };
         if !is_mp_bot
             && !is_unarmed_crew
+            && !is_flood
             && best_seen.is_none()
             && self.ai[idx].target_idx >= 0
             && self.ai[idx].lost_sight_ticks >= 36
@@ -3342,9 +3571,10 @@ impl World {
                         let tpos = self.bipeds[ti].pos;
                         let rdx = tpos[0] - my_pos[0];
                         let rdy = tpos[1] - my_pos[1];
+                        let rdz = tpos[2] - my_pos[2];
                         let inv_r = 1.0 / sqrtf_approx(rdx * rdx + rdy * rdy + 1e-4);
                         let front_dot = (rdx * lcy + rdy * lsy) * inv_r;
-                        if dist <= 1.95 && front_dot > 0.30 {
+                        if dist <= 1.55 && rdz.abs() <= 1.15 && front_dot > 0.35 {
                             let dmg = if ti == self.player_index {
                                 46.0 * self.enemy_damage_multiplier()
                             } else {
@@ -3602,6 +3832,91 @@ impl World {
                             let push = if self.bipeds[idx].berserk { 1.48 } else { 1.0 };
                             Some([my_pos[0] + nx * push * 2.4, my_pos[1] + ny * push * 2.4, my_pos[2]])
                         }
+                    } else if is_flood && !is_mp_bot {
+                        // Authentic Halo CE Flood relentless rush + iconic high leaping melee lunges!
+                        let nx = dx / dist;
+                        let ny = dy / dist;
+                        if self.ai[idx].strafe_ticks == 0 {
+                            self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
+                            self.ai[idx].strafe_ticks = 14 + (self.next_rand_u32() % 20) as u8;
+                        }
+                        let side = self.ai[idx].strafe_dir as f32;
+                        let dz_t = target_pos[2] - my_pos[2];
+                        let want_yaw = lib_atan2(dy, dx);
+                        let dyaw_l = wrap_angle_pi(want_yaw - self.bipeds[idx].yaw);
+                        // Iconic Flood Combat Form parabolic melee lunge (escalated by `FRENZIED` skull in Round 2+!):
+                        let flood_frenzied = self.firefight.is_flood_firefight()
+                            && self.firefight.has_skull(crate::firefight::FF_SKULL_TOUGH_LUCK);
+                        let (lmin, lmax, lvel, lvz, base_lchance) = if actor_kind == ACTOR_FLOOD_COMBAT_HUMAN {
+                            (2.50f32, 5.00f32, 4.30f32, 3.85f32, 42u32)
+                        } else {
+                            (2.20f32, 4.60f32, 4.00f32, 3.70f32, 32u32)
+                        };
+                        let lchance = if flood_frenzied || self.ai[idx].flood_disarmed {
+                            (base_lchance + 22).min(78)
+                        } else {
+                            base_lchance
+                        };
+                        if is_flood_combat_actor(actor_kind)
+                            && self.bipeds[idx].on_ground
+                            && self.ai[idx].jump_cd == 0
+                            && dist >= lmin
+                            && dist <= lmax
+                            && dz_t.abs() <= 2.4
+                            && dyaw_l.abs() < 0.78
+                            && (self.next_rand_u32() % 100) < lchance
+                        {
+                            let probe = [my_pos[0] + nx * 2.0, my_pos[1] + ny * 2.0, my_pos[2]];
+                            let path_clear = col.tris.is_empty()
+                                || crate::collision::check_wall_segment(my_pos, probe, col.without_props()).is_none();
+                            if path_clear {
+                                let hspd = (dist * 1.05).clamp(lvel * 0.85, lvel * 1.10);
+                                self.bipeds[idx].vel[0] = nx * hspd;
+                                self.bipeds[idx].vel[1] = ny * hspd;
+                                self.bipeds[idx].vel[2] = lvz;
+                                self.bipeds[idx].on_ground = false;
+                                self.bipeds[idx].dropship_safe_fall_ticks = 75;
+                                self.ai[idx].flood_leap_ticks = 36; // 36..=31 LEAP_START -> 30..=1 LEAP_AIRBORNE/LEAP_MELEE
+                                self.ai[idx].jump_cd = if flood_frenzied {
+                                    72 + ((self.next_rand_u32() % 34) as u8)
+                                } else {
+                                    105 + ((self.next_rand_u32() % 50) as u8)
+                                };
+                                self.audio_queue.push_3d(pack_format::SoundId::FloodCombatLeap, my_pos, 0.96);
+                            }
+                        } else if actor_kind == ACTOR_FLOOD_INFECTION
+                            && self.bipeds[idx].on_ground
+                            && self.ai[idx].jump_cd == 0
+                            && dist >= 1.00
+                            && dist <= 3.60
+                            && dz_t.abs() <= 1.6
+                            && (self.next_rand_u32() % 100) < 70
+                        {
+                            let probe = [my_pos[0] + nx * 1.4, my_pos[1] + ny * 1.4, my_pos[2]];
+                            let path_clear = col.tris.is_empty()
+                                || crate::collision::check_wall_segment(my_pos, probe, col.without_props()).is_none();
+                            if path_clear {
+                                let hspd = (dist * 1.35).clamp(3.0, 4.6);
+                                self.bipeds[idx].vel[0] = nx * hspd;
+                                self.bipeds[idx].vel[1] = ny * hspd;
+                                self.bipeds[idx].vel[2] = 2.65;
+                                self.bipeds[idx].on_ground = false;
+                                self.bipeds[idx].dropship_safe_fall_ticks = 45;
+                                self.ai[idx].flood_leap_ticks = 22;
+                                self.ai[idx].jump_cd = 24 + ((self.next_rand_u32() % 20) as u8);
+                                self.audio_queue.push_3d(pack_format::SoundId::FloodInfectionMove, my_pos, 0.78);
+                            }
+                        }
+                        let (push, strafe_w) = match actor_kind {
+                            ACTOR_FLOOD_CARRIER => (1.00f32, 0.0f32),
+                            ACTOR_FLOOD_INFECTION => (1.18f32, 0.34f32),
+                            _ => (1.15f32, 0.24f32),
+                        };
+                        Some([
+                            my_pos[0] + (nx * push - ny * side * strafe_w) * 2.4,
+                            my_pos[1] + (ny * push + nx * side * strafe_w) * 2.4,
+                            my_pos[2],
+                        ])
                     } else {
                         let long_fp = if dist > 9.0 && self.ai[idx].fp_slice_count > 0 {
                             self.pick_firing_pos(idx, target_pos, firing_positions, false, col)
@@ -3667,8 +3982,8 @@ impl World {
                                         },
                                     };
                                     let wants_melee_rush = self.ai[idx].melee_cd == 0
-                                        && ((weapon_kind != 4 && (dist < 3.5 || (dist < 4.6 && tgt_low_shield)))
-                                            || (weapon_kind == 4 && dist < 2.6));
+                                        && ((weapon_kind != 4 && (dist < 3.4 || (dist < 4.5 && tgt_low_shield)))
+                                            || (weapon_kind == 4 && dist < 2.2));
                                     let (push, strafe_w) = if self.bipeds[idx].berserk {
                                         (1.25, 0.20)
                                     } else if wants_melee_rush {
@@ -3694,10 +4009,17 @@ impl World {
                                         && dist < 16.0
                                         && (self.next_rand_u32() % 100) < 6
                                     {
-                                        self.bipeds[idx].vel[2] = 2.95;
+                                        self.bipeds[idx].vel[2] = 3.25;
                                         self.bipeds[idx].on_ground = false;
                                         self.ai[idx].jump_cd = 95 + ((self.next_rand_u32() % 75) as u8);
                                     }
+                                    self.update_mp_bot_duel_crouch(
+                                        idx,
+                                        actor_kind,
+                                        weapon_kind,
+                                        obj_plan.role != BotObjectiveRole::CtfCarryHome,
+                                        dist,
+                                    );
                                     let cand = [
                                         my_pos[0] + (nx * push - ny * side * strafe_w) * 2.4,
                                         my_pos[1] + (ny * push + nx * side * strafe_w) * 2.4,
@@ -4022,9 +4344,24 @@ impl World {
             goal_pos
         };
 
-        if let Some(gp) = goal_pos {
+        // A path to the player directly above us can terminate under the deck.
+        // Route to a walkable firing position instead. Keep higher-priority evasions.
+        let fort = self.firefight.coop_online && is_cov_actor
+            && self.ai[idx].target_idx >= 0 && target_pos[2] > my_pos[2] + 1.5
+            && danger_grenade.is_none() && dodge_goal.is_none() && !dodging_veh;
+        let approach = if fort && firing_positions.is_empty() {
+            if (self.tick_count as usize + idx * 7) % 30 == 0 {
+                self.ai[idx].chosen_fp = fort_firing_position(my_pos, target_pos, nav_nodes, col)
+                    .and_then(|n| i16::try_from(n).ok()).unwrap_or(-1);
+                self.ai[idx].repath_cd = 0;
+            }
+            nav_nodes.get(self.ai[idx].chosen_fp as usize).map(|n| n.centroid)
+        } else {
+            None
+        };
+        if let Some(gp) = approach.or(goal_pos) {
             let mut nav_node = self.ai[idx].nav_node;
-            let use_nav = (new_behavior != AiBehavior::Attack || obj_commit_nav)
+            let use_nav = (approach.is_some() || new_behavior != AiBehavior::Attack || obj_commit_nav)
                 && danger_grenade.is_none()
                 && !dodging_veh
                 && (dist_sq_3(my_pos, gp) > 2.5 * 2.5 || (my_pos[2] - gp[2]).abs() > 0.95)
@@ -4211,6 +4548,7 @@ impl World {
                 dx = dx / d + sep_x;
                 dy = dy / d + sep_y;
 
+                let prev_stuck = self.ai[idx].stuck_ticks;
                 let moved_sq = dist_sq_3(my_pos, self.ai[idx].prev_pos);
                 if moved_sq < 0.0018 {
                     self.ai[idx].stuck_ticks = self.ai[idx].stuck_ticks.saturating_add(dt_u8);
@@ -4234,6 +4572,13 @@ impl World {
                         self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
                         if is_mp_bot {
                             self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(2);
+                            if new_behavior == AiBehavior::MoveToFiringPos
+                                && best_seen.is_none()
+                                && self.ai[idx].target_idx >= 0
+                            {
+                                self.ai[idx].alert_ticks = 0;
+                                self.ai[idx].target_idx = -1;
+                            }
                         }
                         self.ai[idx].nav_node = -1;
                         self.ai[idx].stuck_ticks = self.ai[idx].stuck_ticks.max(18);
@@ -4338,11 +4683,21 @@ impl World {
                     dx = if y_err.abs() > 0.05 { want_x * 0.20 } else { want_x };
                     dy = (y_err * 9.0).clamp(-1.8, 1.8);
                 } else if self.ai[idx].stuck_ticks >= 6 {
-                    if self.ai[idx].stuck_ticks == 6 || self.ai[idx].stuck_ticks == 18 {
+                    let st = self.ai[idx].stuck_ticks;
+                    let crossed_6 = prev_stuck < 6 && st >= 6;
+                    let crossed_18 = prev_stuck < 18 && st >= 18;
+                    if crossed_6 || crossed_18 {
                         self.ai[idx].strafe_dir = -self.ai[idx].strafe_dir;
-                        if self.ai[idx].stuck_ticks >= 18 {
+                        if crossed_18 {
                             if is_mp_bot {
                                 self.ai[idx].patrol_wp = self.ai[idx].patrol_wp.wrapping_add(1);
+                                if new_behavior == AiBehavior::MoveToFiringPos
+                                    && best_seen.is_none()
+                                    && self.ai[idx].target_idx >= 0
+                                {
+                                    self.ai[idx].alert_ticks = 0;
+                                    self.ai[idx].target_idx = -1;
+                                }
                             }
                             self.ai[idx].has_waypoint = false;
                             self.ai[idx].nav_node = -1;
@@ -4356,14 +4711,15 @@ impl World {
                     // Jump once at tick 9 WITHOUT zeroing `stuck_ticks` so tick 12 (`nav_node = -1`)
                     // and tick 18 (`patrol_wp += 1`) actually fire if the MP Spartan bot is blocked on a rail/curb!
                     // Retail Halo CE (`actor_moving.c`): Covenant & Campaign AI NEVER vertical-hop on obstacles.
+                    let crossed_jump = (prev_stuck < 9 && st >= 9) || (prev_stuck < 22 && st >= 22);
                     if actor_kind == ACTOR_SPARTAN_BOT
                         && self.bipeds[idx].on_ground
-                        && (self.ai[idx].stuck_ticks == 9 || self.ai[idx].stuck_ticks == 22)
+                        && crossed_jump
                     {
-                        self.bipeds[idx].vel[2] = 2.65;
+                        self.bipeds[idx].vel[2] = 3.05;
                         self.bipeds[idx].on_ground = false;
                     }
-                    if self.ai[idx].stuck_ticks >= 26 {
+                    if st >= 26 {
                         self.ai[idx].stuck_ticks = 0;
                     }
                 }
@@ -4421,8 +4777,7 @@ impl World {
                         }
                     }
                 }
-                self.bipeds[idx].vel[0] = nx * spd;
-                self.bipeds[idx].vel[1] = ny * spd;
+                self.apply_ai_horizontal_velocity(idx, actor_kind, nx, ny, spd, dt_scale);
                 if self.bipeds[idx].on_ladder {
                     // Actively climb/descend ladders instead of hovering motionless with gravity disabled!
                     self.bipeds[idx].vel[2] = if waypoint[2] >= my_pos[2] - 0.15 { 1.95 } else { -1.65 };
@@ -4481,6 +4836,25 @@ impl World {
             let t_vel = target_veh.map_or(self.bipeds[ti].vel, |vi| self.vehicles[vi].vel);
             let vs_player = ti == self.player_index;
 
+            // Authentic Halo CE Covenant & Flood combat chatter!
+            if !is_mp_bot && dist < 30.0 && ((self.tick_count.wrapping_add((idx as u32) * 53)) % 240) == 0 {
+                match actor_kind {
+                    ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::EliteAlert, my_pos, 0.92),
+                    ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntAlert, my_pos, 0.84),
+                    ACTOR_JACKAL => self.audio_queue.push_3d(pack_format::SoundId::JackalAlert, my_pos, 0.84),
+                    ACTOR_FLOOD_COMBAT_HUMAN | ACTOR_FLOOD_COMBAT_ELITE => {
+                        self.audio_queue.push_3d(pack_format::SoundId::FloodCombatAlert, my_pos, 0.92);
+                    }
+                    ACTOR_FLOOD_CARRIER => {
+                        self.audio_queue.push_3d(pack_format::SoundId::FloodCarrierAlert, my_pos, 0.90);
+                    }
+                    ACTOR_FLOOD_INFECTION => {
+                        self.audio_queue.push_3d(pack_format::SoundId::FloodInfectionMove, my_pos, 0.65);
+                    }
+                    _ => {}
+                }
+            }
+
             // Species/Weapon burst profile:
             // - MP Spartan Bots (`is_mp_bot`): exact tuned MP Utility AI cadences (zero regression!)
             // - Campaign AI (`!is_mp_bot`): retail Bungie Halo CE `a10`/`a30`/`b30` `actv` cadences!
@@ -4500,6 +4874,12 @@ impl World {
             } else {
                 match (actor_kind, weapon_kind) {
                     (ACTOR_HUNTER, _) => (1u8, 20u8, 68u8, 12.5f32, 0.075f32, 0.28f32),
+                    (ACTOR_FLOOD_COMBAT_HUMAN | ACTOR_FLOOD_COMBAT_ELITE, 6) => (1u8, 45u8, 128u8, 14.5f32, 0.200f32, 0.14f32), // Iconic CE M41 Rocket Flood (slow, readable, dodgeable!)
+                    (ACTOR_FLOOD_COMBAT_HUMAN | ACTOR_FLOOD_COMBAT_ELITE, 7) => (1u8, 36u8, 92u8, 28.0f32, 0.380f32, 0.10f32), // Flood M90 Shotgun (wild erratic hip-fire)
+                    (ACTOR_FLOOD_COMBAT_HUMAN, 1) => (2u8, 11u8, 84u8, 24.0f32, 0.390f32, 0.10f32), // Flood Human Pistol (unsteady zombie aim)
+                    (ACTOR_FLOOD_COMBAT_HUMAN, _) => (3u8, 5u8, 80u8, 20.0f32, 0.440f32, 0.10f32), // Flood Human AR wild hip spray
+                    (ACTOR_FLOOD_COMBAT_ELITE, 5) => (3u8, 7u8, 86u8, 10.0f32, 0.410f32, 0.10f32), // Flood Elite Needler
+                    (ACTOR_FLOOD_COMBAT_ELITE, _) => (3u8, 7u8, 82u8, if vs_player { 9.8f32 } else { 12.5f32 }, 0.400f32, 0.10f32), // Flood Elite Plasma Rifle (loose spray)
                     (ACTOR_ELITE, 5) => (4u8, 5u8, 52u8, 11.0f32, 0.210f32, 0.56f32), // Elite Needler
                     (ACTOR_ELITE, _) => (4u8, 5u8, 42u8, if vs_player { 10.0f32 } else { 13.0f32 }, 0.165f32, 0.50f32), // Elite Plasma Rifle
                     (ACTOR_GRUNT, 5) => (4u8, 6u8, 50u8, 10.5f32, 0.220f32, 0.44f32), // Grunt Needler
@@ -4620,12 +5000,29 @@ impl World {
             }
 
             if new_behavior == AiBehavior::Attack && !is_unarmed_crew && !self.ai[idx].blind_panic {
+                // 0. Flood Carrier Form: retail `c20.map` `prox_berserk=2.00..2.60`, `suicide_sensing_dist=3.70`
+                //    visible ~0.6s swell windup (`ANIM_CLIP_MELEE_RIFLE = 38` + `FloodCarrierSwell`) -> belly-flop pop!
+                if actor_kind == ACTOR_FLOOD_CARRIER && !is_mp_bot {
+                    let close_det = dist <= 2.60 && dz.abs() <= 1.40;
+                    let wounded_det =
+                        my_health < self.bipeds[idx].max_health * 0.25 && dist <= 3.70 && dz.abs() <= 1.60;
+                    if close_det || wounded_det {
+                        self.ai[idx].carrier_swell_ticks = 18;
+                        self.bipeds[idx].melee_cooldown = 22;
+                        self.bipeds[idx].anim_clip = pack_format::ANIM_CLIP_MELEE_RIFLE;
+                        self.bipeds[idx].anim_phase = 0.0;
+                        self.audio_queue.push_3d(pack_format::SoundId::FloodCarrierSwell, my_pos, 1.0);
+                    }
+                    return;
+                }
+
                 // 1. Hunter committed Matador Shield-Bash Lunge & Fuel Rod Cannon (`actor_type_hunter.c`)!
                 if actor_kind == ACTOR_HUNTER && !is_mp_bot {
                     let lunge_trigger_r = if self.bipeds[idx].berserk { 8.5f32 } else { 4.5f32 };
                     if dist <= lunge_trigger_r && self.ai[idx].melee_cd == 0 && dyaw.abs() < 0.65 {
                         self.ai[idx].lunge_yaw = want_yaw;
                         self.ai[idx].lunge_ticks = if self.bipeds[idx].berserk { 24 } else { 18 };
+                        self.bipeds[idx].melee_cooldown = 36;
                         self.ai[idx].charge_windup_ticks = 0;
                         self.audio_queue.push_3d(pack_format::SoundId::HunterPain, my_pos, 0.98);
                         return;
@@ -4681,20 +5078,61 @@ impl World {
                     return;
                 }
 
-                // 2. Melee attacks (MP Bots & Elites up to 2.05 wu; campaign Marines only point-blank desperation <= 1.45 wu!)
+                // 2. Melee attacks — parity with human player reach (`lib.rs:4471` / `units.c:8940`):
+                //    MP Spartan bots match human `1.20 wu` (`1.22` flag), Elites `1.35 wu`, Marines `1.15 wu`,
+                //    strictly requiring frontal facing (`|dyaw| <= 1.05`), vertical overlap (`|dz| <= 0.95`),
+                //    and unobstructed LOS so bots never smack across rooms or through walls!
                 let carrying_flag = self.mp_objective.is_carrying_objective_weapon(idx);
+                let flood_leaping = is_flood_combat_actor(actor_kind) && self.ai[idx].flood_leap_ticks > 0;
                 let melee_reach = if carrying_flag {
-                    1.25f32
-                } else if is_mp_bot || actor_kind == ACTOR_ELITE {
-                    2.05f32
+                    1.22f32
+                } else if is_mp_bot {
+                    1.20f32
+                } else if is_flood_combat_actor(actor_kind) {
+                    if flood_leaping { 1.85f32 } else { 1.65f32 } // Iconic Halo CE Flood Combat whip / leap-melee reach!
+                } else if actor_kind == ACTOR_FLOOD_INFECTION {
+                    1.22f32 // Flood Infection Form leap-bite latch!
+                } else if actor_kind == ACTOR_ELITE {
+                    1.35f32
                 } else if matches!(actor_kind, ACTOR_MARINE | ACTOR_MARINE_UNARMORED | ACTOR_JOHNSON | ACTOR_CAPTAIN) {
-                    1.45f32
+                    1.15f32
                 } else {
-                    0.0f32 // Grunts & Jackals NEVER melee!
+                    0.0f32 // Grunts, Jackals & Carriers NEVER standard-melee!
                 };
-                if melee_reach > 0.0 && dist <= melee_reach && self.ai[idx].melee_cd == 0 {
+                let max_melee_dz = if flood_leaping { 1.45f32 } else { 1.05f32 };
+                let melee_los_clear = if melee_reach > 0.0
+                    && dist <= melee_reach
+                    && dz.abs() <= max_melee_dz
+                    && dyaw.abs() <= 1.15
+                    && self.ai[idx].melee_cd == 0
+                {
+                    if dist > 0.45 {
+                        let inv_m = 1.0 / dist.max(0.05);
+                        let mdir = [dx * inv_m, dy * inv_m, dz * inv_m];
+                        !self.raycast_all_blocked(my_eye, mdir, (dist - 0.25).max(0.1), col)
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if melee_los_clear {
                     self.ai[idx].melee_cd = if carrying_flag {
                         crate::FLAG_MELEE_COOLDOWN_TICKS
+                    } else if actor_kind == ACTOR_FLOOD_INFECTION {
+                        match self.difficulty {
+                            pack_format::campaign::Difficulty::Easy => 28,
+                            pack_format::campaign::Difficulty::Normal => 24,
+                            pack_format::campaign::Difficulty::Heroic => 20,
+                            pack_format::campaign::Difficulty::Legendary => 17,
+                        }
+                    } else if is_flood_combat_actor(actor_kind) {
+                        match self.difficulty {
+                            pack_format::campaign::Difficulty::Easy => 64,
+                            pack_format::campaign::Difficulty::Normal => 54,
+                            pack_format::campaign::Difficulty::Heroic => 44,
+                            pack_format::campaign::Difficulty::Legendary => 34,
+                        }
                     } else {
                         match self.difficulty {
                             pack_format::campaign::Difficulty::Easy => 52,
@@ -4706,14 +5144,39 @@ impl World {
                     if carrying_flag {
                         self.bipeds[idx].melee_cooldown = crate::FLAG_MELEE_COOLDOWN_TICKS;
                         self.audio_queue.push_3d(pack_format::SoundId::FlagMelee, my_eye, 0.90);
+                    } else if is_flood_combat_actor(actor_kind) {
+                        self.bipeds[idx].melee_cooldown = 40;
+                        self.audio_queue.push_3d(pack_format::SoundId::FloodCombatMelee, my_eye, 0.98);
+                    } else if actor_kind == ACTOR_FLOOD_INFECTION {
+                        self.bipeds[idx].melee_cooldown = 24;
+                        self.audio_queue.push_3d(pack_format::SoundId::FloodInfectionMelee, my_eye, 0.85);
                     } else {
                         // Retail per-weapon `fp.antr` melee recovery (25-39 ticks) instead of a flat 20.
                         self.bipeds[idx].melee_cooldown =
                             crate::weapon_melee_cooldown_ticks(self.bipeds[idx].weapons[0].kind);
+                        if actor_kind == ACTOR_ELITE {
+                            self.audio_queue.push_3d(pack_format::SoundId::EliteMelee, my_eye, 0.95);
+                        }
                     }
+                    let target_shielded = self.bipeds[ti].shield > 0.5;
+                    let target_is_player = self.bipeds[ti].is_player;
                     let dmg = if carrying_flag {
                         crate::FLAG_MELEE_DAMAGE
-                    } else if ti == self.player_index {
+                    } else if actor_kind == ACTOR_FLOOD_INFECTION {
+                        if target_is_player {
+                            // Retail Halo CE: popping against active shields drains a chunk & resets recharge;
+                            // unshielded Spartans suffer direct latched flesh bites!
+                            (if target_shielded { 2.4 } else { 2.2 }) * self.enemy_damage_multiplier()
+                        } else {
+                            8.0
+                        }
+                    } else if is_flood_combat_actor(actor_kind) {
+                        if target_is_player {
+                            11.0 * self.enemy_damage_multiplier()
+                        } else {
+                            42.0
+                        }
+                    } else if target_is_player {
                         let scale = if actor_kind == ACTOR_SPARTAN_BOT {
                             self.difficulty.enemy_damage_scale().clamp(0.65, 1.75)
                         } else {
@@ -4730,6 +5193,20 @@ impl World {
                     if carrying_flag {
                         self.bipeds[ti].vel[0] += dx * inv_d * 1.35;
                         self.bipeds[ti].vel[1] += dy * inv_d * 1.35;
+                    } else if actor_kind == ACTOR_FLOOD_INFECTION {
+                        self.bipeds[ti].vel[0] += dx * inv_d * 0.55;
+                        self.bipeds[ti].vel[1] += dy * inv_d * 0.55;
+                        // Authentic Halo CE Infection Form shield-pop: leaping onto active MJOLNIR shields
+                        // violently pops the parasite on impact (draining shield & triggering popcorn burst)!
+                        if target_shielded && self.bipeds[ti].is_player {
+                            self.bipeds[idx].health = 0.0;
+                            self.audio_queue.push_3d(pack_format::SoundId::FloodInfectionPop, my_pos, 0.88);
+                            self.record_kill_and_blood(ti, idx, col);
+                        }
+                    } else if is_flood_combat_actor(actor_kind) {
+                        self.bipeds[ti].vel[0] += dx * inv_d * 2.60;
+                        self.bipeds[ti].vel[1] += dy * inv_d * 2.60;
+                        self.bipeds[ti].vel[2] += 0.45;
                     } else {
                         self.bipeds[ti].vel[0] += dx * inv_d * 2.8;
                         self.bipeds[ti].vel[1] += dy * inv_d * 2.8;
@@ -4746,14 +5223,16 @@ impl World {
                     if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
                         self.record_kill_and_blood(idx, ti, col);
                     } else if self.bipeds[ti].shield <= 0.0 {
-                        let is_al = self.bipeds[ti].has_alien_blood();
-                        self.spawn_blood_splatter(t_eye, is_al, false, col);
+                        self.spawn_blood_splatter_for(ti, t_eye, false, col);
                     }
                     self.bipeds[idx].fire_anim_ticks = 12;
                     return;
                 }
-                // Retail Halo CE: flag carriers cannot fire guns or throw grenades while holding the flag.
-                if carrying_flag {
+                // Retail Halo CE: flag carriers, Flood Infection Forms, and unarmed Flood Combat Forms cannot fire guns or throw grenades!
+                if carrying_flag
+                    || actor_kind == ACTOR_FLOOD_INFECTION
+                    || (is_flood_combat_actor(actor_kind) && (weapon_kind > 7 || self.ai[idx].flood_leap_ticks > 0))
+                {
                     return;
                 }
 
@@ -4931,6 +5410,12 @@ impl World {
                         ];
                         let _ = self.spawn_projectile(gkind, idx as u16, gpos, gvel, fuse);
                         self.bipeds[idx].throw_anim_ticks = 15;
+                        self.audio_queue.push_3d(pack_format::SoundId::FragThrow, gpos, 0.80);
+                        match actor_kind {
+                            ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::EliteGrenade, my_eye, 0.92),
+                            ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntGrenade, my_eye, 0.88),
+                            _ => {}
+                        }
                         self.emit_sound(gpos, 10.0, my_team);
                         stats.grenades_thrown += 1;
                         return;
@@ -4940,6 +5425,10 @@ impl World {
                 }
 
                 // 5. Burst Weapon Fire (OpenCE `actor_combat.c` + retail `actv` + weapon max firing range!)
+                // Unarmed / weapon-arm-disarmed Flood Combat Forms (`weapon_kind > 7`) strictly melee-rush!
+                if weapon_kind > 7 {
+                    return;
+                }
                 let max_weapon_fire_wu = match weapon_kind {
                     0 => 20.0f32,     // Tightened AR close-to-mid firing envelope
                     1 => 24.0f32,     // Tightened Pistol mid-range firing envelope
@@ -4964,6 +5453,8 @@ impl World {
                     }
                 } else if is_mp_bot && self.ai[idx].revenge_idx == ti as i16 && dz > 1.8 {
                     max_weapon_fire_wu + 14.0
+                } else if is_flood_combat_actor(actor_kind) {
+                    max_weapon_fire_wu * 0.72
                 } else {
                     max_weapon_fire_wu
                 };
@@ -5148,11 +5639,13 @@ impl World {
                     let muzzle = match self.safe_muzzle_pos(my_eye, dir, 0.35, 0.08, col) {
                         Ok(m) => {
                             if weapon_kind == 7 {
-                                // M90 Shotgun: tight 5-pellet CQB spread
+                                // M90 Shotgun: tight 5-pellet CQB spread for Spartans, wider erratic hip-fire for Flood
+                                let p_cone = if is_flood_combat_actor(actor_kind) { 0.24 } else { 0.14 };
+                                let pz_cone = if is_flood_combat_actor(actor_kind) { 0.16 } else { 0.10 };
                                 for _ in 0..5 {
-                                    let px = dir[0] + (self.next_rand_f32() - 0.5) * 0.14;
-                                    let py = dir[1] + (self.next_rand_f32() - 0.5) * 0.14;
-                                    let pz = dir[2] + (self.next_rand_f32() - 0.5) * 0.10;
+                                    let px = dir[0] + (self.next_rand_f32() - 0.5) * p_cone;
+                                    let py = dir[1] + (self.next_rand_f32() - 0.5) * p_cone;
+                                    let pz = dir[2] + (self.next_rand_f32() - 0.5) * pz_cone;
                                     let pl = sqrtf_approx(px * px + py * py + pz * pz).max(1e-4);
                                     let pv = [px / pl * bolt_speed, py / pl * bolt_speed, pz / pl * bolt_speed];
                                     let _ = self.spawn_projectile(ProjectileKind::Bullet, idx as u16, m, pv, life_ticks);
@@ -5377,6 +5870,197 @@ impl World {
             }
         }
         best.map(|(i, _)| i)
+    }
+
+    /// Authentic Halo CE Flood Carrier Form spore detonation (after proximity or lethal swell windup):
+    /// bursts in a toxic green spore cloud, deals retail `c20.map` radial splash damage (stagger-chaining
+    /// nearby Carriers and preventing Flood Combat resurrection), and launches 4–6 live Flood Infection Forms
+    /// outward in an energetic ballistic arc inside walkable bounds!
+    pub fn detonate_flood_carrier(&mut self, carrier_idx: usize, col: CollisionWorld<'_>) {
+        if carrier_idx >= MAX_BIPEDS || self.ai[carrier_idx].carrier_detonated {
+            return;
+        }
+        self.ai[carrier_idx].carrier_detonated = true;
+        self.ai[carrier_idx].carrier_swell_ticks = 0;
+        let cpos = self.bipeds[carrier_idx].pos;
+        let cteam = self.bipeds[carrier_idx].team;
+        let blast_pos = [cpos[0], cpos[1], cpos[2] + 0.45];
+        self.bipeds[carrier_idx].health = 0.0;
+        self.bipeds[carrier_idx].death_ticks = self.bipeds[carrier_idx].death_ticks.max(195);
+
+        self.audio_queue.push_3d(pack_format::SoundId::FloodCarrierPop, blast_pos, 1.0);
+        self.emit_sound(blast_pos, 26.0, cteam);
+        self.spawn_blood_splatter_for(carrier_idx, blast_pos, true, col);
+
+        // Toxic green spore cloud particles
+        for k in 0..16usize {
+            let ang = (k as f32) * (core::f32::consts::TAU / 16.0) + self.next_rand_f32() * 0.35;
+            let (sa, ca) = sim_sin_cos(ang);
+            let spd = 1.8 + self.next_rand_f32() * 2.5;
+            let vz = 1.3 + self.next_rand_f32() * 2.1;
+            // Authentic Halo CE Carrier spore burst: translucent sickly olive-ochre-brown mist!
+            let col_abgr = if (k & 1) == 0 { 0xB82A_6054u32 } else { 0xA034_6E66u32 };
+            self.spawn_particle(
+                blast_pos,
+                [ca * spd, sa * spd, vz],
+                col_abgr,
+                0.11 + (k as f32 % 3.0) * 0.03,
+                16,
+            );
+        }
+
+        // Camera rumble for nearby player
+        {
+            let pp = self.bipeds[self.player_index].pos;
+            let pd = sqrtf_approx(dist_sq_3(pp, blast_pos));
+            if pd < 7.0 {
+                self.hs_vm.add_explosion_shake((1.0 - pd / 7.0) * 0.75);
+            }
+        }
+
+        // Radial spore-blast splash damage (computed BEFORE spawning fresh Infection Forms!)
+        const BLAST_R: f32 = 2.80;
+        const CORE_R: f32 = 1.00;
+        let bsp_only = col.without_props();
+        for bi in 0..MAX_BIPEDS {
+            if bi == carrier_idx || !self.bipeds[bi].active {
+                continue;
+            }
+            if self.bipeds[bi].health <= 0.0 {
+                // Carrier blast also permanently shreds nearby feigning Flood Combat corpses!
+                if self.ai[bi].flood_feign_ticks > 0 {
+                    let bpos = self.bipeds[bi].pos;
+                    let (dx, dy, dz) = (bpos[0] - blast_pos[0], bpos[1] - blast_pos[1], bpos[2] - blast_pos[2]);
+                    if dx * dx + dy * dy + dz * dz < BLAST_R * BLAST_R {
+                        self.mutilate_feigning_flood_corpse(carrier_idx, bi, bpos, col);
+                    }
+                }
+                continue;
+            }
+            let bpos = self.bipeds[bi].pos;
+            let dx = bpos[0] - blast_pos[0];
+            let dy = bpos[1] - blast_pos[1];
+            let dz = (bpos[2] + 0.35) - blast_pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 >= BLAST_R * BLAST_R {
+                continue;
+            }
+            let d = sqrtf_approx(d2);
+            if d > 0.35 && !bsp_only.tris.is_empty() {
+                let inv_d = 1.0 / d;
+                if raycast_blocked_world(blast_pos, [dx * inv_d, dy * inv_d, dz * inv_d], (d - 0.25).max(0.05), bsp_only) {
+                    continue;
+                }
+            }
+            let falloff = if d <= CORE_R {
+                1.0
+            } else {
+                let t = ((BLAST_R - d) / (BLAST_R - CORE_R)).clamp(0.0, 1.0);
+                t * (0.60 + 0.40 * t)
+            };
+            let dmg = if self.bipeds[bi].is_player {
+                42.0 * self.enemy_damage_multiplier() * falloff
+            } else {
+                110.0 * falloff
+            };
+            let ps = self.bipeds[bi].shield;
+            let ph = self.bipeds[bi].health;
+            self.ai[bi].flood_perma_kill = true;
+            // Staggered Carrier-to-Carrier domino chain-detonation (5-tick cascade)!
+            if self.ai[bi].actor_kind == ACTOR_FLOOD_CARRIER && !self.ai[bi].carrier_detonated {
+                self.bipeds[bi].health = 0.0;
+                if self.ai[bi].carrier_swell_ticks == 0 || self.ai[bi].carrier_swell_ticks > 5 {
+                    self.ai[bi].carrier_swell_ticks = 5;
+                }
+                self.bipeds[bi].melee_cooldown = 18;
+                self.bipeds[bi].anim_clip = pack_format::ANIM_CLIP_MELEE_RIFLE;
+                self.bipeds[bi].anim_phase = 0.0;
+                self.audio_queue.push_3d(pack_format::SoundId::FloodCarrierSwell, bpos, 0.95);
+                if ph > 0.0 {
+                    self.record_kill_and_blood(carrier_idx, bi, col);
+                }
+                continue;
+            }
+            self.bipeds[bi].apply_damage_ext(dmg, false);
+            let inv_d = if d > 0.05 { 1.0 / d } else { 0.0 };
+            let imp = 4.0 * falloff;
+            self.bipeds[bi].vel[0] += dx * inv_d * imp;
+            self.bipeds[bi].vel[1] += dy * inv_d * imp;
+            self.bipeds[bi].vel[2] += (dz * inv_d + 0.45) * imp;
+            self.bipeds[bi].on_ground = false;
+            if bi == self.player_index {
+                self.last_damage_dir = [-dx * inv_d, -dy * inv_d];
+                self.last_damage_ticks = 26;
+            }
+            self.emit_damage_audio(bi, ps, ph);
+            if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                if bi != self.player_index {
+                    self.launch_explosive_death(bi, blast_pos, 0.85, 0.92);
+                }
+                self.record_kill_and_blood(carrier_idx, bi, col);
+            }
+        }
+
+        // Eject 4–6 live Flood Infection Forms radially outward in an energetic retail `c20.map` arc (`3.0..5.4 wu/s`)!
+        // `BLOATED` skull (Round 3+ on `ff_spark`): +2 extra Infection Forms per Carrier detonation (`6..=8`)!
+        let bloated = self.firefight.is_flood_firefight()
+            && self.firefight.has_skull(crate::firefight::FF_SKULL_CATCH);
+        let want_parasites = 4 + ((self.next_rand_u32() % 3) as usize) + if bloated { 2 } else { 0 };
+        let (target_pi, ppos) = if self.firefight.coop_online {
+            self.nearest_firefight_human(cpos)
+        } else {
+            (self.player_index, self.bipeds[self.player_index].pos)
+        };
+        let base_ang = self.next_rand_f32() * core::f32::consts::TAU;
+        for k in 0..want_parasites {
+            // Respect PSP-3000 concurrency ceiling (allow small overflow for popped Carrier swarms)
+            let alive_flood = (1..MAX_BIPEDS)
+                .filter(|&i| self.bipeds[i].active && self.bipeds[i].health > 0.0 && self.bipeds[i].team == cteam)
+                .count();
+            if self.firefight.active && alive_flood >= crate::firefight::FF_MAX_CONCURRENT_ENEMIES + 6 {
+                break;
+            }
+            let ang = base_ang + (k as f32) * (core::f32::consts::TAU / (want_parasites as f32));
+            let (sa, ca) = sim_sin_cos(ang);
+            let mut spos = [cpos[0] + ca * 0.45, cpos[1] + sa * 0.45, cpos[2] + 0.35];
+            if !bsp_only.tris.is_empty()
+                && crate::collision::check_wall_segment(cpos, spos, bsp_only).is_some()
+            {
+                spos = [cpos[0], cpos[1], cpos[2] + 0.35];
+            }
+            if self.firefight.is_flood_firefight() {
+                spos[0] = spos[0].clamp(
+                    crate::firefight::FF_C10_X_MIN + 0.75,
+                    crate::firefight::FF_C10_X_MAX - 0.75,
+                );
+                spos[1] = spos[1].clamp(
+                    crate::firefight::FF_C10_Y_MIN + 0.75,
+                    crate::firefight::FF_C10_Y_MAX - 0.75,
+                );
+            }
+            let spawned = match self.spawn_ai_actor(ACTOR_FLOOD_INFECTION, cteam, 255, spos, ang, 0, 0) {
+                Ok(i) => Some(i),
+                Err(_) => {
+                    if self.reclaim_oldest_dead_ai() {
+                        self.spawn_ai_actor(ACTOR_FLOOD_INFECTION, cteam, 255, spos, ang, 0, 0).ok()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(ii) = spawned {
+                let spd = 3.0 + self.next_rand_f32() * 2.4;
+                let vz = 2.2 + self.next_rand_f32() * 1.1;
+                self.bipeds[ii].vel = [ca * spd, sa * spd, vz];
+                self.bipeds[ii].on_ground = false;
+                self.bipeds[ii].sleeping = false;
+                self.bipeds[ii].dropship_safe_fall_ticks = 60;
+                self.ai[ii].seen_target = true;
+                self.ai[ii].target_idx = target_pi as i16;
+                self.ai[ii].last_known_pos = ppos;
+                self.ai[ii].alert_ticks = 240;
+            }
+        }
     }
 }
 
@@ -5615,4 +6299,31 @@ impl World {
             }
         }
     }
+}
+
+
+/// Prefer nearby connected ground with a clear shot to the last known target.
+/// Only the authoritative Firefight simulation searches, staggered by actor.
+fn fort_firing_position(
+    from: [f32; 3], target: [f32; 3], nodes: &[PackNavNode], col: CollisionWorld<'_>,
+) -> Option<usize> {
+    let mut best = None;
+    let mut cost = f32::MAX;
+    for (index, node) in nodes.iter().enumerate() {
+        let p = node.centroid;
+        if node.neighbor_count == 0 || (p[2] - from[2]).abs() > 1.5 { continue; }
+        let dx = target[0] - p[0];
+        let dy = target[1] - p[1];
+        let range2 = dx * dx + dy * dy;
+        if !(36.0..=256.0).contains(&range2) { continue; }
+        let score = dist_sq_3(from, p) + 0.25 * range2;
+        if score >= cost { continue; }
+        let dz = target[2] + 0.55 - (p[2] + 0.4);
+        let d = sqrtf_approx(range2 + dz * dz);
+        if !raycast_blocked_world([p[0], p[1], p[2] + 0.4], [dx/d, dy/d, dz/d], d - 0.1, col) {
+            cost = score;
+            best = Some(index);
+        }
+    }
+    best
 }

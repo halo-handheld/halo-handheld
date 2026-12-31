@@ -102,7 +102,9 @@ fn incoming_hit_from(w: &mut World, attacker: usize) {
 }
 
 fn seat_team(mode: MpMode, seat_idx: usize, team_mask: u8) -> u8 {
-    if mode.is_team() {
+    if mode.is_firefight() {
+        crate::ai::TEAM_HUMAN
+    } else if mode.is_team() {
         (team_mask >> seat_idx) & 1
     } else {
         seat_idx as u8
@@ -776,6 +778,13 @@ impl<'a> Duel<'a> {
             world.bipeds[s] = Biped::EMPTY;
         }
         items.install(world, col);
+        if rules.mode.is_firefight() {
+            if rules.map == halo_net::lobby::Map::FirefightSpark {
+                world.init_c10_firefight_coop(player_count as u8, Some(col));
+            } else {
+                world.init_a30_firefight_coop(player_count as u8, Some(col));
+            }
+        }
         if arena_mode
             && matches!(
                 rules.map,
@@ -783,7 +792,7 @@ impl<'a> Duel<'a> {
             )
         {
             world.spawn_mp_vehicles_for_map(rules.map as u8);
-        } else {
+        } else if !rules.mode.is_firefight() {
             world.vehicles = [crate::vehicle::Vehicle::EMPTY; crate::vehicle::MAX_VEHICLES];
         }
         let active_mask = ((1u16 << player_count) - 1) as u8;
@@ -2165,11 +2174,26 @@ impl<'a> Duel<'a> {
         // 1. MVP: top objective score in KotH / Crazy King (`hill_seconds`) or Oddball (`ball_seconds`), else top kills
         let is_koth = self.world.mp_config.mode.is_koth();
         let is_oddball = self.world.mp_config.mode.is_oddball();
+        let is_ff = self.world.mp_config.mode.is_firefight();
         let mut mvp = (winner as usize).min(n - 1);
         for i in 0..n {
             let a = &self.world.bipeds[i];
             let b = &self.world.bipeds[mvp];
-            let better = if is_koth || is_oddball {
+            let better = if is_ff {
+                let sa = if i < halo_net::play::firefight::FF_MAX_PLAYERS {
+                    self.world.firefight.player_scores[i]
+                } else {
+                    0
+                };
+                let sb = if mvp < halo_net::play::firefight::FF_MAX_PLAYERS {
+                    self.world.firefight.player_scores[mvp]
+                } else {
+                    0
+                };
+                sa > sb
+                    || (sa == sb && a.kills > b.kills)
+                    || (sa == sb && a.kills == b.kills && a.deaths < b.deaths)
+            } else if is_koth || is_oddball {
                 let ah = if is_oddball {
                     self.world.mp_objective.ball_seconds[i]
                 } else {
@@ -2234,6 +2258,55 @@ impl<'a> Duel<'a> {
             out[idx] = ACCOLADE_SURVIVOR;
         }
         out
+    }
+
+    /// Server-side Co-op Firefight AI & Wave Director tick (30 Hz):
+    /// advances the Covenant Spirit Dropship, dynamic player-count difficulty scaling,
+    /// full Halo CE Covenant AI (Elites/Grunts/Jackals targeting all active co-op Spartans),
+    /// downed teammate wave-clear revives, and per-slot 3D audio cue harvesting.
+    pub fn step_arena_firefight_ai(&mut self, nav: &[pack_format::PackNavNode]) {
+        if !self.world.mp_config.mode.is_firefight() || !self.world.firefight.active || self.world.mp_winner >= 0 {
+            return;
+        }
+        let prev_waves = self.world.firefight.total_waves_cleared;
+        let prev_bonus = self.world.firefight.bonus_round;
+        let glass = self.world.broken_glass;
+        let col = self
+            .col
+            .with_broken_glass(&glass[..self.world.broken_glass_count as usize]);
+        self.world.step_firefight(col);
+        let view = crate::ai::AiViewParams::from_player(self.world);
+        self.world.step_ai(col, nav, &[], view, false);
+        self.world.harvest_firefight_sfx_from_audio_queue();
+
+        // Classic ODST/Reach Firefight: clearing a Wave, Round, or Bonus Round revives any downed teammate waiting on 0 lives!
+        let bonus_finished = prev_bonus && !self.world.firefight.bonus_round;
+        if self.world.firefight.total_waves_cleared > prev_waves || bonus_finished {
+            let is_spark_ff =
+                self.world.script_vm.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID;
+            let n = self.player_count.min(halo_net::play::firefight::FF_MAX_PLAYERS);
+            for i in 0..n {
+                if (self.active_mask & (1 << i)) != 0 && self.world.bipeds[i].health <= 0.0 {
+                    let start = self.starts.entries[i % self.starts.len.max(1)];
+                    let kills = self.world.bipeds[i].kills;
+                    let deaths = self.humans[i].deaths;
+                    let color = seat_armor_color(MpMode::Firefight, i, self.team_mask, &self.armor_colors);
+                    let mut nb = spawn_seat(i, crate::ai::TEAM_HUMAN, color, self.helmets[i], start);
+                    nb.armor_parts = self.parts[i];
+                    nb.visor_color = self.visors[i];
+                    nb.flashlight = is_spark_ff;
+                    nb.kills = kills;
+                    nb.deaths = deaths;
+                    self.world.bipeds[i] = nb;
+                    self.world.apply_mp_variant_loadout(i, false);
+                    self.humans[i].respawn = None;
+                }
+            }
+        }
+        if self.world.firefight.game_over && self.world.mp_winner < 0 {
+            self.world.mp_winner =
+                self.world.best_firefight_scorer_seat(self.player_count, self.active_mask) as i8;
+        }
     }
 
     pub fn player_count(&self) -> usize { self.player_count }
@@ -2496,6 +2569,36 @@ impl<'a> Duel<'a> {
             }
         }
         if remaining != 0 { return; }
+        // Co-op Firefight shared lives pool & Game Over detection:
+        if mode_cur.is_firefight() && w.firefight.active {
+            if w.firefight.game_over {
+                h.respawn = Some(1);
+                return;
+            }
+            if !w.firefight.bonus_round {
+                if w.firefight.lives > 0 {
+                    w.firefight.lives -= 1;
+                    if w.firefight.lives == 0 {
+                        w.firefight.trigger_banner(crate::firefight::FF_BANNER_LAST_LIFE, 120);
+                    }
+                } else {
+                    // Zero lives left: stay downed (revived if squad clears the wave);
+                    // if ALL active Spartans are now down, trigger Game Over!
+                    h.respawn = Some(1);
+                    let any_alive = (0..n).any(|j| {
+                        (self.active_mask & (1 << j)) != 0
+                            && w.bipeds[j].active
+                            && w.bipeds[j].health > 0.0
+                    });
+                    if !any_alive {
+                        w.firefight.game_over = true;
+                        w.firefight.trigger_banner(crate::firefight::FF_BANNER_GAME_OVER, 255);
+                        w.mp_winner = w.best_firefight_scorer_seat(n, self.active_mask) as i8;
+                    }
+                    return;
+                }
+            }
+        }
         let respawn_tf = mode_cur.is_team().then(|| (w.script_vm.mission_id, my_tm));
         let chosen = if let Some(seed) = self.server_seed.as_mut() {
             self.starts
@@ -2516,9 +2619,11 @@ impl<'a> Duel<'a> {
         let mode = w.mp_config.mode;
         let team = seat_team(mode, i, self.team_mask);
         let color = seat_armor_color(mode, i, self.team_mask, &self.armor_colors);
+        let is_spark_ff = w.script_vm.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID;
         *b = spawn_seat(i, team, color, self.helmets[i], start);
         b.armor_parts = self.parts[i];
         b.visor_color = self.visors[i];
+        b.flashlight = is_spark_ff;
         b.kills = kills;
         b.deaths = h.deaths;
         b.best_spree = best_spree;

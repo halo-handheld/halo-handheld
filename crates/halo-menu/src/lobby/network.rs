@@ -560,7 +560,7 @@ impl<B: Backend> Network<B> {
                                 status_info = Some(
                                     self.backend.map_problem(missing)
                                         .or_else(|| {
-                                            Map::ALL
+                                            Map::PVP_ALL
                                                 .into_iter()
                                                 .filter(|&m| m != room.rules().map)
                                                 .find_map(|m| self.backend.map_problem(m))

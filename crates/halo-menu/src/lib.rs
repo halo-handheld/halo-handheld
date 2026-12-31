@@ -16,8 +16,69 @@ use halo_sim::controls::{
 };
 use pack_format::campaign::{
     Difficulty, MpMatchConfig, MpMode, PlayerProfile, CAMPAIGN_MISSIONS, CAMPAIGN_MISSION_COUNT,
-    MP_COLOR_COUNT, PROFILE_NAME_PRESETS,
+    FIREFIGHT_HALO_MISSION_ID, FIREFIGHT_SPARK_MISSION_ID, MP_COLOR_COUNT, PROFILE_NAME_PRESETS,
 };
+
+/// Number of standalone Firefight arenas selectable from `MenuScreen::FirefightSelect`.
+pub const FIREFIGHT_MAP_COUNT: usize = 2;
+
+/// Row indices on `MenuScreen::FirefightSelect` (vertical map list + BACK, matching `MultiplayerSelect`).
+/// Rows `0..FIREFIGHT_MAP_COUNT` correspond directly to `FIREFIGHT_MAPS[row]`.
+pub const FIREFIGHT_ROW_BACK: usize = FIREFIGHT_MAP_COUNT;
+pub const FIREFIGHT_ROW_COUNT: usize = FIREFIGHT_MAP_COUNT + 1;
+
+/// Static metadata for one Firefight arena, consumed by `MenuScreen::FirefightSelect` and `halo-psp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirefightMapEntry {
+    /// Canonical `pack_format::campaign` mission ID (`FIREFIGHT_HALO_MISSION_ID` / `FIREFIGHT_SPARK_MISSION_ID`).
+    pub mission_id: u8,
+    /// Campaign mission ID whose Bungie `sp_levels` thumbnail (`UiSpriteId::mission_thumb`) previews this arena.
+    pub preview_thumb_id: u8,
+    /// Pack folder code (`"ff_halo"` / `"ff_spark"`).
+    pub code: &'static str,
+    /// Short display title for list & card header (`"HALO"` / `"343 GUILTY SPARK"`).
+    pub title: &'static str,
+    /// Enemy faction badge (`"COVENANT"` / `"THE FLOOD"`).
+    pub faction: &'static str,
+    /// Subtitle shown on pause & map card headers.
+    pub subtitle: &'static str,
+    /// Pre-wrapped concise description lines (`<= 30` chars each) guaranteed to fit 480x272 cleanly.
+    pub desc_lines: [&'static str; 3],
+    /// Concise status message (`<= 48` chars) shown when attempting to start an uninstalled pack.
+    pub missing_status: &'static str,
+}
+
+/// Ordered catalog of Firefight arenas presented on `MenuScreen::FirefightSelect`.
+pub const FIREFIGHT_MAPS: [FirefightMapEntry; FIREFIGHT_MAP_COUNT] = [
+    FirefightMapEntry {
+        mission_id: FIREFIGHT_HALO_MISSION_ID,
+        preview_thumb_id: 1, // a30 (Halo)
+        code: "ff_halo",
+        title: "HALO",
+        faction: "COVENANT",
+        subtitle: "COVENANT SURVIVAL HOLDOUT",
+        desc_lines: [
+            "Hold the Forerunner cliffside",
+            "against escalating Covenant",
+            "Spirit dropship waves.",
+        ],
+        missing_status: "FF_HALO NOT INSTALLED - RUN INSTALLER",
+    },
+    FirefightMapEntry {
+        mission_id: FIREFIGHT_SPARK_MISSION_ID,
+        preview_thumb_id: 5, // c10 (343 Guilty Spark)
+        code: "ff_spark",
+        title: "343 GUILTY SPARK",
+        faction: "THE FLOOD",
+        subtitle: "FLOOD SWAMP SURVIVAL",
+        desc_lines: [
+            "Survive relentless Flood",
+            "swarms emerging from the",
+            "mist-choked swamp zone.",
+        ],
+        missing_status: "FF_SPARK NOT INSTALLED - RUN INSTALLER",
+    },
+];
 
 /// Lock single-player Campaign UI on `main` for the multiplayer beta test.
 /// Campaign development continues unlocked on the `campaign-dev` branch.
@@ -87,6 +148,7 @@ pub enum MenuScreen {
     AdHocLobby,
     MultiplayerSelect,
     MultiplayerSetup,
+    FirefightSelect,
     DifficultySelect,
     PauseMenu,
     ControlsMenu,
@@ -204,6 +266,7 @@ pub struct MenuState {
     pub active_mission_id: u8,
     pub pending_mission_id: u8,
     pub pending_firefight: bool,
+    pub firefight_map_idx: usize,
     pub selected_difficulty: Difficulty,
     pub mp_config: MpMatchConfig,
     pub profile: PlayerProfile,
@@ -245,6 +308,7 @@ impl MenuState {
             active_mission_id: 0,
             pending_mission_id: 0,
             pending_firefight: false,
+            firefight_map_idx: 0,
             selected_difficulty: Difficulty::Normal,
             mp_config: MpMatchConfig::DEFAULT,
             profile: PlayerProfile::DEFAULT,
@@ -298,6 +362,7 @@ impl MenuState {
             | MenuScreen::AdHocLobby
             | MenuScreen::MultiplayerSelect
             | MenuScreen::MultiplayerSetup
+            | MenuScreen::FirefightSelect
             | MenuScreen::DifficultySelect => true,
             MenuScreen::MissionSelect | MenuScreen::ControlsMenu | MenuScreen::ControlsSubmenu => {
                 self.return_screen != MenuScreen::PauseMenu
@@ -346,7 +411,9 @@ impl MenuState {
     pub fn installed_count(&self) -> usize {
         let mut c = 0;
         for i in 0..CAMPAIGN_MISSION_COUNT {
-            if !MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) && (self.installed_missions_mask & (1u32 << i)) != 0 {
+            if MpMatchConfig::is_campaign_mission(CAMPAIGN_MISSIONS[i].id)
+                && (self.installed_missions_mask & (1u32 << i)) != 0
+            {
                 c += 1;
             }
         }
@@ -357,7 +424,9 @@ impl MenuState {
     pub fn mission_id_at_row(&self, row: usize) -> Option<u8> {
         let mut r = 0usize;
         for i in 0..CAMPAIGN_MISSION_COUNT {
-            if !MpMatchConfig::is_mp_mission(CAMPAIGN_MISSIONS[i].id) && (self.installed_missions_mask & (1u32 << i)) != 0 {
+            if MpMatchConfig::is_campaign_mission(CAMPAIGN_MISSIONS[i].id)
+                && (self.installed_missions_mask & (1u32 << i)) != 0
+            {
                 if r == row {
                     return Some(CAMPAIGN_MISSIONS[i].id);
                 }
@@ -365,6 +434,65 @@ impl MenuState {
             }
         }
         None
+    }
+
+    /// Ordered catalog of standalone Firefight arenas.
+    pub const fn firefight_maps() -> &'static [FirefightMapEntry; FIREFIGHT_MAP_COUNT] {
+        &FIREFIGHT_MAPS
+    }
+
+    /// Look up Firefight arena metadata by canonical `mission_id`.
+    pub const fn firefight_map_by_id(mission_id: u8) -> Option<&'static FirefightMapEntry> {
+        let mut i = 0;
+        while i < FIREFIGHT_MAP_COUNT {
+            if FIREFIGHT_MAPS[i].mission_id == mission_id {
+                return Some(&FIREFIGHT_MAPS[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Currently selected Firefight arena on `MenuScreen::FirefightSelect`.
+    pub const fn selected_firefight_map(&self) -> &'static FirefightMapEntry {
+        &FIREFIGHT_MAPS[self.firefight_map_idx % FIREFIGHT_MAP_COUNT]
+    }
+
+    /// Active Firefight arena metadata when paused or playing Firefight.
+    pub const fn active_firefight_map(&self) -> Option<&'static FirefightMapEntry> {
+        Self::firefight_map_by_id(self.active_mission_id)
+    }
+
+    /// Whether the Firefight arena at `idx` (`0..FIREFIGHT_MAP_COUNT`) is installed on `ms0:`.
+    pub const fn is_firefight_map_installed(&self, idx: usize) -> bool {
+        let mid = FIREFIGHT_MAPS[idx % FIREFIGHT_MAP_COUNT].mission_id;
+        (self.installed_missions_mask & (1u32 << mid)) != 0
+    }
+
+    /// Whether the currently selected Firefight arena is installed.
+    pub const fn is_selected_firefight_installed(&self) -> bool {
+        self.is_firefight_map_installed(self.firefight_map_idx)
+    }
+
+    /// Whether at least one Firefight arena pack is installed.
+    pub const fn has_any_firefight_installed(&self) -> bool {
+        let mut i = 0;
+        while i < FIREFIGHT_MAP_COUNT {
+            if (self.installed_missions_mask & (1u32 << FIREFIGHT_MAPS[i].mission_id)) != 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Canonical Firefight mission ID to relaunch on Game Over `[X] PLAY AGAIN`.
+    pub const fn firefight_replay_mission_id(&self) -> u8 {
+        if MpMatchConfig::is_firefight_mission(self.active_mission_id) {
+            self.active_mission_id
+        } else {
+            self.selected_firefight_map().mission_id
+        }
     }
 
     pub fn row_count(&self) -> usize {
@@ -378,6 +506,7 @@ impl MenuState {
             MenuScreen::AdHocLobby => self.room.as_ref().map_or(0, |(_, c)| c.rows().len()),
             MenuScreen::MultiplayerSelect => 8,                      // Blood Gulch, Battle Creek, Hang 'Em High, Chill Out, Wizard, Damnation, Sidewinder, BACK
             MenuScreen::MultiplayerSetup => 12,                      // Mode, Variant, Score, Diff, T1 Bots, T2 Bots, Your Team, T1 Col, T2 Col, Friendly Fire, Start, Back
+            MenuScreen::FirefightSelect => FIREFIGHT_ROW_COUNT,      // HALO, 343 GUILTY SPARK, BACK
             MenuScreen::DifficultySelect => 5,                       // 4 difficulties + BACK
             MenuScreen::PauseMenu => {
                 if MpMatchConfig::is_firefight_mission(self.active_mission_id) {
@@ -561,17 +690,20 @@ impl MenuState {
                             self.last_sfx = MenuSfx::Forward;
                         }
                         3 => {
-                            let ff_id = pack_format::campaign::FIREFIGHT_HALO_MISSION_ID;
-                            if (self.installed_missions_mask & (1 << ff_id)) == 0 {
-                                self.set_status("FIREFIGHT PACK (FF_HALO) NOT INSTALLED");
-                                self.last_sfx = MenuSfx::Error;
-                                return MenuAction::Stay;
+                            if !self.is_firefight_map_installed(self.firefight_map_idx) {
+                                for idx in 0..FIREFIGHT_MAP_COUNT {
+                                    if self.is_firefight_map_installed(idx) {
+                                        self.firefight_map_idx = idx;
+                                        break;
+                                    }
+                                }
                             }
-                            self.pending_mission_id = ff_id;
+                            self.pending_mission_id = self.selected_firefight_map().mission_id;
                             self.pending_firefight = true;
-                            self.difficulty_return_screen = MenuScreen::MainMenu;
-                            self.screen = MenuScreen::DifficultySelect;
-                            self.cursor = self.selected_difficulty as usize;
+                            self.return_screen = MenuScreen::MainMenu;
+                            self.screen = MenuScreen::FirefightSelect;
+                            self.cursor = self.firefight_map_idx;
+                            self.status_ticks = 0;
                             self.last_sfx = MenuSfx::Forward;
                         }
                         4 => {
@@ -927,6 +1059,44 @@ impl MenuState {
                     }
                 }
             }
+            MenuScreen::FirefightSelect => {
+                if self.cursor < FIREFIGHT_MAP_COUNT {
+                    self.firefight_map_idx = self.cursor;
+                    self.pending_mission_id = self.selected_firefight_map().mission_id;
+                }
+                if self.last_sfx == MenuSfx::Cursor {
+                    self.status_ticks = 0;
+                }
+                if back {
+                    self.pending_firefight = false;
+                    self.screen = MenuScreen::MainMenu;
+                    self.cursor = 3;
+                    self.status_ticks = 0;
+                    self.last_sfx = MenuSfx::Back;
+                } else if confirm {
+                    if self.cursor < FIREFIGHT_MAP_COUNT {
+                        let entry = self.selected_firefight_map();
+                        if self.is_firefight_map_installed(self.cursor) {
+                            self.pending_mission_id = entry.mission_id;
+                            self.pending_firefight = true;
+                            self.difficulty_return_screen = MenuScreen::FirefightSelect;
+                            self.screen = MenuScreen::DifficultySelect;
+                            self.cursor = self.selected_difficulty as usize;
+                            self.status_ticks = 0;
+                            self.last_sfx = MenuSfx::Forward;
+                        } else {
+                            self.set_status(entry.missing_status);
+                            self.last_sfx = MenuSfx::Error;
+                        }
+                    } else {
+                        self.pending_firefight = false;
+                        self.screen = MenuScreen::MainMenu;
+                        self.cursor = 3;
+                        self.status_ticks = 0;
+                        self.last_sfx = MenuSfx::Back;
+                    }
+                }
+            }
             MenuScreen::Scoreboard => {
                 if back || confirm || (pressed & (btn::START | btn::SELECT)) != 0 {
                     self.screen = MenuScreen::PauseMenu;
@@ -959,7 +1129,13 @@ impl MenuState {
                     let was_ff = self.pending_firefight;
                     self.pending_firefight = false;
                     self.screen = self.difficulty_return_screen;
-                    self.cursor = if was_ff { 3 } else { 0 };
+                    self.cursor = if self.difficulty_return_screen == MenuScreen::FirefightSelect {
+                        self.firefight_map_idx % FIREFIGHT_MAP_COUNT
+                    } else if was_ff {
+                        3
+                    } else {
+                        0
+                    };
                     self.last_sfx = MenuSfx::Back;
                 } else if confirm {
                     if self.cursor < 4 {
@@ -976,7 +1152,13 @@ impl MenuState {
                         let was_ff = self.pending_firefight;
                         self.pending_firefight = false;
                         self.screen = self.difficulty_return_screen;
-                        self.cursor = if was_ff { 3 } else { 0 };
+                        self.cursor = if self.difficulty_return_screen == MenuScreen::FirefightSelect {
+                            self.firefight_map_idx % FIREFIGHT_MAP_COUNT
+                        } else if was_ff {
+                            3
+                        } else {
+                            0
+                        };
                         self.last_sfx = MenuSfx::Back;
                     }
                 }
@@ -1295,21 +1477,201 @@ mod phase9_menu_tests {
             assert_eq!(m.screen, MenuScreen::MainMenu);
             assert_eq!(m.status_str(), "CAMPAIGN LOCKED IN MP BETA");
         }
-        // Row 3 -> FIREFIGHT opens Difficulty Select and launches standalone Firefight (ff_halo)!
-        m.installed_missions_mask |= 1 << pack_format::campaign::FIREFIGHT_HALO_MISSION_ID;
+        // Row 3 -> FIREFIGHT opens vertical Firefight Level Select -> Difficulty Select -> launches chosen arena!
+        m.installed_missions_mask |= 1 << FIREFIGHT_HALO_MISSION_ID;
         m.cursor = 3;
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::FirefightSelect);
+        assert!(m.is_frontend());
+        assert_eq!(m.cursor, 0);
+        assert_eq!(m.selected_firefight_map().mission_id, FIREFIGHT_HALO_MISSION_ID);
+        // Select HALO -> opens DifficultySelect on Normal -> launch ff_halo!
         assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
         assert_eq!(m.screen, MenuScreen::DifficultySelect);
         assert!(m.pending_firefight);
         assert_eq!(
             tap(&mut m, &mut cfg, btn::CROSS, false),
-            MenuAction::StartFirefight(pack_format::campaign::FIREFIGHT_HALO_MISSION_ID, Difficulty::Normal)
+            MenuAction::StartFirefight(FIREFIGHT_HALO_MISSION_ID, Difficulty::Normal)
         );
         // Row 2 -> MULTIPLAYER still works
         m.screen = MenuScreen::MainMenu;
         m.cursor = 2;
         assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
         assert_eq!(m.screen, MenuScreen::MultiplayerHome);
+    }
+
+    #[test]
+    fn firefight_select_map_difficulty_install_gates_and_pause_menu() {
+        let mut cfg = ControlsConfig::default_config();
+        let both_mask = (1u32 << FIREFIGHT_HALO_MISSION_ID) | (1u32 << FIREFIGHT_SPARK_MISSION_ID);
+        let mut m = MenuState::new(MenuScreen::MainMenu, both_mask, false);
+
+        // Firefight missions must never leak into Campaign Mission Select!
+        assert_eq!(m.installed_count(), 0);
+        assert_eq!(m.mission_id_at_row(0), None);
+        assert!(m.has_any_firefight_installed());
+
+        // Validate concise PSP 480x272 card metadata invariants
+        for entry in MenuState::firefight_maps() {
+            assert!(!entry.title.is_empty());
+            assert!(!entry.faction.is_empty());
+            assert!(entry.missing_status.len() <= 48);
+            for line in entry.desc_lines {
+                assert!(
+                    !line.is_empty() && line.len() <= 30,
+                    "desc line too long for 480x272 card: {:?}",
+                    line
+                );
+            }
+        }
+
+        // Open Firefight Select from Main Menu row 3 (vertical list: 0=HALO, 1=343 GUILTY SPARK, 2=BACK)
+        m.cursor = 3;
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::FirefightSelect);
+        assert_eq!(m.row_count(), FIREFIGHT_ROW_COUNT);
+        assert_eq!(m.cursor, 0);
+        assert_eq!(m.selected_firefight_map().title, "HALO");
+        assert_eq!(m.selected_firefight_map().faction, "COVENANT");
+
+        // Move DOWN vertically to 343 GUILTY SPARK (row 1)
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(m.cursor, 1);
+        assert_eq!(m.selected_firefight_map().mission_id, FIREFIGHT_SPARK_MISSION_ID);
+        assert_eq!(m.selected_firefight_map().title, "343 GUILTY SPARK");
+        assert_eq!(m.selected_firefight_map().faction, "THE FLOOD");
+        assert_eq!(m.pending_mission_id, FIREFIGHT_SPARK_MISSION_ID);
+
+        // Moving DOWN to BACK (row 2) keeps previewing 343 GUILTY SPARK
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(m.cursor, FIREFIGHT_ROW_BACK);
+        assert_eq!(m.selected_firefight_map().mission_id, FIREFIGHT_SPARK_MISSION_ID);
+
+        // Move back UP to 343 GUILTY SPARK and confirm -> opens DifficultySelect
+        tap(&mut m, &mut cfg, btn::UP, false);
+        assert_eq!(m.cursor, 1);
+        assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+        assert_eq!(m.screen, MenuScreen::DifficultySelect);
+        assert!(m.pending_firefight);
+        assert_eq!(m.cursor, Difficulty::Normal as usize);
+
+        // Backing out of DifficultySelect returns right to row 1 (343 GUILTY SPARK) in FirefightSelect!
+        tap(&mut m, &mut cfg, btn::CIRCLE, false);
+        assert_eq!((m.screen, m.cursor), (MenuScreen::FirefightSelect, 1));
+
+        // Re-enter DifficultySelect, choose Heroic, and launch 343 GUILTY SPARK!
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert_eq!(m.screen, MenuScreen::DifficultySelect);
+        tap(&mut m, &mut cfg, btn::DOWN, false); // Heroic
+        assert_eq!(
+            tap(&mut m, &mut cfg, btn::CROSS, false),
+            MenuAction::StartFirefight(FIREFIGHT_SPARK_MISSION_ID, Difficulty::Heroic)
+        );
+        assert_eq!(m.screen, MenuScreen::None);
+
+        // Active Firefight metadata + Game Over replay ID + 4-row Pause Menu for BOTH arenas
+        for (mid, expected_sub) in [
+            (FIREFIGHT_HALO_MISSION_ID, "COVENANT SURVIVAL HOLDOUT"),
+            (FIREFIGHT_SPARK_MISSION_ID, "FLOOD SWAMP SURVIVAL"),
+        ] {
+            m.active_mission_id = mid;
+            m.screen = MenuScreen::None;
+            assert_eq!(m.firefight_replay_mission_id(), mid);
+            assert_eq!(m.active_firefight_map().map(|e| e.subtitle), Some(expected_sub));
+
+            // Start opens 4-row FIREFIGHT PAUSED menu
+            assert_eq!(tap(&mut m, &mut cfg, btn::START, false), MenuAction::Stay);
+            assert_eq!(m.screen, MenuScreen::PauseMenu);
+            assert_eq!(m.row_count(), 4);
+
+            // Row 0: RESUME FIREFIGHT
+            assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::ResumeGame);
+            assert_eq!(m.screen, MenuScreen::None);
+
+            // Re-open -> Row 1: CONTROLS & SETTINGS -> Back returns to PauseMenu
+            tap(&mut m, &mut cfg, btn::START, false);
+            tap(&mut m, &mut cfg, btn::DOWN, false);
+            tap(&mut m, &mut cfg, btn::CROSS, false);
+            assert_eq!(m.screen, MenuScreen::ControlsMenu);
+            assert_eq!(tap(&mut m, &mut cfg, btn::CIRCLE, false), MenuAction::SaveControls);
+            assert_eq!(m.screen, MenuScreen::PauseMenu);
+
+            // Row 2: DEBUG METRICS toggle
+            tap(&mut m, &mut cfg, btn::DOWN, false);
+            tap(&mut m, &mut cfg, btn::DOWN, false);
+            let prev_dbg = cfg.debug_overlay;
+            assert_eq!(tap(&mut m, &mut cfg, btn::RIGHT, false), MenuAction::SaveControls);
+            assert_eq!(cfg.debug_overlay, !prev_dbg);
+
+            // Row 3: END FIREFIGHT -> returns cleanly to MainMenu cursor 3
+            tap(&mut m, &mut cfg, btn::DOWN, false);
+            assert_eq!(tap(&mut m, &mut cfg, btn::CROSS, false), MenuAction::Stay);
+            assert_eq!((m.screen, m.cursor), (MenuScreen::MainMenu, 3));
+        }
+
+        // Back via CIRCLE and BACK row returns to MainMenu cursor 3
+        m.cursor = 3;
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert_eq!(m.screen, MenuScreen::FirefightSelect);
+        tap(&mut m, &mut cfg, btn::CIRCLE, false);
+        assert_eq!((m.screen, m.cursor), (MenuScreen::MainMenu, 3));
+
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        // Move to BACK row
+        while m.cursor != FIREFIGHT_ROW_BACK {
+            tap(&mut m, &mut cfg, btn::DOWN, false);
+        }
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert_eq!((m.screen, m.cursor), (MenuScreen::MainMenu, 3));
+    }
+
+    #[test]
+    fn firefight_select_handles_partial_and_missing_packs() {
+        let mut cfg = ControlsConfig::default_config();
+
+        // Only ff_spark installed -> opening Firefight auto-selects row 1 (343 GUILTY SPARK)!
+        let mut m = MenuState::new(MenuScreen::MainMenu, 1u32 << FIREFIGHT_SPARK_MISSION_ID, false);
+        assert!(m.has_any_firefight_installed());
+        assert!(!m.is_firefight_map_installed(0));
+        assert!(m.is_firefight_map_installed(1));
+        m.cursor = 3;
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert_eq!((m.screen, m.cursor), (MenuScreen::FirefightSelect, 1));
+        assert_eq!(m.selected_firefight_map().mission_id, FIREFIGHT_SPARK_MISSION_ID);
+
+        // Moving UP to uninstalled HALO (row 0) and pressing CROSS shows clear install notice and stays open
+        tap(&mut m, &mut cfg, btn::UP, false);
+        assert_eq!(m.cursor, 0);
+        assert_eq!(m.selected_firefight_map().mission_id, FIREFIGHT_HALO_MISSION_ID);
+        assert!(!m.is_selected_firefight_installed());
+        assert_eq!(m.update(btn::CROSS, &mut cfg, false), MenuAction::Stay);
+        assert_eq!(m.last_sfx, MenuSfx::Error);
+        let _ = m.update(0, &mut cfg, false);
+        assert_eq!(m.screen, MenuScreen::FirefightSelect);
+        assert_eq!(m.status_str(), "FF_HALO NOT INSTALLED - RUN INSTALLER");
+
+        // Moving DOWN back to installed 343 GUILTY SPARK clears warning -> opens DifficultySelect -> launches!
+        tap(&mut m, &mut cfg, btn::DOWN, false);
+        assert_eq!(m.cursor, 1);
+        assert_eq!(m.status_str(), "");
+        tap(&mut m, &mut cfg, btn::CROSS, false);
+        assert_eq!(m.screen, MenuScreen::DifficultySelect);
+        assert_eq!(
+            tap(&mut m, &mut cfg, btn::CROSS, false),
+            MenuAction::StartFirefight(FIREFIGHT_SPARK_MISSION_ID, Difficulty::Normal)
+        );
+
+        // Neither Firefight pack installed: has_any_firefight_installed() is false and selecting ff_spark errors cleanly
+        let mut none = MenuState::new(MenuScreen::MainMenu, 0, false);
+        assert!(!none.has_any_firefight_installed());
+        none.cursor = 3;
+        tap(&mut none, &mut cfg, btn::CROSS, false);
+        assert_eq!((none.screen, none.cursor), (MenuScreen::FirefightSelect, 0));
+        tap(&mut none, &mut cfg, btn::DOWN, false); // row 1: 343 GUILTY SPARK
+        assert_eq!(none.update(btn::CROSS, &mut cfg, false), MenuAction::Stay);
+        assert_eq!(none.last_sfx, MenuSfx::Error);
+        let _ = none.update(0, &mut cfg, false);
+        assert_eq!(none.status_str(), "FF_SPARK NOT INSTALLED - RUN INSTALLER");
     }
 
     #[test]

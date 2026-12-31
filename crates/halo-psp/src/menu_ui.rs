@@ -236,9 +236,7 @@ pub unsafe fn draw_menu(
             let sy = 102 + (menu.cursor as i16) * 18;
             draw_selection_bar(88, sy - 2, 392, sy + 15);
 
-            let ff_installed = (menu.installed_missions_mask
-                & (1u32 << pack_format::campaign::FIREFIGHT_HALO_MISSION_ID))
-                != 0;
+            let ff_installed = menu.has_any_firefight_installed();
             let items = [
                 if menu.campaign_locked { "CAMPAIGN (LOCKED)" } else { "CAMPAIGN" },
                 if menu.campaign_locked { "MISSION SELECT (LOCKED)" } else { "MISSION SELECT" },
@@ -828,13 +826,105 @@ pub unsafe fn draw_menu(
             draw_text_large(126, back_y, back_col, "BACK");
             draw_text_small(108, 250, COL_HALO_MUTED, "[X] SEND MESSAGE   [O] BACK");
         }
+        MenuScreen::FirefightSelect => {
+            use halo_menu::FIREFIGHT_ROW_BACK;
+            draw_screen_header("FIREFIGHT");
+
+            let maps = MenuState::firefight_maps();
+            let sel = menu.selected_firefight_map();
+            let sel_installed = menu.is_selected_firefight_installed();
+            let is_flood = sel.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID;
+
+            // Left panel: clean vertical map list + BACK (matches Local Practice `MultiplayerSelect`!)
+            draw_halo_panel(16, 46, 238, 238);
+            let sy = 58 + (menu.cursor.min(FIREFIGHT_ROW_BACK) as i16) * 28;
+            draw_selection_bar(22, sy - 4, 232, sy + 20);
+
+            for (mi, entry) in maps.iter().enumerate() {
+                let y = 58 + (mi as i16) * 28;
+                let inst = menu.is_firefight_map_installed(mi);
+                let col = if !inst {
+                    COL_HALO_DISABLED
+                } else if mi == menu.cursor {
+                    COL_HALO_SEL_TEXT
+                } else {
+                    COL_HALO_TEXT
+                };
+                draw_text_large(30, y, col, entry.title);
+            }
+            let back_y = 58 + (FIREFIGHT_ROW_BACK as i16) * 28;
+            let back_col = if menu.cursor == FIREFIGHT_ROW_BACK {
+                COL_HALO_SEL_TEXT
+            } else {
+                COL_HALO_TEXT
+            };
+            draw_text_large(30, back_y, back_col, "BACK");
+
+            if !sel_installed {
+                draw_text_small(28, 222, COL_HALO_GOLD, "RUN INSTALLER TO COOK");
+            }
+
+            // Right panel: Bungie map preview art, title, faction badge, wrapped short description & status
+            draw_halo_panel(246, 46, 466, 238);
+            draw_map_thumb(256, 54, 456, 130, sel.preview_thumb_id);
+
+            draw_text_small(256, 136, COL_HALO_HEADER, sel.title);
+            let badge_bg = if is_flood { 0xB818_3414u32 } else { 0xB848_2408u32 };
+            let badge_border = if is_flood { 0xFF54_E078u32 } else { COL_HALO_BORDER };
+            let badge_txt = if is_flood { 0xFF78_FFA0u32 } else { COL_HALO_HEADER };
+            let bw = measure_text(sel.faction, false) + 12;
+            begin_2d();
+            draw_rect(256, 152, 256 + bw, 170, badge_bg);
+            draw_rect(256, 152, 256 + bw, 153, badge_border);
+            draw_rect(256, 169, 256 + bw, 170, badge_border);
+            end_2d();
+            draw_text_small(262, 155, badge_txt, sel.faction);
+
+            if !sel_installed {
+                let inst_label = "MISSING PACK";
+                let iw = measure_text(inst_label, false);
+                draw_text_small((456 - iw).max(256 + bw + 8), 155, 0xFF60_88FF, inst_label);
+            }
+
+            for (li, line) in sel.desc_lines.iter().enumerate() {
+                if !line.is_empty() {
+                    draw_text_small(256, 176 + (li as i16) * 14, COL_HALO_TEXT, line);
+                }
+            }
+
+            draw_text_small(
+                256,
+                222,
+                COL_HALO_MUTED,
+                if is_flood { "FLOOD SWAMP SURVIVAL" } else { "COVENANT SURVIVAL" },
+            );
+
+            let st = menu.status_str();
+            if !st.is_empty() {
+                draw_text_small(24, 250, COL_HALO_GOLD, st);
+            } else {
+                draw_text_small(24, 250, COL_HALO_MUTED, "[X] SELECT MAP   [O] BACK");
+            }
+        }
+
         MenuScreen::DifficultySelect => {
             let pm = mission_by_id(menu.pending_mission_id);
-            draw_screen_header(if menu.pending_firefight {
-                "FIREFIGHT - HALO (COVENANT)"
+            let mut hdr_buf = StackBuf::<48>::new();
+            let hdr_str = if menu.pending_firefight {
+                if let Some(fe) = MenuState::firefight_map_by_id(menu.pending_mission_id) {
+                    if fe.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+                        let _ = write!(hdr_buf, "{} ({})", fe.title, fe.faction);
+                    } else {
+                        let _ = write!(hdr_buf, "FIREFIGHT - {} ({})", fe.title, fe.faction);
+                    }
+                    hdr_buf.as_str()
+                } else {
+                    "FIREFIGHT - CHOOSE DIFFICULTY"
+                }
             } else {
                 "CHOOSE DIFFICULTY"
-            });
+            };
+            draw_screen_header(hdr_str);
 
             // Left panel: 4 classic Halo difficulties + BACK
             draw_halo_panel(24, 48, 208, 236);
@@ -913,7 +1003,10 @@ pub unsafe fn draw_menu(
                     mission_ticks / 30
                 );
                 draw_text_small(98, 54, COL_HALO_GOLD, mline.as_str());
-                draw_text_small(98, 70, COL_HALO_MUTED, "COVENANT SURVIVAL HOLDOUT");
+                let ff_sub = menu
+                    .active_firefight_map()
+                    .map_or("FIREFIGHT SURVIVAL HOLDOUT", |e| e.subtitle);
+                draw_text_small(98, 70, COL_HALO_MUTED, ff_sub);
             } else if is_mp {
                 let _ = write!(
                     mline,

@@ -2,8 +2,8 @@
 use super::{protocol::Refusal, Bots, Rules};
 use pack_format::campaign::{
     BATTLE_CREEK_MISSION_ID, BLOOD_GULCH_MISSION_ID, CHILL_OUT_MISSION_ID,
-    DAMNATION_MISSION_ID, HANG_EM_HIGH_MISSION_ID, SIDEWINDER_MISSION_ID, WIZARD_MISSION_ID,
-    PlayerProfile,
+    DAMNATION_MISSION_ID, FIREFIGHT_HALO_MISSION_ID, FIREFIGHT_SPARK_MISSION_ID,
+    HANG_EM_HIGH_MISSION_ID, SIDEWINDER_MISSION_ID, WIZARD_MISSION_ID, PlayerProfile,
 };
 
 /// Public release phase for version stamping and ordered update checks.
@@ -57,7 +57,7 @@ pub const GAME_VERSION: GameVersion = GameVersion {
 pub const MIN_COMPAT_VERSION: GameVersion = GameVersion {
     phase: ReleasePhase::Beta,
     major: 1,
-    minor: 0,
+    minor: 1,
     patch: 0,
 };
 
@@ -182,10 +182,25 @@ pub enum Map {
     Wizard = WIZARD_MISSION_ID,
     Damnation = DAMNATION_MISSION_ID,
     Sidewinder = SIDEWINDER_MISSION_ID,
+    FirefightHalo = FIREFIGHT_HALO_MISSION_ID,
+    FirefightSpark = FIREFIGHT_SPARK_MISSION_ID,
 }
 
 impl Map {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
+        Self::BattleCreek,
+        Self::BloodGulch,
+        Self::HangEmHigh,
+        Self::ChillOut,
+        Self::Wizard,
+        Self::Damnation,
+        Self::Sidewinder,
+        Self::FirefightHalo,
+        Self::FirefightSpark,
+    ];
+
+    /// Standard PvP multiplayer maps (used for PvP map rotation / voting / Ad Hoc map cycle).
+    pub const PVP_ALL: [Self; 7] = [
         Self::BattleCreek,
         Self::BloodGulch,
         Self::HangEmHigh,
@@ -194,6 +209,10 @@ impl Map {
         Self::Damnation,
         Self::Sidewinder,
     ];
+
+    pub const fn is_firefight(self) -> bool {
+        matches!(self, Self::FirefightHalo | Self::FirefightSpark)
+    }
 
     pub fn from_id(id: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|&map| map as u8 == id)
@@ -210,6 +229,8 @@ impl Map {
             Self::Wizard => Self::Damnation,
             Self::Damnation => Self::Sidewinder,
             Self::Sidewinder => Self::BattleCreek,
+            Self::FirefightHalo => Self::FirefightHalo,
+            Self::FirefightSpark => Self::FirefightSpark,
         }
     }
 
@@ -222,6 +243,8 @@ impl Map {
             Self::Wizard => Self::ChillOut,
             Self::Damnation => Self::Wizard,
             Self::Sidewinder => Self::Damnation,
+            Self::FirefightHalo => Self::FirefightHalo,
+            Self::FirefightSpark => Self::FirefightSpark,
         }
     }
 
@@ -243,8 +266,10 @@ impl<T> Maps<T> {
         wizard: T,
         damnation: T,
         sidewinder: T,
+        ff_halo: T,
+        ff_spark: T,
     ) -> Self {
-        Self([creek, gulch, hangemhigh, chillout, wizard, damnation, sidewinder])
+        Self([creek, gulch, hangemhigh, chillout, wizard, damnation, sidewinder, ff_halo, ff_spark])
     }
     pub fn from_fn(mut f: impl FnMut(Map) -> T) -> Self { Self(Map::ALL.map(&mut f)) }
     pub fn map<U>(self, f: impl FnMut(T) -> U) -> Maps<U> { Maps(self.0.map(f)) }
@@ -261,6 +286,8 @@ impl<T> core::ops::Index<Map> for Maps<T> {
             Map::Wizard => 4,
             Map::Damnation => 5,
             Map::Sidewinder => 6,
+            Map::FirefightHalo => 7,
+            Map::FirefightSpark => 8,
         }]
     }
 }

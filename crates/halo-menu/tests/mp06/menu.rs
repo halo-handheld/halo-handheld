@@ -268,6 +268,7 @@ fn mp06d_map_failures_and_wlan_off_return_an_actionable_message() {
         c.files.remove("wizard/props.hpak");
         c.files.remove("damnation/props.hpak");
         c.files.remove("sidewinder/props.hpak");
+        c.files.remove("ff_halo/props.hpak");
     });
     ui.tap(DOWN);
     ui.tap(DOWN);
@@ -334,7 +335,7 @@ fn mp06d_host_restricts_drafts_to_shared_maps_and_paged_rooms_preserve_focus() {
     let mut scratch = Scratch::new();
     let mut ui = Console::new(&mut scratch);
     let mut remote = content();
-    remote.maps = halo_net::lobby::Maps::new(remote.maps[halo_net::lobby::Map::BattleCreek], 0, 0, 0, 0, 0, 0);
+    remote.maps = halo_net::lobby::Maps::new(remote.maps[halo_net::lobby::Map::BattleCreek], 0, 0, 0, 0, 0, 0, 0, 0);
     let mut guest = Guest::new(LOCAL, remote, 1, 0).unwrap();
     ui.start(true);
     receive(guest.poll(&mut Lobby::new(), ui.now).unwrap());

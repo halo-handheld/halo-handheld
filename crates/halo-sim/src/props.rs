@@ -115,11 +115,13 @@ pub struct PickupHudState {
     pub prompt_active: bool,
     pub prompt_weapon_sub: u8,
     pub prompt_pickup_idx: u16,
-    /// `0=none, 1=HealthPack, 2=Overshield, 3=Ammo, 4=FragGrenade, 5=WeaponSwap, 6=PlasmaGrenade`
+    /// `0=none, 1=HealthPack, 2=Overshield, 3=Ammo, 4=FragGrenade, 5=WeaponSwap, 6=PlasmaGrenade, 7=ActiveCamo`
     pub flash_kind: u8,
     pub flash_weapon_sub: u8,
     pub flash_equip_sub: u8,
     pub flash_ticks: u8,
+    /// Exact round / item count added for authentic Halo CE `"Picked up %d rounds for ..."` HUD messages.
+    pub flash_amount: u16,
 }
 
 impl PickupHudState {
@@ -131,6 +133,7 @@ impl PickupHudState {
         flash_weapon_sub: 0,
         flash_equip_sub: 0,
         flash_ticks: 0,
+        flash_amount: 0,
     };
 }
 
@@ -184,7 +187,7 @@ pub(crate) fn pickup_sound(queue: &mut crate::audio::AudioQueue, kind: u8) {
 /// Common automatic transfers for offline play and both duel seats. The
 /// caller owns proximity checks, arbitration, HUD routing and respawn time.
 pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals,
-                         p: &mut crate::Biped, item: &mut SimPickup) -> Option<(u8, u8, u8)> {
+                         p: &mut crate::Biped, item: &mut SimPickup) -> Option<(u8, u8, u8, u16)> {
     use crate::WeaponKind;
     use pack_format::prop_pack::*;
     let sub = item.subtype;
@@ -217,7 +220,7 @@ pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals
         };
         if kind != 3 {
             item.active = false;
-            return Some((kind, sub, ticks));
+            return Some((kind, sub, ticks, 1));
         }
     }
     let kind = if item.is_weapon {
@@ -243,7 +246,7 @@ pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals
               if kind == WeaponKind::Pistol { EQIP_SUB_PISTOL_AMMO } else { EQIP_SUB_AR_AMMO }),
     };
     let w = p.weapons.iter_mut().find(|w| w.kind == kind && w.reserve_ammo < capacity)?;
-    if item.is_weapon {
+    let gained = if item.is_weapon {
         let available = item.ammo_loaded.saturating_add(item.ammo_reserve);
         let take = (capacity - w.reserve_ammo).min(available);
         if take == 0 { return None; }
@@ -254,10 +257,13 @@ pub(crate) fn take_supply(gameplay: &pack_format::prop_pack::PackGameplayGlobals
             item.ammo_loaded = left.min(item.ammo_loaded);
             item.ammo_reserve = left - item.ammo_loaded;
         }
+        take
     } else {
         let add = item.ammo_reserve.max(if kind == WeaponKind::RocketLauncher { 2 } else { 24 });
+        let before = w.reserve_ammo;
         w.reserve_ammo = w.reserve_ammo.saturating_add(add).min(capacity);
         item.active = false;
-    }
-    Some((3, notice, 55))
+        w.reserve_ammo.saturating_sub(before)
+    };
+    Some((3, notice, 55, gained))
 }

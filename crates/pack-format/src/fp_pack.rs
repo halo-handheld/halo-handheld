@@ -75,6 +75,14 @@ pub enum FpClipKind {
     ReloadExitFull = 11,
     /// Shotgun shell-by-shell reload outro from empty with pump (`first-person exit-empty`, 42f).
     ReloadExitEmpty = 12,
+    /// Plasma Rifle / Plasma Pistol overheated idle loop (`first-person overheated`, 50f/9f).
+    Overheated = 13,
+    /// Plasma Rifle / Plasma Pistol overheat vent exit recovery (`first-person o-h-exit`, 35f/24f).
+    OverheatExit = 14,
+    /// Plasma Pistol overcharge hold loop (`first-person overcharged`, 20f).
+    Overcharged = 15,
+    /// Plasma Pistol heavy EMP overcharge release (`first-person fire-2`, 24f).
+    FireCharged = 16,
 }
 
 /// Semantic FP weapon bone roles (stored in `FpNode.role`, zero struct-size overhead).

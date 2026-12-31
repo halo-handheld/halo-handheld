@@ -1,13 +1,37 @@
-//! HDIR v1. Independent of the room and gameplay protocols. All numbers
-//! are big endian. Query and ping are padded to cap UDP reply amplification.
+//! HDIR v2 (with HDIR v1 backward compatibility for `halo-directory`).
+//! Independent of the room and gameplay protocols. All numbers are big endian.
+//! Query and ping are padded to cap UDP reply amplification.
 use crate::lobby::{GameVersion, Map, GAME_VERSION, SIMULATION_REVISION};
 use core::net::{Ipv4Addr, SocketAddrV4};
 
 pub const LIMIT: usize = 16;
+pub const NAME_LEN: usize = 20;
 const HEADER: usize = 14;
-const INFO: usize = 29;
+const INFO: usize = NAME_LEN + 13;
 const ROW: usize = INFO + 6;
 pub const MAX_PACKET: usize = HEADER + LIMIT * ROW;
+
+/// Legacy `HDIR\x01` (`BETA 1.0.0` / `BETA 1.0.1`) wire dimensions.
+pub const V1_NAME_LEN: usize = 16;
+pub const V1_INFO: usize = V1_NAME_LEN + 13;
+pub const V1_ROW: usize = V1_INFO + 6;
+pub const V1_MAX_PACKET: usize = HEADER + LIMIT * V1_ROW;
+
+/// Directory wire protocol version (`HDIR\x01` for `<= BETA 1.0.1`, `HDIR\x02` for `>= BETA 1.1.0`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Proto {
+    V1,
+    V2,
+}
+
+impl Proto {
+    const fn magic(self) -> &'static [u8; 5] {
+        match self {
+            Self::V1 => b"HDIR\x01",
+            Self::V2 => b"HDIR\x02",
+        }
+    }
+}
 pub const REGIONS: [&str; 8] = [
     "LAN", "US-EAST", "US-WEST", "US-CENT", "EU-WEST", "EU-EAST", "AP-EAST", "SA-EAST",
 ];
@@ -129,7 +153,7 @@ pub fn sign_challenge(token: u64, secret: &[u8]) -> u64 {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Info {
-    pub name: [u8; 16],
+    pub name: [u8; NAME_LEN],
     pub region: u8,
     pub map: Map,
     pub players: u8,
@@ -162,9 +186,10 @@ impl Info {
             MpMode::CrazyKing => (0, 1, 1),
             MpMode::Oddball => (0, 0, 1),
             MpMode::TeamOddball => (1, 0, 1),
+            MpMode::Firefight => (1, 1, 1),
         };
-        out[..16].copy_from_slice(&self.name);
-        out[16..21].copy_from_slice(&[
+        out[..NAME_LEN].copy_from_slice(&self.name);
+        out[NAME_LEN..NAME_LEN + 5].copy_from_slice(&[
             self.region | ((self.locked as u8) << 7),
             self.map as u8,
             self.players,
@@ -176,19 +201,19 @@ impl Info {
                 | ((self.variant as u8) << 4)
                 | (mode_hi << 7),
         ]);
-        out[21..25].copy_from_slice(&self.minimum.to_wire());
-        out[25..29].copy_from_slice(&self.simulation.to_be_bytes());
+        out[NAME_LEN + 5..NAME_LEN + 9].copy_from_slice(&self.minimum.to_wire());
+        out[NAME_LEN + 9..INFO].copy_from_slice(&self.simulation.to_be_bytes());
     }
     fn read(b: &[u8]) -> Option<Self> {
         use pack_format::campaign::MpMode;
-        let flags = *b.get(20)?;
+        let flags = *b.get(NAME_LEN + 4)?;
         let variant = pack_format::campaign::MpVariant::from_u8((flags >> 4) & 0x07)?;
         if b.len() != INFO
-            || !b[..16].iter().all(|c| (32..=126).contains(c))
-            || b[..16].iter().all(|&c| c == 32)
-            || (b[16] & 0x7F) as usize >= REGIONS.len()
-            || !(2..=crate::lobby::MAX_ARENA_PLAYERS as u8).contains(&b[19])
-            || b[18] > b[19]
+            || !b[..NAME_LEN].iter().all(|c| (32..=126).contains(c))
+            || b[..NAME_LEN].iter().all(|&c| c == 32)
+            || (b[NAME_LEN] & 0x7F) as usize >= REGIONS.len()
+            || !(2..=crate::lobby::MAX_ARENA_PLAYERS as u8).contains(&b[NAME_LEN + 3])
+            || b[NAME_LEN + 2] > b[NAME_LEN + 3]
         {
             return None;
         }
@@ -203,22 +228,134 @@ impl Info {
             (false, true, true) => MpMode::CrazyKing,
             (false, false, true) => MpMode::Oddball,
             (true, false, true) => MpMode::TeamOddball,
-            _ => return None,
+            (true, true, true) => MpMode::Firefight,
         };
         Some(Self {
-            name: b[..16].try_into().ok()?,
-            region: b[16] & 0x7F,
-            map: Map::from_id(b[17])?,
-            players: b[18],
-            capacity: b[19],
+            name: b[..NAME_LEN].try_into().ok()?,
+            region: b[NAME_LEN] & 0x7F,
+            map: Map::from_id(b[NAME_LEN + 1])?,
+            players: b[NAME_LEN + 2],
+            capacity: b[NAME_LEN + 3],
             mode,
             playing: flags & 2 != 0,
             open: flags & 4 != 0,
             variant,
-            minimum: GameVersion::from_wire(b[21..25].try_into().ok()?)?,
-            simulation: u32::from_be_bytes(b[25..29].try_into().ok()?),
-            locked: b[16] & 0x80 != 0,
+            minimum: GameVersion::from_wire(b[NAME_LEN + 5..NAME_LEN + 9].try_into().ok()?)?,
+            simulation: u32::from_be_bytes(b[NAME_LEN + 9..INFO].try_into().ok()?),
+            locked: b[NAME_LEN] & 0x80 != 0,
         })
+    }
+
+    /// Parse a legacy `HDIR\x01` (`V1_INFO = 29`-byte) server info block, right-padding
+    /// the 16-char name with spaces into the 20-byte `Info::name` buffer.
+    pub fn read_v1(b: &[u8]) -> Option<Self> {
+        use pack_format::campaign::MpMode;
+        if b.len() != V1_INFO
+            || !b[..V1_NAME_LEN].iter().all(|c| (32..=126).contains(c))
+            || b[..V1_NAME_LEN].iter().all(|&c| c == 32)
+            || (b[V1_NAME_LEN] & 0x7F) as usize >= REGIONS.len()
+            || !(2..=crate::lobby::MAX_ARENA_PLAYERS as u8).contains(&b[V1_NAME_LEN + 3])
+            || b[V1_NAME_LEN + 2] > b[V1_NAME_LEN + 3]
+        {
+            return None;
+        }
+        let flags = b[V1_NAME_LEN + 4];
+        let variant = pack_format::campaign::MpVariant::from_u8((flags >> 4) & 0x07)?;
+        let team = flags & 1 != 0;
+        let objective = flags & 8 != 0;
+        let moving_hill = flags & 0x80 != 0;
+        let mode = match (team, objective, moving_hill) {
+            (false, false, false) => MpMode::SlayerFfa,
+            (true, false, false) => MpMode::TeamSlayer,
+            (true, true, false) => MpMode::CaptureTheFlag,
+            (false, true, false) => MpMode::KingOfTheHill,
+            (false, true, true) => MpMode::CrazyKing,
+            _ => return None,
+        };
+        let map = Map::from_id(b[V1_NAME_LEN + 1])?;
+        if !matches!(
+            map,
+            Map::BattleCreek
+                | Map::BloodGulch
+                | Map::HangEmHigh
+                | Map::ChillOut
+                | Map::Wizard
+                | Map::Damnation
+        ) {
+            return None;
+        }
+        let mut name = [b' '; NAME_LEN];
+        name[..V1_NAME_LEN].copy_from_slice(&b[..V1_NAME_LEN]);
+        Some(Self {
+            name,
+            region: b[V1_NAME_LEN] & 0x7F,
+            map,
+            players: b[V1_NAME_LEN + 2],
+            capacity: b[V1_NAME_LEN + 3],
+            mode,
+            playing: flags & 2 != 0,
+            open: flags & 4 != 0,
+            variant,
+            minimum: GameVersion::from_wire(b[V1_NAME_LEN + 5..V1_NAME_LEN + 9].try_into().ok()?)?,
+            simulation: u32::from_be_bytes(b[V1_NAME_LEN + 9..V1_INFO].try_into().ok()?),
+            locked: b[V1_NAME_LEN] & 0x80 != 0,
+        })
+    }
+
+    /// True if a `BETA 1.0.0 / 1.0.1` (`HDIR\x01`) client can decode this server row without
+    /// rejecting the `List` packet (classic 6 maps + classic 5 modes + non-blank 16-char prefix).
+    pub fn v1_representable(&self) -> bool {
+        use pack_format::campaign::MpMode;
+        matches!(
+            self.map,
+            Map::BattleCreek
+                | Map::BloodGulch
+                | Map::HangEmHigh
+                | Map::ChillOut
+                | Map::Wizard
+                | Map::Damnation
+        ) && matches!(
+            self.mode,
+            MpMode::SlayerFfa
+                | MpMode::TeamSlayer
+                | MpMode::CaptureTheFlag
+                | MpMode::KingOfTheHill
+                | MpMode::CrazyKing
+        ) && self.name[..V1_NAME_LEN].iter().all(|c| (32..=126).contains(c))
+            && self.name[..V1_NAME_LEN].iter().any(|&c| c != b' ')
+    }
+
+    /// Write a legacy `HDIR\x01` (`V1_INFO = 29`-byte) info block; returns `false` if this row
+    /// uses a `>= BETA 1.1.0` map or mode that `1.0.x` clients would reject.
+    pub fn write_v1(&self, out: &mut [u8]) -> bool {
+        use pack_format::campaign::MpMode;
+        if !self.v1_representable() || out.len() < V1_INFO {
+            return false;
+        }
+        let (mode_team, mode_obj, moving_hill) = match self.mode {
+            MpMode::SlayerFfa => (0u8, 0u8, 0u8),
+            MpMode::TeamSlayer => (1, 0, 0),
+            MpMode::CaptureTheFlag => (1, 1, 0),
+            MpMode::KingOfTheHill => (0, 1, 0),
+            MpMode::CrazyKing => (0, 1, 1),
+            _ => return false,
+        };
+        out[..V1_NAME_LEN].copy_from_slice(&self.name[..V1_NAME_LEN]);
+        out[V1_NAME_LEN..V1_NAME_LEN + 5].copy_from_slice(&[
+            self.region | ((self.locked as u8) << 7),
+            self.map as u8,
+            self.players,
+            self.capacity,
+            mode_team
+                | ((self.playing as u8) << 1)
+                | ((self.open as u8) << 2)
+                | (mode_obj << 3)
+                | ((self.variant as u8) << 4)
+                | (moving_hill << 7),
+        ]);
+        out[V1_NAME_LEN + 5..V1_NAME_LEN + 9].copy_from_slice(&self.minimum.to_wire());
+        out[V1_NAME_LEN + 9..V1_INFO].copy_from_slice(&self.simulation.to_be_bytes());
+        true
     }
 }
 
@@ -277,10 +414,141 @@ pub enum Message<'a> {
 }
 use Message::*;
 
-fn header(out: &mut [u8], tag: u8, id: u64) {
-    out[..5].copy_from_slice(b"HDIR\x01");
+fn header_proto(out: &mut [u8], proto: Proto, tag: u8, id: u64) {
+    out[..5].copy_from_slice(proto.magic());
     out[5] = tag;
     out[6..HEADER].copy_from_slice(&id.to_be_bytes());
+}
+
+fn header(out: &mut [u8], tag: u8, id: u64) {
+    header_proto(out, Proto::V2, tag, id);
+}
+
+/// Encode a `VersionReply` using the legacy `HDIR\x01` magic so older `BETA 1.0.0/1.0.1`
+/// clients still receive update notifications from an upgraded `halo-directory`.
+pub fn encode_v1_version_reply<'a>(
+    out: &'a mut [u8; MAX_PACKET],
+    id: u64,
+    notice: ReleaseNotice,
+) -> &'a [u8] {
+    encode_proto(out, Proto::V1, id, VersionReply(notice))
+}
+
+/// Detect a legacy `HDIR\x01` `VersionQuery` (`tag 8`, 0 payload) and return its request `id`.
+pub fn decode_v1_version_query(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() == HEADER && &bytes[..5] == b"HDIR\x01" && bytes[5] == 8 {
+        Some(u64::from_be_bytes(bytes[6..HEADER].try_into().ok()?))
+    } else {
+        None
+    }
+}
+
+/// Encode a protocol-versioned directory message (`HDIR\x01` or `HDIR\x02`).
+pub fn encode_proto<'a>(
+    out: &'a mut [u8; MAX_PACKET],
+    proto: Proto,
+    id: u64,
+    message: Message<'_>,
+) -> &'a [u8] {
+    if proto == Proto::V2 {
+        return encode(out, id, message);
+    }
+    let (tag, n) = match message {
+        Register(info) | Pong(info) => {
+            let _ = info.write_v1(&mut out[HEADER..]);
+            (if matches!(message, Register(_)) { 1 } else { 7 }, V1_INFO)
+        }
+        Challenge => (2, 0),
+        Ack => (3, 0),
+        Query => {
+            out[HEADER..V1_MAX_PACKET].fill(0);
+            (4, V1_MAX_PACKET - HEADER)
+        }
+        Ping => {
+            out[HEADER..HEADER + V1_INFO].fill(0);
+            (6, V1_INFO)
+        }
+        List(bytes) => {
+            let len = bytes.len().min(V1_MAX_PACKET - HEADER);
+            out[HEADER..HEADER + len].copy_from_slice(&bytes[..len]);
+            (5, len)
+        }
+        VersionQuery => (8, 0),
+        VersionReply(notice) => {
+            out[HEADER..HEADER + ReleaseNotice::SIZE].copy_from_slice(&notice.to_wire());
+            (9, ReleaseNotice::SIZE)
+        }
+    };
+    header_proto(out, Proto::V1, tag, id);
+    &out[..HEADER + n]
+}
+
+/// Encode a `List` reply in either `HDIR\x01` (35-byte rows, skipping rows unparseable by
+/// `BETA 1.0.x` clients) or `HDIR\x02` (39-byte rows).
+pub fn encode_list_proto<'a>(
+    out: &'a mut [u8; MAX_PACKET],
+    proto: Proto,
+    id: u64,
+    rows: impl Iterator<Item = Entry>,
+) -> &'a [u8] {
+    if proto == Proto::V2 {
+        return encode_list(out, id, rows);
+    }
+    header_proto(out, Proto::V1, 5, id);
+    let mut used = HEADER;
+    let mut count = 0usize;
+    for (addr, info) in rows {
+        if count >= LIMIT {
+            break;
+        }
+        if !info.write_v1(&mut out[used + 6..used + V1_ROW]) {
+            continue;
+        }
+        out[used..used + 4].copy_from_slice(&addr.ip().octets());
+        out[used + 4..used + 6].copy_from_slice(&addr.port().to_be_bytes());
+        used += V1_ROW;
+        count += 1;
+    }
+    &out[..used]
+}
+
+/// Decode entries from a legacy `HDIR\x01` `List` payload.
+pub fn entries_v1(b: &[u8]) -> impl Iterator<Item = Entry> + '_ {
+    b.chunks_exact(V1_ROW).take(LIMIT).filter_map(|row| {
+        let addr = SocketAddrV4::new(
+            Ipv4Addr::new(row[0], row[1], row[2], row[3]),
+            u16::from_be_bytes([row[4], row[5]]),
+        );
+        valid(addr).then_some((addr, Info::read_v1(&row[6..])?))
+    })
+}
+
+/// Dual-stack decoder for `halo-directory`: accepts both `HDIR\x01` (`<= BETA 1.0.1`) and
+/// `HDIR\x02` (`>= BETA 1.1.0`) messages on the same UDP socket.
+pub fn decode_any(bytes: &[u8]) -> Option<(Proto, u64, Message<'_>)> {
+    let magic = bytes.get(..5)?;
+    if magic == b"HDIR\x02" {
+        let (id, msg) = decode(bytes)?;
+        return Some((Proto::V2, id, msg));
+    }
+    if magic != b"HDIR\x01" || bytes.len() > V1_MAX_PACKET {
+        return None;
+    }
+    let b = bytes.get(HEADER..)?;
+    let id = u64::from_be_bytes(bytes[6..HEADER].try_into().ok()?);
+    let msg = match bytes[5] {
+        1 => Register(Info::read_v1(b)?),
+        2 if b.is_empty() => Challenge,
+        3 if b.is_empty() => Ack,
+        4 if bytes.len() == V1_MAX_PACKET => Query,
+        5 if b.len() % V1_ROW == 0 && entries_v1(b).count() == b.len() / V1_ROW => List(b),
+        6 if b.len() == V1_INFO => Ping,
+        7 => Pong(Info::read_v1(b)?),
+        8 if b.is_empty() => VersionQuery,
+        9 => VersionReply(ReleaseNotice::from_wire(b)?),
+        _ => return None,
+    };
+    Some((Proto::V1, id, msg))
 }
 
 pub fn encode<'a>(out: &'a mut [u8; MAX_PACKET], id: u64, message: Message<'_>) -> &'a [u8] {
@@ -341,7 +609,7 @@ pub fn entries(b: &[u8]) -> impl Iterator<Item = Entry> + '_ {
 }
 
 pub fn decode(bytes: &[u8]) -> Option<(u64, Message<'_>)> {
-    if bytes.len() > MAX_PACKET || bytes.get(..5)? != b"HDIR\x01" {
+    if bytes.len() > MAX_PACKET || bytes.get(..5)? != b"HDIR\x02" {
         return None;
     }
     let b = bytes.get(HEADER..)?;
@@ -370,7 +638,7 @@ mod tests {
     #[test]
     fn protocol_is_bounded_and_rejects_bad_data() {
         let info = Info {
-            name: *b"HOME SERVER     ",
+            name: *b"COVENANT FIREFIGHT  ",
             region: 0,
             map: Map::BloodGulch,
             players: 2,
@@ -424,12 +692,12 @@ mod tests {
         }
         assert!(!info.locked);
         let wire = encode(&mut buf, 5, Register(Info { locked: true, ..info }));
-        assert_eq!(wire[HEADER + 16], 0x80 | info.region);
+        assert_eq!(wire[HEADER + NAME_LEN], 0x80 | info.region);
         // An out-of-range region stays invalid even with the lock bit set.
         let mut bad = [0u8; MAX_PACKET];
         let wire = encode(&mut bad, 5, Register(info));
         let mut bad_wire = wire.to_vec();
-        bad_wire[HEADER + 16] = 0x80 | REGIONS.len() as u8;
+        bad_wire[HEADER + NAME_LEN] = 0x80 | REGIONS.len() as u8;
         assert!(decode(&bad_wire).is_none());
         assert!(notice.update_available());
         assert!(!notice.update_required());

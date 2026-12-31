@@ -25,6 +25,8 @@ enum AlphaMode {
     PureWhiteAlpha,
     /// Convert grayscale luminance into alpha (`RGB=255, A=luma`) for additive/glow rings like `hud_sweeper`.
     LumaToAlpha,
+    /// Bungie `A8Y8` holographic weapon pickup icon (`hud_msg_icons`): preserves shaded core + bright rim under 4-bit Psm4444.
+    HoloIcon,
 }
 
 fn crop_rect(src: &DecodedBitmap, x0: u32, y0: u32, x1: u32, y1: u32) -> DecodedBitmap {
@@ -525,6 +527,26 @@ pub fn cook_hud_pack_with_extras(
         ));
     }
 
+    // 9. Authentic Bungie Retail Weapon Pickup / Swap Holographic Icons (`ui\hud\bitmaps\combined\hud_msg_icons`)
+    //    Exact `wphi` messaging_icon sequence rectangles verified against retail Xbox `bloodgulch.map` & `a10.map`.
+    let weapon_msg_specs: [(HudSpriteId, usize, (u32, u32, u32, u32), (u32, u32)); 8] = [
+        (HudSpriteId::WeaponIconAr,           1, (0,  82,  82, 115), (44, 18)), // seq 8:  MA5B Assault Rifle
+        (HudSpriteId::WeaponIconPistol,       0, (36,  0,  74,  40), (20, 20)), // seq 9:  M6D Pistol
+        (HudSpriteId::WeaponIconPlasmaRifle,  1, (36, 42, 102,  81), (34, 20)), // seq 11: Plasma Rifle
+        (HudSpriteId::WeaponIconPlasmaPistol, 0, (74,  0, 122,  39), (25, 20)), // seq 6:  Plasma Pistol
+        (HudSpriteId::WeaponIconSniper,       0, (0, 102, 122, 128), (62, 14)), // seq 4:  Sniper Rifle
+        (HudSpriteId::WeaponIconNeedler,      2, (0,   0,  62,  56), (22, 20)), // seq 10: Needler
+        (HudSpriteId::WeaponIconRocket,       0, (0,  40, 100,  72), (54, 18)), // seq 5:  M41 Rocket Launcher
+        (HudSpriteId::WeaponIconShotgun,      2, (0,  92, 122, 118), (62, 14)), // seq 12: M90 Shotgun
+    ];
+    for (sid, sub, rc, dst_sz) in weapon_msg_specs {
+        if let Some(bm) = map.decode_bitmap_by_path("ui\\hud\\bitmaps\\combined\\hud_msg_icons", sub) {
+            let cropped = crop_alpha_tight(&crop_rect(&bm, rc.0, rc.1, rc.2, rc.3), 1);
+            let scaled = downsample_rgba(&cropped, dst_sz.0, dst_sz.1);
+            items.push((sid, scaled, AlphaMode::HoloIcon));
+        }
+    }
+
     // Sort tallest-first for compact shelf packing inside 512x256!
     items.sort_by(|a, b| b.1.height.cmp(&a.1.height).then(b.1.width.cmp(&a.1.width)));
 
@@ -561,6 +583,21 @@ pub fn cook_hud_pack_with_extras(
                     AlphaMode::LumaToAlpha => {
                         let luma = ((sr as u16 + sg as u16 + sb as u16) / 3) as u8;
                         (255, 255, 255, luma)
+                    }
+                    AlphaMode::HoloIcon => {
+                        let yf = (sr as f32) / 255.0;
+                        let af = (sa as f32) / 255.0;
+                        let y_out = if yf > 0.01 {
+                            (yf.powf(0.72) * 255.0).round().clamp(0.0, 255.0) as u8
+                        } else {
+                            0
+                        };
+                        let a_out = if af > 0.02 {
+                            (af.powf(0.78) * 255.0).round().clamp(0.0, 255.0) as u8
+                        } else {
+                            0
+                        };
+                        (y_out, y_out, y_out, a_out)
                     }
                 };
                 let ax = cur_x + x;

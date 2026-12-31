@@ -262,7 +262,7 @@ mod tests {
         s.lan = false;
         let mut buf = [0; MAX_PACKET];
         let info = Info {
-            name: *b"FOOTHILLS       ",
+            name: *b"FOOTHILLS           ",
             region: 1,
             map: Map::BattleCreek,
             players: 0,
@@ -346,7 +346,7 @@ mod tests {
         scan.lan = false;
         scan.saved = Some(server);
         let open = Info {
-            name: *b"FOOTHILLS       ", region: 1, map: Map::BattleCreek,
+            name: *b"FOOTHILLS           ", region: 1, map: Map::BattleCreek,
             players: 1, capacity: 2, mode: pack_format::campaign::MpMode::SlayerFfa, variant: pack_format::campaign::MpVariant::Classic, playing: false, open: true,
             minimum: GAME_VERSION, simulation: SIMULATION_REVISION, locked: false,
         };
@@ -386,7 +386,7 @@ mod tests {
         s.lan = false;
         let mut buf = [0; MAX_PACKET];
         let info = Info {
-            name: *b"US EAST SLAYER  ",
+            name: *b"US EAST SLAYER      ",
             region: 1,
             map: Map::BattleCreek,
             players: 1,

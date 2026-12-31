@@ -77,10 +77,33 @@ pub enum HudSpriteId {
     KothHilltop = 51,
     // Authentic Bungie Retail Covenant Ghost Reticle (`ui\hud\bitmaps\combined\hud_reticles` sub-bitmap 11)
     ReticleGhost = 52,
+    // Authentic Bungie Retail Weapon Pickup / Swap Holographic Icons (`ui\hud\bitmaps\combined\hud_msg_icons`)
+    WeaponIconAr = 53,
+    WeaponIconPistol = 54,
+    WeaponIconPlasmaRifle = 55,
+    WeaponIconPlasmaPistol = 56,
+    WeaponIconSniper = 57,
+    WeaponIconNeedler = 58,
+    WeaponIconRocket = 59,
+    WeaponIconShotgun = 60,
 }
 
 impl HudSpriteId {
-    pub const COUNT: usize = 53;
+    pub const COUNT: usize = 61;
+
+    /// Map `pack_format::prop_pack::WEAP_SUB_*` (`0..=7`) to its retail Halo CE `hud_msg_icons` sprite.
+    pub const fn weapon_msg_icon(weapon_sub: u8) -> Self {
+        match weapon_sub {
+            1 => HudSpriteId::WeaponIconPistol,
+            2 => HudSpriteId::WeaponIconPlasmaRifle,
+            3 => HudSpriteId::WeaponIconPlasmaPistol,
+            4 => HudSpriteId::WeaponIconSniper,
+            5 => HudSpriteId::WeaponIconNeedler,
+            6 => HudSpriteId::WeaponIconRocket,
+            7 => HudSpriteId::WeaponIconShotgun,
+            _ => HudSpriteId::WeaponIconAr,
+        }
+    }
 
     pub const fn digit(d: u8) -> Self {
         match d {

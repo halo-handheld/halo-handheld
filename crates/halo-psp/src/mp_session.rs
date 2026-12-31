@@ -257,6 +257,12 @@ impl DuelSession {
         if cfg.invert_y {
             cv.look_pitch = -cv.look_pitch;
         }
+        // Client-local helmet flashlight toggle in online Flood Firefight (`ff_spark`) — zero wire cost!
+        if cv.flashlight
+            && duel.world().script_vm.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID
+        {
+            duel.toggle_local_flashlight(true);
+        }
         duel.update_local_zoom(cv.scope_zoom, cv.melee, cv.reload, cv.change_weapon);
         if duel.scales_zoom_in_movement() {
             let zscale = match duel.local_zoom_level() {

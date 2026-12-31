@@ -77,7 +77,7 @@ unsafe fn setup_world_ge_lights(env: &WorldLightEnv, dyn_lights: &[DynLight]) {
         let pos = ScePspFVector3 { x: dl.pos[0], y: dl.pos[1], z: dl.pos[2] };
         let inv_r = 1.0 / dl.radius.max(1.0);
         sys::sceGuLight(l_idx, LightType::Pointlight, LightComponent::DIFFUSE | LightComponent::SPECULAR, &pos);
-        sys::sceGuLightAtt(l_idx, 0.55, 0.35 * inv_r, 1.6 * inv_r * inv_r);
+        sys::sceGuLightAtt(l_idx, 0.35, 0.25 * inv_r, 1.25 * inv_r * inv_r);
         sys::sceGuLightColor(l_idx, LightComponent::AMBIENT, 0x0000_0000);
         sys::sceGuLightColor(l_idx, LightComponent::DIFFUSE, pack_world_rgb(dl.color));
         sys::sceGuLightColor(l_idx, LightComponent::SPECULAR, pack_world_rgb(dl.color));
@@ -106,7 +106,7 @@ unsafe fn restore_world_dyn_lights(dyn_lights: &[DynLight]) {
         let pos = ScePspFVector3 { x: dl.pos[0], y: dl.pos[1], z: dl.pos[2] };
         let inv_r = 1.0 / dl.radius.max(1.0);
         sys::sceGuLight(l_idx, LightType::Pointlight, LightComponent::DIFFUSE | LightComponent::SPECULAR, &pos);
-        sys::sceGuLightAtt(l_idx, 0.55, 0.35 * inv_r, 1.6 * inv_r * inv_r);
+        sys::sceGuLightAtt(l_idx, 0.35, 0.25 * inv_r, 1.25 * inv_r * inv_r);
         sys::sceGuLightColor(l_idx, LightComponent::AMBIENT, 0x0000_0000);
         sys::sceGuLightColor(l_idx, LightComponent::DIFFUSE, pack_world_rgb(dl.color));
         sys::sceGuLightColor(l_idx, LightComponent::SPECULAR, pack_world_rgb(dl.color));
@@ -128,6 +128,10 @@ unsafe fn set_world_model_material(model_id: u32) {
         14 => (0x00A8_A8A8u32, 13.0f32),
         // Covenant glossy alloy (Elites, Hunters, Ghosts, Banshees, Dropships)
         3 | 7 | 9 | 15 | 16 => (0x00C0_B4CCu32, 15.0f32),
+        // Flood Combat Elite: corrupted Covenant armor + damp organic sheen
+        21 => (0x0084_A690u32, 11.0f32),
+        // Flood Combat Human, Carrier, Infection: slick damp fungal/organic biomass sheen
+        20 | 22 | 23 => (0x004E_7254u32, 8.0f32),
         // UNSC military steel vehicles (Warthog, Pelican, Scorpion)
         6 | 8 | 18 => (0x008A_9288u32, 11.0f32),
         // Marines, Grunts, Jackals, Crewmen, Captain, Sgt. Johnson: soft satin sheen (never plastic!)
@@ -197,9 +201,9 @@ static GHOST_SHADOW_QUAD: [TexShadowVert; 6] = {
 };
 
 
-// The supplied a10 Captain mesh references global nodes 32 and 33.
+// Flood Combat Elite (`c10.map`) uses 40 skeletal nodes (`0..40`); Flood Combat Human uses 38.
 // Individual GE draws still select at most eight bones.
-const MAX_SKEL_NODES: usize = 34;
+const MAX_SKEL_NODES: usize = 40;
 const MAX_BIPED_RUN: usize = 16;
 
 const ZERO_PSP_MAT: ScePspFMatrix4 = ScePspFMatrix4 {
@@ -269,6 +273,7 @@ struct BipedAnimVis {
     throw_vis: u8,
     last_sim_throw: u8,
     reload_max: u8,
+    melee_max: u8,
     last_fire_cd: u8,
     fire_vis: f32,
     last_wkind: u8,
@@ -286,7 +291,7 @@ struct BipedAnimVis {
     blend_rem: u8,
     blend_len: u8,
     has_prev_local: bool,
-    prev_local: [RigidPose; 28],
+    prev_local: [RigidPose; MAX_SKEL_NODES],
 }
 
 impl BipedAnimVis {
@@ -306,6 +311,7 @@ impl BipedAnimVis {
         throw_vis: 0,
         last_sim_throw: 0,
         reload_max: 0,
+        melee_max: 0,
         last_fire_cd: 0,
         fire_vis: 0.0,
         last_wkind: 255,
@@ -323,13 +329,13 @@ impl BipedAnimVis {
         blend_rem: 0,
         blend_len: 5,
         has_prev_local: false,
-        prev_local: [RigidPose::IDENTITY; 28],
+        prev_local: [RigidPose::IDENTITY; MAX_SKEL_NODES],
     };
 }
 
 static mut BIPED_ANIM_VIS: [BipedAnimVis; 32] = [BipedAnimVis::EMPTY; 32];
-/// Animated world-space Jackal `frame shield` (`node 26`) positions (`[x, y, z, valid]`) synced from live bone poses.
-static mut JACKAL_SHIELD_WORLD: [[f32; 4]; 32] = [[0.0; 4]; 32];
+/// Animated world-space Jackal `frame shield` (`node 26`) pose `(pose, valid)` synced from live bones.
+static mut JACKAL_SHIELD_POSE: [(RigidPose, bool); 32] = [(RigidPose::IDENTITY, false); 32];
 
 /// Sample local bone poses (`0..ncnt`) from one `PackAnimClip` at `phase_s` seconds.
 /// When `upper_mask != 0`, only nodes whose bit is set in `upper_mask` are written.
@@ -343,7 +349,7 @@ unsafe fn sample_clip_local_poses(
     quantize_15hz: bool,
     bind_l: &[RigidPose; MAX_SKEL_NODES],
     out_local: &mut [RigidPose; MAX_SKEL_NODES],
-    upper_mask: u32,
+    upper_mask: u64,
 ) {
     let Some(poses) = anim_clip_poses(bytes, clip) else {
         return;
@@ -379,7 +385,7 @@ unsafe fn sample_clip_local_poses(
     let p1_base = f1 * c_ncnt;
     const INV_32767: f32 = 1.0 / 32767.0;
     for n in 0..ncnt {
-        if upper_mask != 0 && (n >= 32 || ((upper_mask >> n) & 1) == 0) {
+        if upper_mask != 0 && (n >= 64 || ((upper_mask >> n) & 1) == 0) {
             continue;
         }
         out_local[n] = if n < c_ncnt {
@@ -421,6 +427,7 @@ struct BipedRunMeta {
     shield_fx: u8,
     allow_extra_pass: bool,
     shield_near: bool,
+    jackal_shield_up: bool,
     shield_phase: f32,
     camo_alpha: u8,
     helmet: u8,
@@ -435,6 +442,7 @@ impl BipedRunMeta {
         shield_fx: 0,
         allow_extra_pass: false,
         shield_near: false,
+        jackal_shield_up: false,
         shield_phase: 0.0,
         camo_alpha: 0,
         helmet: 0,
@@ -1029,63 +1037,77 @@ pub unsafe fn draw_outdoor_sun_flare(
     10
 }
 
-/// V6B-2: Live Projected Helmet Flashlight Spotlight onto BSP walls/floors (1 raycast + 4 tris in 1 GE call!).
-pub unsafe fn draw_flashlight_spot(
-    hit_pos: [f32; 3],
-    hit_normal: [f32; 3],
-    dist: f32,
-    is_outdoor: bool,
+/// 343 Guilty Spark (`ff_spark`) swamp horror atmosphere: 18 world-anchored drifting pale-olive
+/// Flood spore motes (brightened inside the helmet flashlight beam!) + 14 faint diagonal rain streaks,
+/// batched in a single lightweight `GU_TRIANGLES` call with full PSP-3000 GE state restore.
+pub unsafe fn draw_swamp_atmosphere(
+    cam_pos: [f32; 3],
+    fwd: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    flashlight_on: bool,
+    frame_idx: u32,
     fog_abgr: u32,
 ) -> u32 {
-    if dist < 0.45 || dist > 18.0 {
-        return 0;
-    }
-    let att = (1.0 - (dist / 18.0)).clamp(0.0, 1.0);
-    let strength = att * att * if is_outdoor { 0.34 } else { 0.68 };
-    if strength < 0.02 {
-        return 0;
-    }
-    let verts = sys::sceGuGetMemory((12 * core::mem::size_of::<TexShadowVert>()) as i32)
+    const SPORE_COUNT: usize = 18;
+    const RAIN_COUNT: usize = 14;
+    const MAX_VERTS: usize = (SPORE_COUNT + RAIN_COUNT) * 6;
+    let verts = sys::sceGuGetMemory((MAX_VERTS * core::mem::size_of::<TexShadowVert>()) as i32)
         as *mut TexShadowVert;
     if verts.is_null() {
         return 0;
     }
-    let n = hit_normal;
-    let ref_v = if n[2].abs() < 0.9 { [0.0f32, 0.0, 1.0] } else { [1.0f32, 0.0, 0.0] };
-    let t1x = n[1] * ref_v[2] - n[2] * ref_v[1];
-    let t1y = n[2] * ref_v[0] - n[0] * ref_v[2];
-    let t1z = n[0] * ref_v[1] - n[1] * ref_v[0];
-    let t1l = psp_math::sqrtf_approx(t1x * t1x + t1y * t1y + t1z * t1z).max(1e-4);
-    let u = [t1x / t1l, t1y / t1l, t1z / t1l];
-    let v = [
-        n[1] * u[2] - n[2] * u[1],
-        n[2] * u[0] - n[0] * u[2],
-        n[0] * u[1] - n[1] * u[0],
-    ];
-    let cx = hit_pos[0] + n[0] * 0.032;
-    let cy = hit_pos[1] + n[1] * 0.032;
-    let cz = hit_pos[2] + n[2] * 0.032;
-    let r_out = (0.72 + dist * 0.19).min(3.5);
-    let r_in = r_out * 0.44;
-    let a_out = ((strength * 255.0).clamp(0.0, 215.0) as u32) << 24;
-    let a_in = (((strength * 1.15).min(0.82) * 255.0) as u32) << 24;
-    // Cool Halo UNSC halogen beam (outer cyan-white spill + crisp bright inner hotspot)
-    let layers: [(f32, u32); 2] = [
-        (r_out, a_out | 0x00FF_DCF0),
-        (r_in, a_in | 0x00FF_F4FF),
-    ];
+
+    let t = (frame_idx as f32) * (1.0 / 30.0);
+    let wrap = |v: f32, span: f32| -> f32 {
+        let mut r = v % span;
+        if r < 0.0 { r += span; }
+        r - span * 0.5
+    };
     let mut wi = 0usize;
-    for &(rad, col) in &layers {
-        let ux = u[0] * rad;
-        let uy = u[1] * rad;
-        let uz = u[2] * rad;
-        let vx = v[0] * rad;
-        let vy = v[1] * rad;
-        let vz = v[2] * rad;
-        let q0 = TexShadowVert { u: 0.0, v: 0.0, color: col, x: cx - ux - vx, y: cy - uy - vy, z: cz - uz - vz };
-        let q1 = TexShadowVert { u: 1.0, v: 0.0, color: col, x: cx + ux - vx, y: cy + uy - vy, z: cz + uz - vz };
-        let q2 = TexShadowVert { u: 1.0, v: 1.0, color: col, x: cx + ux + vx, y: cy + uy + vy, z: cz + uz + vz };
-        let q3 = TexShadowVert { u: 0.0, v: 1.0, color: col, x: cx - ux + vx, y: cy - uy + vy, z: cz - uz + vz };
+
+    // 1. Drifting translucent olive-gold Flood spore motes (12 wu wrapped volume around camera)
+    const SPORE_SPAN: f32 = 12.0;
+    for i in 0..SPORE_COUNT {
+        let seed = ((i as u32).wrapping_mul(2654435761)) ^ 0x9E37_79B9;
+        let sx = ((seed & 0xFF) as f32) * (SPORE_SPAN / 255.0);
+        let sy = (((seed >> 8) & 0xFF) as f32) * (SPORE_SPAN / 255.0);
+        let sz = (((seed >> 16) & 0xFF) as f32) * (6.0 / 255.0);
+        let phase = (((seed >> 24) & 0xFF) as f32) * 0.025;
+        let (sb, cb) = psp_math::sin_cos_approx(t * 0.75 + phase);
+        let wx = sx + t * 0.22 + cb * 0.35;
+        let wy = sy - t * 0.16 + sb * 0.35;
+        let wz = sz + t * 0.12 + sb * 0.18;
+        let rx = wrap(wx - cam_pos[0], SPORE_SPAN);
+        let ry = wrap(wy - cam_pos[1], SPORE_SPAN);
+        let rz = wrap(wz - cam_pos[2], 6.0);
+        let depth = rx * fwd[0] + ry * fwd[1] + rz * fwd[2];
+        if depth < 0.65 || depth > 9.5 {
+            continue;
+        }
+        let px = cam_pos[0] + rx;
+        let py = cam_pos[1] + ry;
+        let pz = cam_pos[2] + rz;
+        let d_inv = 1.0 / psp_math::sqrtf_approx(rx * rx + ry * ry + rz * rz).max(0.2);
+        let cone = (depth * d_inv).clamp(0.0, 1.0);
+        let lit = if flashlight_on && cone > 0.80 {
+            ((cone - 0.80) * 5.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let alpha = ((58.0 + lit * 115.0) * (1.0 - depth / 10.5)).clamp(16.0, 175.0) as u32;
+        let col = (alpha << 24) | if lit > 0.25 { 0x0078_D8B8 } else { 0x0052_947C };
+        let rad = 0.032 + ((i & 3) as f32) * 0.008;
+        let ux = right[0] * rad;
+        let uy = right[1] * rad;
+        let uz = right[2] * rad;
+        let vx = up[0] * rad;
+        let vy = up[1] * rad;
+        let vz = up[2] * rad;
+        let q0 = TexShadowVert { u: 0.0, v: 0.0, color: col, x: px - ux - vx, y: py - uy - vy, z: pz - uz - vz };
+        let q1 = TexShadowVert { u: 1.0, v: 0.0, color: col, x: px + ux - vx, y: py + uy - vy, z: pz + uz - vz };
+        let q2 = TexShadowVert { u: 1.0, v: 1.0, color: col, x: px + ux + vx, y: py + uy + vy, z: pz + uz + vz };
+        let q3 = TexShadowVert { u: 0.0, v: 1.0, color: col, x: px - ux + vx, y: py - uy + vy, z: pz - uz + vz };
         verts.add(wi).write(q0);
         verts.add(wi + 1).write(q1);
         verts.add(wi + 2).write(q2);
@@ -1095,12 +1117,55 @@ pub unsafe fn draw_flashlight_spot(
         wi += 6;
     }
 
+    // 2. Faint slanted swamp rain streaks (8 wu wrapped volume around camera)
+    const RAIN_SPAN: f32 = 8.0;
+    for i in 0..RAIN_COUNT {
+        let seed = ((i as u32).wrapping_mul(2246822519)) ^ 0x517C_C1B7;
+        let sx = ((seed & 0xFF) as f32) * (RAIN_SPAN / 255.0);
+        let sy = (((seed >> 8) & 0xFF) as f32) * (RAIN_SPAN / 255.0);
+        let sz = (((seed >> 16) & 0xFF) as f32) * (6.0 / 255.0);
+        let rx = wrap(sx + t * 0.85 - cam_pos[0], RAIN_SPAN);
+        let ry = wrap(sy + t * 0.35 - cam_pos[1], RAIN_SPAN);
+        let rz = wrap(sz - t * 9.5 - cam_pos[2], 6.0);
+        let depth = rx * fwd[0] + ry * fwd[1] + rz * fwd[2];
+        if depth < 0.75 || depth > 7.5 {
+            continue;
+        }
+        let px = cam_pos[0] + rx;
+        let py = cam_pos[1] + ry;
+        let pz = cam_pos[2] + rz;
+        let alpha = ((36.0 + if flashlight_on { 28.0 } else { 0.0 }) * (1.0 - depth / 8.0)).clamp(12.0, 72.0) as u32;
+        let col = (alpha << 24) | 0x00D8_C8B8;
+        let rw = 0.0085f32;
+        let rh = 0.24f32;
+        let ux = right[0] * rw;
+        let uy = right[1] * rw;
+        let uz = right[2] * rw;
+        let vx = 0.032f32;
+        let vy = 0.012f32;
+        let vz = rh;
+        let q0 = TexShadowVert { u: 0.2, v: 0.0, color: col, x: px - ux - vx, y: py - uy - vy, z: pz - uz - vz };
+        let q1 = TexShadowVert { u: 0.8, v: 0.0, color: col, x: px + ux - vx, y: py + uy - vy, z: pz + uz - vz };
+        let q2 = TexShadowVert { u: 0.8, v: 1.0, color: col, x: px + ux + vx, y: py + uy + vy, z: pz + uz + vz };
+        let q3 = TexShadowVert { u: 0.2, v: 1.0, color: col, x: px - ux + vx, y: py - uy + vy, z: pz - uz + vz };
+        verts.add(wi).write(q0);
+        verts.add(wi + 1).write(q1);
+        verts.add(wi + 2).write(q2);
+        verts.add(wi + 3).write(q0);
+        verts.add(wi + 4).write(q2);
+        verts.add(wi + 5).write(q3);
+        wi += 6;
+    }
+
+    if wi == 0 {
+        return 0;
+    }
     ensure_shield_plasma_textures();
     sys::sceGuEnable(GuState::Texture2D);
     sys::sceGuDisable(GuState::CullFace);
     sys::sceGuDisable(GuState::Dither);
     sys::sceGuEnable(GuState::Blend);
-    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0xFFFF_FFFF);
+    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
     sys::sceGuSendCommandi(sys::GeCommand::FogColor, 0);
     sys::sceGuDepthMask(1);
     sys::sceGuTexMode(TexturePixelFormat::Psm4444, 0, 0, 1);
@@ -1122,12 +1187,11 @@ pub unsafe fn draw_flashlight_spot(
     );
     sys::sceGuTexWrap(GuTexWrapMode::Repeat, GuTexWrapMode::Repeat);
     sys::sceGuDepthMask(0);
-    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
     sys::sceGuDisable(GuState::Blend);
     sys::sceGuEnable(GuState::Dither);
     sys::sceGuEnable(GuState::CullFace);
     sys::sceGuSendCommandi(sys::GeCommand::FogColor, (fog_abgr & 0x00FF_FFFF) as i32);
-    4
+    (wi / 3) as u32
 }
 
 /// V7-1: Render-only ejecting spinning brass shell casings & rising muzzle gunsmoke wisps
@@ -1679,20 +1743,25 @@ fn rotate_nodes_around_pivot(
 }
 
 /// Retail Halo CE `mode` weapon hand node index + local marker pose (`pos`, `q_conj(rot)`),
-/// extracted directly from `a30.map` (`marine`, `crewman`, `cyborg`, `grunt`, `elite`, `jackal`).
+/// extracted directly from retail Xbox `a30.map` & `c10.map` (`marine`, `crewman`, `cyborg`,
+/// `grunt`, `elite`, `jackal`, `floodcombat_human`, `floodcombat elite`).
 #[inline]
-fn biped_hand_marker(ncnt: usize) -> Option<(usize, RigidPose)> {
-    match ncnt {
+fn biped_hand_marker(model_id: u8, ncnt: usize) -> Option<(usize, RigidPose)> {
+    match (model_id, ncnt) {
+        // Flood Combat Human (38 nodes, c10.map): node 27 = `bip01 r hand`
+        (20, 38) => Some((27, RigidPose { pos: [0.0351, 0.0102, -0.0047], rot: q_conj([-0.016, -0.073, 0.085, 0.994]) })),
+        // Flood Combat Elite (40 nodes, c10.map): node 29 = `bip01 r hand`
+        (21, 40) => Some((29, RigidPose { pos: [0.0887, 0.0201, -0.0011], rot: q_conj([-0.011, -0.075, 0.020, 0.997]) })),
         // Marine / Marine Armored / Crewman / Captain (20 nodes): node 19 = `bip01 r hand`
-        20 => Some((19, RigidPose { pos: [0.030, 0.006, -0.003], rot: q_conj([-0.02, -0.07, 0.09, 0.99]) })),
+        (_, 20) => Some((19, RigidPose { pos: [0.030, 0.006, -0.003], rot: q_conj([-0.02, -0.07, 0.09, 0.99]) })),
         // Cyborg / Master Chief / MP Spartans (19 nodes): node 18 = `bip01 r hand`
-        19 => Some((18, RigidPose { pos: [0.045, 0.009, -0.001], rot: q_conj([-0.02, -0.07, 0.09, 0.99]) })),
+        (_, 19) => Some((18, RigidPose { pos: [0.045, 0.009, -0.001], rot: q_conj([-0.02, -0.07, 0.09, 0.99]) })),
         // Grunt (17 nodes): node 16 = `bip01 r forearm`
-        17 => Some((16, RigidPose { pos: [0.177, -0.023, 0.020], rot: q_conj([-0.88, -0.07, -0.07, 0.47]) })),
+        (_, 17) => Some((16, RigidPose { pos: [0.177, -0.023, 0.020], rot: q_conj([-0.88, -0.07, -0.07, 0.47]) })),
         // Elite (26 nodes): node 21 = `bip01 r hand`
-        26 => Some((21, RigidPose { pos: [0.054, 0.012, -0.005], rot: [0.0, 0.0, 0.0, 1.0] })),
+        (_, 26) => Some((21, RigidPose { pos: [0.054, 0.012, -0.005], rot: [0.0, 0.0, 0.0, 1.0] })),
         // Jackal (27 nodes): shield is on node 26 (`r forearm`), Plasma Pistol in node 24 (`bip01 l hand`)
-        27 => Some((24, RigidPose { pos: [0.045, 0.009, 0.001], rot: q_conj([-0.99, 0.09, -0.07, 0.02]) })),
+        (_, 27) => Some((24, RigidPose { pos: [0.045, 0.009, 0.001], rot: q_conj([-0.99, 0.09, -0.07, 0.02]) })),
         _ => None,
     }
 }
@@ -1856,13 +1925,14 @@ fn delta_to_ge_bone_matrix(delta: RigidPose, center: [f32; 3], scale: [f32; 3]) 
     delta_to_ge_bone_matrix_inv(delta, center, scale, inv_s)
 }
 
-const MAX_TEAM_CLUT_SLOTS: usize = 4;
+const MAX_TEAM_CLUT_SLOTS: usize = 8;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct AlignedClut([u32; 256]);
 
-/// 8 hardware-baked Halo CE PC Multiplayer Spartan armor CLUT palettes (`0..8`: Red, Blue, Green, Gold, Purple, Cyan, Orange, White).
+/// 8 hardware-baked Halo CE armor CLUT palettes (`0..8`: Red, Blue, Green, Gold, Purple, Cyan, Orange, White)
+/// shared across MP Spartans (olive plates), Covenant Elites (Minor/Major/Stealth/Zealot), and Grunts!
 static mut TEAM_COLOR_CLUTS: [[AlignedClut; MAX_TEAM_CLUT_SLOTS]; pack_format::campaign::MP_COLOR_COUNT] =
     [[AlignedClut([0; 256]); MAX_TEAM_CLUT_SLOTS]; pack_format::campaign::MP_COLOR_COUNT];
 
@@ -1934,6 +2004,44 @@ impl BansheeFxSlot {
 /// Zero-init `.bss` per-slot Banshee canopy animation & twin wingtip contrail ring buffers (zero binary bloat).
 static mut BANSHEE_FX: [BansheeFxSlot; halo_sim::vehicle::MAX_VEHICLES] =
     [BansheeFxSlot::ZERO; halo_sim::vehicle::MAX_VEHICLES];
+
+/// Render-only per-slot Warthog articulated wheel roll & LAAG tri-barrel spin state (zero wire/sim bloat).
+#[derive(Clone, Copy)]
+struct WarthogFxSlot {
+    wheel_roll: f32,
+    barrel_spin: f32,
+    barrel_vel: f32,
+    last_tick: u32,
+}
+
+impl WarthogFxSlot {
+    const ZERO: Self = Self {
+        wheel_roll: 0.0,
+        barrel_spin: 0.0,
+        barrel_vel: 0.0,
+        last_tick: 0,
+    };
+}
+
+static mut WARTHOG_FX: [WarthogFxSlot; halo_sim::vehicle::MAX_VEHICLES] =
+    [WarthogFxSlot::ZERO; halo_sim::vehicle::MAX_VEHICLES];
+
+/// Render-only per-slot Spirit Dropship twin bay-door hinge state (`0.0 = closed`, `1.0 = ±67.5° open`, 14f retail).
+#[derive(Clone, Copy)]
+struct SpiritFxSlot {
+    door_open: f32,
+    last_tick: u32,
+}
+
+impl SpiritFxSlot {
+    const ZERO: Self = Self {
+        door_open: 0.0,
+        last_tick: 0,
+    };
+}
+
+static mut SPIRIT_FX: [SpiritFxSlot; halo_sim::vehicle::MAX_VEHICLES] =
+    [SpiritFxSlot::ZERO; halo_sim::vehicle::MAX_VEHICLES];
 
 unsafe fn update_banshee_fx_state(world: &World, overrides: Option<&DuelRenderOverrides>) {
     let tick = world.tick_count;
@@ -2643,7 +2751,7 @@ impl SharedAssets {
         if let Some(models) = shared_models(bytes, hdr) {
             for m in models {
                 let tier: u8 = match m.model_id {
-                    3 | 4 | 5 | 11 | 14 => 0,
+                    3 | 4 | 5 | 11 | 14 | 20 | 21 | 22 | 23 => 0,
                     6 | 7 | 15 | 16 | 18 => 1,
                     2 | 8 | 9 | 10 | 12 | 13 | 17 => 2,
                     0 | 1 => if skip_legacy_fp { 255 } else { 3 },
@@ -2701,12 +2809,20 @@ impl SharedAssets {
                 }
             }
         }
-        // Pre-bake hardware Red/Blue CLUT palettes for Multiplayer Spartan (Cyborg) olive-green armor parts
-        // across BOTH LOD0 and LOD1 once at level load (immutable during rendering -> 0 GE DMA hazard, 1-pass draw, 0 flicker).
+        // Pre-bake hardware color CLUT palettes for:
+        //   1. Multiplayer Spartan (Cyborg) olive-green armor plates
+        //   2. Covenant Elite rank armor plates (Minor Blue -> Crimson Major / Stealth / SpecOps / Gold Zealot!)
+        //   3. Covenant Grunt rank carapace plates (Minor Orange -> Crimson Major / Heavy Green / SpecOps!)
+        // Immutable during rendering -> zero GE DMA hazard, 1-pass draw, zero flicker on real PSP-3000.
         if let Some(models) = shared_models(bytes, hdr) {
-            if let Some(cyborg) = models.iter().find(|m| m.model_id == ModelId::Cyborg as u32) {
-                let mut next_slot = 0usize;
-                for parts_opt in [model_parts(bytes, cyborg), model_lod1_parts(bytes, cyborg)] {
+            let mut next_slot = 0usize;
+            for &(mid, mode) in &[
+                (ModelId::Cyborg as u32, 0u8),
+                (ModelId::Elite as u32, 1u8),
+                (ModelId::Grunt as u32, 2u8),
+            ] {
+                let Some(mdl) = models.iter().find(|m| m.model_id == mid) else { continue };
+                for parts_opt in [model_parts(bytes, mdl), model_lod1_parts(bytes, mdl)] {
                     let Some(parts) = parts_opt else { continue };
                     for part in parts {
                         if part.preset >= SurfacePreset::Additive as u8 {
@@ -2726,7 +2842,7 @@ impl SharedAssets {
                         if pal_off + n * 4 > bytes.len() {
                             continue;
                         }
-                        let mut greenish = 0usize;
+                        let mut matching = 0usize;
                         for ci in 0..n {
                             let c = u32::from_le_bytes([
                                 bytes[pal_off + ci * 4],
@@ -2737,12 +2853,17 @@ impl SharedAssets {
                             let r = c & 0xFF;
                             let g = (c >> 8) & 0xFF;
                             let b = (c >> 16) & 0xFF;
-                            if g > b + 4 && g >= r {
-                                greenish += 1;
+                            let hit = match mode {
+                                0 => g > b + 4 && g >= r,               // Cyborg olive-green armor
+                                1 => b > r + 5 && b >= g.saturating_sub(6), // Elite cobalt-blue armor
+                                _ => r > b + 14 && g > b + 4,           // Grunt orange carapace
+                            };
+                            if hit {
+                                matching += 1;
                             }
                         }
-                        // Only recolor armor textures (256/256 olive-green); preserve pure gold visor (0/256)!
-                        if greenish < n / 4 {
+                        let thresh = if mode == 0 { n / 4 } else { n / 8 };
+                        if matching < thresh {
                             continue;
                         }
                         let all_cluts = &mut *core::ptr::addr_of_mut!(TEAM_COLOR_CLUTS);
@@ -2757,17 +2878,23 @@ impl SharedAssets {
                             let g = (c >> 8) & 0xFF;
                             let b = (c >> 16) & 0xFF;
                             let a = (c >> 24) & 0xFF;
-                            let v = (r * 64 + g * 168 + b * 24) >> 8;
-                            // Preserve crisp neutral charcoal-black techsuit joints (`armor_w -> 0`) while tinting
-                            // olive-green Mjolnir armor plates (`armor_w -> 1`) to rich Halo CE team colors!
-                            let g_excess = (g as f32) - (b as f32);
-                            let armor_w = ((g_excess - 3.0) / 20.0).clamp(0.0, 1.0);
+                            let v = match mode {
+                                0 => (r * 64 + g * 168 + b * 24) >> 8,
+                                1 => (r * 42 + g * 96 + b * 148) >> 8,
+                                _ => (r * 132 + g * 102 + b * 24) >> 8,
+                            };
+                            let armor_w = match mode {
+                                0 => (((g as f32) - (b as f32) - 3.0) / 20.0).clamp(0.0, 1.0),
+                                1 => (((b as f32) - (r as f32) - 4.0) / 22.0).clamp(0.0, 1.0),
+                                _ => (((r as f32) - (b as f32) - 10.0) / 28.0).clamp(0.0, 1.0),
+                            };
                             let inv_w = 1.0 - armor_w;
                             for col_i in 0..pack_format::campaign::MP_COLOR_COUNT {
                                 let rgb = pack_format::campaign::MP_COLOR_RGB[col_i];
-                                let tr = ((v as f32) * (rgb[0] * 1.38 + 0.08)).min(255.0);
-                                let tg = ((v as f32) * (rgb[1] * 1.38 + 0.08)).min(255.0);
-                                let tb = ((v as f32) * (rgb[2] * 1.38 + 0.08)).min(255.0);
+                                let scale_v = if mode == 0 { 1.38 } else { 1.48 };
+                                let tr = ((v as f32) * (rgb[0] * scale_v + 0.08)).min(255.0);
+                                let tg = ((v as f32) * (rgb[1] * scale_v + 0.08)).min(255.0);
+                                let tb = ((v as f32) * (rgb[2] * scale_v + 0.08)).min(255.0);
                                 let cr = ((r as f32) * inv_w + tr * armor_w).clamp(0.0, 255.0) as u32;
                                 let cg = ((g as f32) * inv_w + tg * armor_w).clamp(0.0, 255.0) as u32;
                                 let cb = ((b as f32) * inv_w + tb * armor_w).clamp(0.0, 255.0) as u32;
@@ -2960,7 +3087,7 @@ impl SharedAssets {
         let mut depth_masked = false;
         let mut cull_disabled = false;
         let mut lit_on = false;
-        let tmask = pack_format::PART_FLAG_TURRET | pack_format::PART_FLAG_CANNON;
+        let tmask = pack_format::PART_GROUP_FLAG_MASK;
         for part in parts {
             if let Some(want) = want_turret_bits {
                 if (part.flags & tmask) != want {
@@ -3073,7 +3200,7 @@ impl SharedAssets {
         *tex_changes += 1;
 
         let mut tris = 0u32;
-        let tmask = pack_format::PART_FLAG_TURRET | pack_format::PART_FLAG_CANNON;
+        let tmask = pack_format::PART_GROUP_FLAG_MASK;
         for part in parts {
             if let Some(want) = want_turret_bits {
                 if (part.flags & tmask) != want {
@@ -3418,7 +3545,7 @@ impl SharedAssets {
                     ge_bones[n] = delta_to_ge_bone_matrix(delta, model.center, model.scale);
                 }
                 if let Some(hout) = hand_out {
-                    if let Some((hn, m_pose)) = biped_hand_marker(ncnt) {
+                    if let Some((hn, m_pose)) = biped_hand_marker(model.model_id as u8, ncnt) {
                         if hn < ncnt {
                             *hout = pose_mul(anim_g[hn], m_pose);
                         }
@@ -3619,6 +3746,10 @@ impl SharedAssets {
         let spirit_m = self.find_model(ModelId::CovenantDropship);
         let scorpion_m = self.find_model(ModelId::Scorpion);
         let ball_m = self.find_model(ModelId::Oddball);
+        let flood_human_m = self.find_model(ModelId::FloodCombatHuman);
+        let flood_elite_m = self.find_model(ModelId::FloodCombatElite);
+        let flood_carrier_m = self.find_model(ModelId::FloodCarrier);
+        let flood_inf_m = self.find_model(ModelId::FloodInfection);
 
         // 0. Phase 6 + Wave 4: Draw active vehicles (Warthog, Ghost, Banshee, Scorpion, Dropships) + blob shadows!
         update_banshee_fx_state(world, overrides);
@@ -3630,7 +3761,7 @@ impl SharedAssets {
                 continue;
             }
             let r_cull = if v.model_id() == 8 || v.model_id() == 9 {
-                4.0
+                5.5
             } else if v.model_id() == 18 {
                 2.8
             } else {
@@ -3857,6 +3988,31 @@ impl SharedAssets {
                     }
                 } else if v.kind == halo_sim::vehicle::VehicleKind::Warthog {
                     let vl = v.left();
+                    // Update render-only Warthog wheel roll & LAAG tri-barrel spin (`WARTHOG_FX`, zero sim mutation)
+                    let wfx = &mut (&mut *(&raw mut WARTHOG_FX))[vi];
+                    let dt_t = world.tick_count.wrapping_sub(wfx.last_tick);
+                    if wfx.last_tick == 0 || dt_t > 12 {
+                        wfx.last_tick = world.tick_count;
+                    } else if dt_t > 0 {
+                        let dt_s = (dt_t.min(4) as f32) * (1.0 / 30.0);
+                        let v_fwd = v.vel[0] * v.forward[0] + v.vel[1] * v.forward[1] + v.vel[2] * v.forward[2];
+                        wfx.wheel_roll += (v_fwd * dt_s) / 0.19;
+                        if wfx.wheel_roll > core::f32::consts::TAU * 64.0
+                            || wfx.wheel_roll < -core::f32::consts::TAU * 64.0
+                        {
+                            wfx.wheel_roll %= core::f32::consts::TAU;
+                        }
+                        if v.fire_cooldown > 0 {
+                            wfx.barrel_vel = (wfx.barrel_vel + 28.0 * dt_s).min(24.0);
+                        } else {
+                            wfx.barrel_vel = (wfx.barrel_vel - 18.0 * dt_s).max(0.0);
+                        }
+                        wfx.barrel_spin += wfx.barrel_vel * dt_s;
+                        if wfx.barrel_spin > core::f32::consts::TAU * 64.0 {
+                            wfx.barrel_spin %= core::f32::consts::TAU;
+                        }
+                        wfx.last_tick = world.tick_count;
+                    }
                     // Tight near-plane margin (`+0.12`, not `+1.2`) so the 3P Warthog chase camera never
                     // flips frame-to-frame between software-clipped and hardware-lit rendering!
                     if crate::near_clip::aabb_crosses_near(vmin, vmax, cam_pos, cam_fwd, near_plane + 0.12) {
@@ -3873,13 +4029,171 @@ impl SharedAssets {
                             ],
                         };
                         let psp_m = mat4_to_psp_m(m_hog);
+                        let use_l1 = vlod > 0 && m.lod1_part_count > 0;
+                        let hog_articulated = self
+                            .bytes()
+                            .and_then(|sb| if use_l1 { model_lod1_parts(sb, m) } else { model_parts(sb, m) })
+                            .is_some_and(|ps| ps.iter().any(|p| (p.flags & pack_format::PART_GROUP_FLAG_MASK) != 0));
+                        if hog_articulated {
+                            // Articulated M12 Warthog: hull + 360° LAAG turret + pitching gun + spinning tri-barrels + 4 rolling/steering tires!
+                            let mut rel_ty = v.turret_yaw - v.yaw;
+                            while rel_ty > core::f32::consts::PI { rel_ty -= core::f32::consts::TAU; }
+                            while rel_ty < -core::f32::consts::PI { rel_ty += core::f32::consts::TAU; }
+                            let g_pitch = -v.turret_pitch.clamp(-0.45, 0.55);
+                            let steer = v.steer_angle.clamp(-0.55, 0.55);
+                            let roll = wfx.wheel_roll;
+                            let bspin = wfx.barrel_spin;
+
+                            // Group 0: Main armored chassis, rollbar, suspension struts, steering wheel
+                            sys::sceGumMatrixMode(MatrixMode::Model);
+                            sys::sceGumLoadMatrix(&psp_m);
+                            tris += self.draw_model_filtered(m, use_l1, Some(pack_format::part_group_to_flags(0)), &mut bound_tex, tex_changes);
+
+                            // Group 1: Turret mount base + ammo chain (`frame gun mount base` pivot `(-0.500, 0.0, 0.439)`)
+                            let piv_t = ScePspFVector3 { x: -0.500, y: 0.0, z: 0.439 };
+                            let piv_t_inv = ScePspFVector3 { x: 0.500, y: 0.0, z: -0.439 };
+                            sys::sceGumMatrixMode(MatrixMode::Model);
+                            sys::sceGumLoadMatrix(&psp_m);
+                            sys::sceGumTranslate(&piv_t);
+                            sys::sceGumRotateZ(rel_ty);
+                            sys::sceGumTranslate(&piv_t_inv);
+                            tris += self.draw_model_filtered(m, use_l1, Some(pack_format::part_group_to_flags(1)), &mut bound_tex, tex_changes);
+
+                            // Group 2: Pitching LAAG gun receiver (`frame gun` pivot `(-0.220, 0.0, 0.819)`)
+                            let piv_g = ScePspFVector3 { x: -0.220, y: 0.0, z: 0.819 };
+                            let piv_g_inv = ScePspFVector3 { x: 0.220, y: 0.0, z: -0.819 };
+                            sys::sceGumMatrixMode(MatrixMode::Model);
+                            sys::sceGumLoadMatrix(&psp_m);
+                            sys::sceGumTranslate(&piv_t);
+                            sys::sceGumRotateZ(rel_ty);
+                            sys::sceGumTranslate(&piv_t_inv);
+                            sys::sceGumTranslate(&piv_g);
+                            sys::sceGumRotateY(g_pitch);
+                            sys::sceGumTranslate(&piv_g_inv);
+                            tris += self.draw_model_filtered(m, use_l1, Some(pack_format::part_group_to_flags(2)), &mut bound_tex, tex_changes);
+
+                            // Group 3: Spinning tri-barrels (`frame barrels` pivot `(-0.141, 0.0, 0.915)`)
+                            let piv_b = ScePspFVector3 { x: -0.141, y: 0.0, z: 0.915 };
+                            let piv_b_inv = ScePspFVector3 { x: 0.141, y: 0.0, z: -0.915 };
+                            sys::sceGumMatrixMode(MatrixMode::Model);
+                            sys::sceGumLoadMatrix(&psp_m);
+                            sys::sceGumTranslate(&piv_t);
+                            sys::sceGumRotateZ(rel_ty);
+                            sys::sceGumTranslate(&piv_t_inv);
+                            sys::sceGumTranslate(&piv_g);
+                            sys::sceGumRotateY(g_pitch);
+                            sys::sceGumTranslate(&piv_g_inv);
+                            sys::sceGumTranslate(&piv_b);
+                            sys::sceGumRotateX(bspin);
+                            sys::sceGumTranslate(&piv_b_inv);
+                            tris += self.draw_model_filtered(m, use_l1, Some(pack_format::part_group_to_flags(3)), &mut bound_tex, tex_changes);
+
+                            // Groups 4..=7: 4 independent rolling tires (front pair steers by `v.steer_angle`)
+                            const TIRE_SPECS: [(u8, [f32; 3], bool); 4] = [
+                                (4, [0.670, 0.380, 0.190], true),   // Front Left
+                                (5, [0.670, -0.380, 0.190], true),  // Front Right
+                                (6, [-0.630, 0.380, 0.190], false), // Rear Left
+                                (7, [-0.630, -0.380, 0.190], false), // Rear Right
+                            ];
+                            for &(grp, tp, is_front) in &TIRE_SPECS {
+                                let pv = ScePspFVector3 { x: tp[0], y: tp[1], z: tp[2] };
+                                let pvi = ScePspFVector3 { x: -tp[0], y: -tp[1], z: -tp[2] };
+                                sys::sceGumMatrixMode(MatrixMode::Model);
+                                sys::sceGumLoadMatrix(&psp_m);
+                                sys::sceGumTranslate(&pv);
+                                if is_front && steer.abs() > 0.002 {
+                                    sys::sceGumRotateZ(steer);
+                                }
+                                sys::sceGumRotateY(roll);
+                                sys::sceGumTranslate(&pvi);
+                                tris += self.draw_model_filtered(
+                                    m,
+                                    use_l1,
+                                    Some(pack_format::part_group_to_flags(grp)),
+                                    &mut bound_tex,
+                                    tex_changes,
+                                );
+                            }
+                        } else {
+                            sys::sceGumMatrixMode(MatrixMode::Model);
+                            sys::sceGumLoadMatrix(&psp_m);
+                            if use_l1 {
+                                tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
+                            } else {
+                                // Warthog uses single-pass hardware GU specular + dyn_lights (no `DepthFunc::Equal`
+                                // env-map overlay, preventing 16-bit Z-fighting flicker on fenders/tires/rollbar).
+                                tris += self.draw_model(m, &mut bound_tex, tex_changes);
+                            }
+                        }
+                    }
+                } else if v.kind == halo_sim::vehicle::VehicleKind::CovenantDropship {
+                    // Authentic Covenant Spirit Dropship: twin hinged bay doors (`±67.5°`, retail 14f `stand opening`)!
+                    let sfx = &mut (&mut *(&raw mut SPIRIT_FX))[vi];
+                    let dt_t = world.tick_count.wrapping_sub(sfx.last_tick);
+                    let want_open = if world.firefight.active {
+                        let ph = if world.firefight.coop_online && world.firefight.dropship_phase == 0 {
+                            world.firefight.guest_dropship_phase
+                        } else {
+                            world.firefight.dropship_phase
+                        };
+                        ph == 2 || ph == 3
+                    } else {
+                        let spd2 = v.vel[0] * v.vel[0] + v.vel[1] * v.vel[1] + v.vel[2] * v.vel[2];
+                        !v.unloaded_troops && spd2 < 2.2
+                    };
+                    if sfx.last_tick == 0 || dt_t > 20 {
+                        sfx.door_open = if want_open { 1.0 } else { 0.0 };
+                        sfx.last_tick = world.tick_count;
+                    } else if dt_t > 0 {
+                        let step = (dt_t.min(4) as f32) * (1.0 / 14.0);
+                        if want_open {
+                            sfx.door_open = (sfx.door_open + step).min(1.0);
+                        } else {
+                            sfx.door_open = (sfx.door_open - step).max(0.0);
+                        }
+                        sfx.last_tick = world.tick_count;
+                    }
+                    let use_l1 = vlod > 0 && m.lod1_part_count > 0;
+                    let spirit_articulated = self
+                        .bytes()
+                        .and_then(|sb| if use_l1 { model_lod1_parts(sb, m) } else { model_parts(sb, m) })
+                        .is_some_and(|ps| ps.iter().any(|p| (p.flags & pack_format::PART_GROUP_FLAG_MASK) != 0));
+                    let mut m_sp = Mat4::from_translation(Vec3::new(v.pos[0], v.pos[1], v.pos[2]))
+                        .mul(&Mat4::from_rotation_z(v.yaw))
+                        .mul(&Mat4::from_rotation_y(-v.pitch));
+                    if v.roll.abs() > 0.002 {
+                        m_sp = m_sp.mul(&Mat4::from_rotation_x(v.roll));
+                    }
+                    let psp_m = mat4_to_psp_m(m_sp);
+                    if spirit_articulated {
+                        let door_rad = 1.1781f32 * sfx.door_open; // Exact retail `67.5°` bay-door swing!
                         sys::sceGumMatrixMode(MatrixMode::Model);
                         sys::sceGumLoadMatrix(&psp_m);
-                        if vlod > 0 && m.lod1_part_count > 0 {
+                        tris += self.draw_model_filtered(m, use_l1, Some(pack_format::part_group_to_flags(0)), &mut bound_tex, tex_changes);
+                        // Left bay door (`frame bay_door_left`, pivot `(1.493, +1.960, 1.698)`, axis `-X`)
+                        let pl = ScePspFVector3 { x: 1.493, y: 1.960, z: 1.698 };
+                        let pli = ScePspFVector3 { x: -1.493, y: -1.960, z: -1.698 };
+                        sys::sceGumMatrixMode(MatrixMode::Model);
+                        sys::sceGumLoadMatrix(&psp_m);
+                        sys::sceGumTranslate(&pl);
+                        sys::sceGumRotateX(-door_rad);
+                        sys::sceGumTranslate(&pli);
+                        tris += self.draw_model_filtered(m, use_l1, Some(pack_format::part_group_to_flags(1)), &mut bound_tex, tex_changes);
+                        // Right bay door (`frame bay_door_right`, pivot `(1.493, -1.947, 1.698)`, axis `+X`)
+                        let pr = ScePspFVector3 { x: 1.493, y: -1.947, z: 1.698 };
+                        let pri = ScePspFVector3 { x: -1.493, y: 1.947, z: -1.698 };
+                        sys::sceGumMatrixMode(MatrixMode::Model);
+                        sys::sceGumLoadMatrix(&psp_m);
+                        sys::sceGumTranslate(&pr);
+                        sys::sceGumRotateX(door_rad);
+                        sys::sceGumTranslate(&pri);
+                        tris += self.draw_model_filtered(m, use_l1, Some(pack_format::part_group_to_flags(2)), &mut bound_tex, tex_changes);
+                    } else {
+                        sys::sceGumMatrixMode(MatrixMode::Model);
+                        sys::sceGumLoadMatrix(&psp_m);
+                        if use_l1 {
                             tris += self.draw_model_lod1(m, 0, &mut bound_tex, tex_changes);
                         } else {
-                            // Warthog uses single-pass hardware GU specular + dyn_lights (no `DepthFunc::Equal`
-                            // env-map overlay, preventing 16-bit Z-fighting flicker on fenders/tires/rollbar).
                             tris += self.draw_model(m, &mut bound_tex, tex_changes);
                         }
                     }
@@ -3996,7 +4310,8 @@ impl SharedAssets {
         // 1. Bipeds — including dead 3rd-person Master Chief (rendered ONCE here with exact MP team
         //    armor_color, ANIM_CLIP_AIRBORNE_DEAD explosion flight -> ANIM_CLIP_DIE landing, & ground shadow,
         //    eliminating the legacy duplicate 0b corpse draw!).
-        let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id);
+        let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(world.script_vm.mission_id)
+            || world.firefight.coop_online;
         let bfog = fog_end + 1.0;
         let max_bip_d2: f32 = bfog * bfog;
         let resolve_bip_model = |model_id: u8| -> Option<&PackModel> {
@@ -4010,6 +4325,10 @@ impl SharedAssets {
                 14 => cyborg_m.or(marine_m).or(elite_m),
                 15 => hunter_m.or(elite_m),
                 17 => johnson_m.or(marine_m).or(marine_unarm_m),
+                20 => flood_human_m.or(flood_elite_m),
+                21 => flood_elite_m.or(flood_human_m),
+                22 => flood_carrier_m.or(flood_human_m),
+                23 => flood_inf_m,
                 _ => elite_m.or(grunt_m),
             }
         };
@@ -4028,9 +4347,19 @@ impl SharedAssets {
                 }
             }
             let is_dead_player = i == world.player_index && b.health <= 0.0;
+            let keep_flood_transition = world.ai[i].carrier_swell_ticks > 0 || world.ai[i].flood_feign_ticks > 0;
+            let dead_expire_ticks: u16 = if b.model_id == 23 {
+                12 // Flood Infection pops cleanly into green spores after 0.23s (7f) pop clip!
+            } else if b.model_id == 22 && world.ai[i].carrier_detonated {
+                28 // Flood Carrier bursts into spores/gibs after 0.33s (10f) belly-flop detonation!
+            } else if world.script_vm.mission_id == 3 {
+                150
+            } else {
+                240
+            };
             if (i == world.player_index && p_veh.is_none() && b.health > 0.0)
                 || !b.active
-                || (b.health <= 0.0 && !is_dead_player && b.death_ticks > if world.script_vm.mission_id == 3 { 150 } else { 240 })
+                || (b.health <= 0.0 && !is_dead_player && !keep_flood_transition && b.death_ticks > dead_expire_ticks)
             {
                 continue;
             }
@@ -4195,11 +4524,25 @@ impl SharedAssets {
                 bi_cursor += 1;
                 continue;
             };
-            let key_clut: u8 = if is_mp && key_mid == 14 {
-                (first_b.armor_color % (pack_format::campaign::MP_COLOR_COUNT as u8)) + 1
-            } else {
-                0
+            let cov_rank_clut = |mid: u8, armor_col: u8| -> u8 {
+                if is_mp && mid == 14 {
+                    (armor_col % (pack_format::campaign::MP_COLOR_COUNT as u8)) + 1
+                } else if matches!(mid, 3 | 4) && armor_col > 0 {
+                    // Map Firefight/Campaign Covenant rank tints to hardware-baked CLUT indices (1..=8):
+                    //   1 = Crimson Major (Red=0), 2 = Stealth Silver (White=7), 3 = SpecOps (Purple=4),
+                    //   4 = Gold Zealot Commander (Gold=3), 5+ = direct MP palette wrap.
+                    match armor_col {
+                        1 => 1, // Red (Crimson Major)
+                        2 => 8, // Silver/White (Stealth)
+                        3 => 5, // Purple (SpecOps)
+                        4 => 4, // Gold (Zealot Commander)
+                        v => ((v - 1) % (pack_format::campaign::MP_COLOR_COUNT as u8)) + 1,
+                    }
+                } else {
+                    0
+                }
             };
+            let key_clut: u8 = cov_rank_clut(key_mid, first_b.armor_color);
             let key_lod1 = first_lod > 0 && m.lod1_part_count > 0 && first_i != world.player_index;
 
             let mut run_end = bi_cursor + 1;
@@ -4207,11 +4550,7 @@ impl SharedAssets {
                 let (ni, _, nlod) = vis_bips[run_end];
                 let nb = &world.bipeds[ni];
                 let nmid = if ni == world.player_index { 14u8 } else { nb.model_id };
-                let nclut: u8 = if is_mp && nmid == 14 {
-                    (nb.armor_color % (pack_format::campaign::MP_COLOR_COUNT as u8)) + 1
-                } else {
-                    0
-                };
+                let nclut: u8 = cov_rank_clut(nmid, nb.armor_color);
                 let nlod1 = nlod > 0 && m.lod1_part_count > 0 && ni != world.player_index;
                 if nmid != key_mid || nclut != key_clut || nlod1 != key_lod1 {
                     break;
@@ -4292,6 +4631,7 @@ impl SharedAssets {
             let run_meta = &mut *(&raw mut BIPED_RUN_META);
             let mut any_shield = false;
             let mut any_custom_armor = false;
+            let mut any_jackal_shield = false;
 
             for slot in 0..run_len {
                 let (i, d2, lod) = vis_bips[bi_cursor + slot];
@@ -4423,7 +4763,21 @@ impl SharedAssets {
                 } else {
                     1.0f32
                 };
-                if b.health <= 0.0 && b.death_flying && !b.on_ground {
+                let carrier_swelling = key_mid == 22 && world.ai[i].carrier_swell_ticks > 0;
+                let swell_u = if carrier_swelling {
+                    ((18u8.saturating_sub(world.ai[i].carrier_swell_ticks.min(18))) as f32 / 18.0).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if carrier_swelling {
+                    // Authentic Halo CE Flood Carrier bloating & throbbing spore-sack expansion during swell windup!
+                    let (sw, cw) = psp_math::sin_cos_approx((world.tick_count as f32) * 1.15 + (i as f32));
+                    let bloat_xy = 1.0 + 0.24 * swell_u + 0.045 * sw;
+                    let bloat_z = 1.0 + 0.14 * swell_u - 0.03 * sw;
+                    mw = mw
+                        .mul(&Mat4::from_rotation_x(0.07 * swell_u * cw))
+                        .mul(&Mat4::from_scale(Vec3::new(bloat_xy, bloat_xy, bloat_z)));
+                } else if b.health <= 0.0 && b.death_flying && !b.on_ground {
                     let (fs, fc) = psp_math::sin_cos_approx(b.anim_phase * 7.5);
                     mw = mw.mul(&Mat4::from_rotation_y(-0.58 - 0.16 * fs))
                         .mul(&Mat4::from_rotation_x(0.18 * fc));
@@ -4441,7 +4795,8 @@ impl SharedAssets {
                 let mut force_shield_pass = false;
                 let mut shield_fx: u8 = 0;
                 let shield_is_gold = key_mid == 14;
-                if b.max_shield > 0.0 && b.health > 0.0 && (key_mid == 3 || key_mid == 14) {
+                let has_cov_shield_vis = key_mid == 3 || key_mid == 21;
+                if b.max_shield > 0.0 && b.health > 0.0 && (has_cov_shield_vis || key_mid == 14) {
                     if b.overshield_charge_ticks > 0 || b.shield > b.max_shield * 1.05 {
                         // V8 Overshield pulsing golden-white energy aura!
                         let (sw, _) = psp_math::sin_cos_approx((world.tick_count as f32) * 0.55 + (i as f32) * 0.7);
@@ -4459,7 +4814,7 @@ impl SharedAssets {
                     } else if b.is_shield_recharging() {
                         let (sw, _) = psp_math::sin_cos_approx((world.tick_count as f32) * 0.45 + (i as f32) * 0.9);
                         let p01 = 0.5 + 0.5 * sw;
-                        let (r, g, bl) = if key_mid == 3 {
+                        let (r, g, bl) = if has_cov_shield_vis {
                             ((120.0 + 100.0 * p01) as u32, (215.0 + 40.0 * p01) as u32, (235.0 + 20.0 * p01) as u32)
                         } else {
                             ((220.0 + 35.0 * p01) as u32, (165.0 + 60.0 * p01) as u32, (8.0 + 18.0 * p01) as u32)
@@ -4468,7 +4823,7 @@ impl SharedAssets {
                         force_shield_pass = true;
                         shield_fx = 3;
                     } else if b.hit_flash_ticks > 0 && b.shield > 0.0 {
-                        btint = if key_mid == 3 { 0x00FF_D870 } else { 0x0018_C2FF };
+                        btint = if has_cov_shield_vis { 0x00FF_D870 } else { 0x0018_C2FF };
                         force_shield_pass = true;
                         shield_fx = if b.hit_flash_ticks >= 8 { 2 } else { 1 };
                     } else if b.shield > 0.0 && d2 <= 24.0 * 24.0 {
@@ -4477,9 +4832,19 @@ impl SharedAssets {
                             force_shield_pass = true;
                         }
                         if btint == 0 {
-                            btint = if key_mid == 3 { 0x0054_361C } else if shield_fx > 0 { 0x000A_344A } else { 0 };
+                            btint = if has_cov_shield_vis { 0x0054_361C } else if shield_fx > 0 { 0x000A_344A } else { 0 };
                         }
                     }
+                } else if carrier_swelling || (key_mid == 22 && b.health > 0.0 && (b.berserk || b.health < b.max_health * 0.45)) {
+                    // Flood Carrier Form swelling/detonation warning pulse (vivid toxic yellow-green bioluminescence!)
+                    let freq = if carrier_swelling { 1.10 } else { 0.65 };
+                    let (sw, _) = psp_math::sin_cos_approx((world.tick_count as f32) * freq + (i as f32));
+                    let p01 = 0.5 + 0.5 * sw;
+                    let boost = if carrier_swelling { 0.65 + 0.35 * swell_u } else { 0.55 };
+                    let r = ((44.0 + 96.0 * p01) * boost) as u32;
+                    let g = ((130.0 + 120.0 * p01) * boost) as u32;
+                    let bl = ((18.0 + 38.0 * p01) * boost) as u32;
+                    btint = (bl.min(255) << 16) | (g.min(255) << 8) | r.min(255);
                 }
                 let camo_alpha = if b.active_camo_ticks > 0 && b.health > 0.0 {
                     if b.fire_anim_ticks > 0 || b.hit_flash_ticks > 0 {
@@ -4515,11 +4880,16 @@ impl SharedAssets {
                 if custom_helmet > 0 || armor.left | armor.right | armor.visible_chest() != 0 {
                     any_custom_armor = true;
                 }
+                let jackal_shield_up = key_mid == 11 && b.health > 0.0 && b.shield > 0.0;
+                if jackal_shield_up {
+                    any_jackal_shield = true;
+                }
                 run_meta[slot] = BipedRunMeta {
                     dyn_tint: btint,
                     shield_fx: eff_shield_fx,
                     allow_extra_pass: force_shield_pass || (!key_lod1 && d2 <= 9.0 * 9.0 && tris < 1_600),
                     shield_near: d2 <= 10.0 * 10.0,
+                    jackal_shield_up,
                     shield_phase: (world.tick_count as f32) * 0.033 + (i as f32) * 0.27,
                     camo_alpha,
                     helmet: custom_helmet,
@@ -4540,23 +4910,31 @@ impl SharedAssets {
                         .unwrap_or(1.0)
                 };
                 let is_cyborg = ncnt == 19;
-                let is_covenant = matches!(key_mid, 3 | 4 | 11) && ncnt <= 28 && anims.len() > 8;
+                let is_covenant = matches!(key_mid, 3 | 4 | 11 | 15) && ncnt <= MAX_SKEL_NODES && anims.len() >= 6;
                 let is_marine = matches!(key_mid, 5 | 13 | 17) && ncnt == 20 && anims.len() > 8;
-                let is_ai_rich = is_covenant || is_marine;
+                let is_flood = matches!(key_mid, 20 | 21 | 22 | 23) && ncnt <= MAX_SKEL_NODES && anims.len() >= 6;
+                let is_ai_rich = is_covenant || is_marine || is_flood;
                 let rich_anim = is_cyborg || is_ai_rich;
-                let actor_upper_mask: u32 = match ncnt {
-                    19 => (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
+                let actor_upper_mask: u64 = match ncnt {
+                    19 => (1u64 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
                         | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18),
-                    17 => (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
+                    17 => (1u64 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
                         | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16),
-                    20 => (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
+                    20 => (1u64 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
                         | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19),
-                    26 => (1 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 13)
+                    22 => ((1u64 << 22) - 1) & !((1u64 << 0) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8)),
+                    26 => (1u64 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 13)
                         | (1 << 14) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
                         | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25),
-                    27 => (1 << 3) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15)
+                    27 => (1u64 << 3) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15)
                         | (1 << 17) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23)
                         | (1 << 24) | (1 << 25) | (1 << 26),
+                    30 => (1u64 << 3) | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 12)
+                        | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18)
+                        | (1 << 19) | (1 << 21) | (1 << 23) | (1 << 24) | (1 << 26) | (1 << 28)
+                        | (1 << 29),
+                    38 => ((1u64 << 38) - 1) & !((1u64 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 11)),
+                    40 => ((1u64 << 40) - 1) & !((1u64 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 11) | (1 << 15) | (1 << 18)),
                     _ => 0,
                 };
                 let wkind_anim = if is_mp {
@@ -4596,6 +4974,7 @@ impl SharedAssets {
                         avis.throw_vis = 0;
                         avis.last_sim_throw = b.throw_anim_ticks;
                         avis.reload_max = b.reload_timer;
+                        avis.melee_max = b.melee_cooldown;
                         avis.last_fire_cd = b.fire_anim_ticks;
                         avis.fire_vis = 0.0;
                         avis.last_wkind = wkind_anim;
@@ -4629,7 +5008,19 @@ impl SharedAssets {
                             avis.smooth_vx * avis.smooth_vx + avis.smooth_vy * avis.smooth_vy,
                         );
                         if spd > 0.30 {
-                            avis.move_phase += dt_s * (spd * 0.58).clamp(0.65, 1.85);
+                            let cadence = if key_mid == 23 {
+                                // Flood Infection Form: frantic rapid skittering scurry!
+                                (spd * 1.18).clamp(1.25, 3.10)
+                            } else if key_mid == 22 {
+                                // Flood Carrier Form: heavy lumbering waddle
+                                (spd * 0.52).clamp(0.55, 1.30)
+                            } else if matches!(key_mid, 20 | 21) {
+                                // Flood Combat Form: relentless aggressive sprint
+                                (spd * 0.66).clamp(0.75, 2.05)
+                            } else {
+                                (spd * 0.58).clamp(0.65, 1.85)
+                            };
+                            avis.move_phase += dt_s * cadence;
                             if avis.move_phase > 1000.0 {
                                 avis.move_phase -= 1000.0;
                             }
@@ -4667,6 +5058,11 @@ impl SharedAssets {
                             avis.reload_max = 0;
                         } else if b.reload_timer > avis.reload_max {
                             avis.reload_max = b.reload_timer;
+                        }
+                        if b.melee_cooldown == 0 {
+                            avis.melee_max = 0;
+                        } else if b.melee_cooldown > avis.melee_max {
+                            avis.melee_max = b.melee_cooldown;
                         }
                         if b.fire_anim_ticks > avis.last_fire_cd
                             || (b.fire_anim_ticks > 0 && avis.fire_vis < 0.05)
@@ -4709,9 +5105,18 @@ impl SharedAssets {
                             } else {
                                 avis.evade_vis = avis.evade_vis.saturating_sub(dt_ticks as u8);
                             }
-                            // Jackal shield-knockback (`h-ping front r-hand`) & Grunt/Elite/Marine hit stagger (`h-ping front gut`)
-                            let flinch_trig = (b.flinch_ticks > 0 && avis.flinch_vis == 0)
-                                || (b.hit_flash_ticks > avis.last_hit_flash && b.shield <= 0.0 && avis.flinch_vis == 0 && (world.tick_count & 3) == 0);
+                            // Jackal shield-knockback (`h-ping front r-hand`) & Grunt/Elite/Marine/Flood Combat hit stagger:
+                            // Flood Carriers, Infection Forms, leaping/meleeing/resurrecting Flood NEVER cancel attacks to flinch!
+                            let flood_uninterruptible = is_flood
+                                && (key_mid == 22
+                                    || key_mid == 23
+                                    || !b.on_ground
+                                    || world.ai[i].flood_leap_ticks > 0
+                                    || world.ai[i].flood_resurrect_ticks > 0
+                                    || b.melee_cooldown > 0);
+                            let flinch_trig = !flood_uninterruptible
+                                && ((b.flinch_ticks > 0 && avis.flinch_vis == 0)
+                                    || (b.hit_flash_ticks > avis.last_hit_flash && b.shield <= 0.0 && avis.flinch_vis == 0 && (world.tick_count & 3) == 0));
                             if flinch_trig {
                                 avis.flinch_clip = if (key_mid == 11 && b.flinch_ticks > 0) || ((i as u32 + world.tick_count) & 1) == 0 {
                                     pick_clip(pack_format::ANIM_CLIP_FLINCH_HAND, pack_format::ANIM_CLIP_FLINCH_FRONT)
@@ -4721,6 +5126,42 @@ impl SharedAssets {
                                 avis.flinch_vis = if b.flinch_ticks > 0 { 22 } else { 15 };
                             } else {
                                 avis.flinch_vis = avis.flinch_vis.saturating_sub(dt_ticks as u8);
+                            }
+                            // Rising toxic warning spore wisps while a Flood Carrier swells before detonation!
+                            if carrier_swelling && (world.tick_count & 1) == 0 && d2 <= 36.0 * 36.0 {
+                                let jx = (vfx_next_f() - 0.5) * 1.4;
+                                let jy = (vfx_next_f() - 0.5) * 1.4;
+                                push_soft_plume(
+                                    [bpos[0] + jx * 0.14, bpos[1] + jy * 0.14, bpos[2] + 0.55],
+                                    [jx * 0.5, jy * 0.5, 0.9 + vfx_next_f() * 0.7],
+                                    0.12 + 0.08 * swell_u,
+                                    0.024,
+                                    0x0034_EC6Cu32,
+                                    132,
+                                    0.03,
+                                    14,
+                                );
+                            }
+                            // Green Flood spore/ichor impact spray when hitting Flood flesh (`hit_flash_ticks` rising)!
+                            if is_flood && b.hit_flash_ticks > avis.last_hit_flash && b.shield <= 0.0 && d2 <= 32.0 * 32.0 {
+                                let hit_z = if key_mid == 23 { 0.16 } else if key_mid == 22 { 0.52 } else { 0.56 };
+                                let spray_n = if key_mid == 23 { 2 } else { 3 };
+                                for _ in 0..spray_n {
+                                    let jx = (vfx_next_f() - 0.5) * 1.9;
+                                    let jy = (vfx_next_f() - 0.5) * 1.9;
+                                    let jz = 0.45 + vfx_next_f() * 1.15;
+                                    let col = if vfx_next_f() > 0.45 { 0x002A_D45Cu32 } else { 0x001E_9A40u32 };
+                                    push_soft_plume(
+                                        [bpos[0] + jx * 0.08, bpos[1] + jy * 0.08, bpos[2] + hit_z],
+                                        [jx, jy, jz],
+                                        if key_mid == 23 { 0.06 } else { 0.10 },
+                                        0.018,
+                                        col,
+                                        124,
+                                        0.10,
+                                        16,
+                                    );
+                                }
                             }
                             avis.last_hit_flash = b.hit_flash_ticks;
                         }
@@ -4732,9 +5173,40 @@ impl SharedAssets {
                         avis.last_tick = world.tick_count;
                     }
 
-                    if b.health <= 0.0 {
+                    if carrier_swelling && has_clip(pack_format::ANIM_CLIP_MELEE_RIFLE) {
+                        // Swelling Flood Carrier (proximity OR lethal-hit windup before detonation):
+                        // hold `was_dead = false` so the huge 12-plume detonation cloud fires on the exact pop tick!
+                        avis.was_dead = false;
+                        (pack_format::ANIM_CLIP_MELEE_RIFLE, swell_u * clip_dur(pack_format::ANIM_CLIP_MELEE_RIFLE))
+                    } else if b.health <= 0.0 {
                         if !avis.was_dead {
                             avis.was_dead = true;
+                            // Green Flood spore death burst (12-plume toxic cloud on Carrier pop, crisp pop on Infection!)
+                            if is_flood && d2 <= 44.0 * 44.0 {
+                                let (burst_n, base_sz, grow_sz, burst_z, vel_sc, ttl) = if key_mid == 22 {
+                                    (12usize, 0.26f32, 0.052f32, 0.50f32, 3.8f32, 28u8)
+                                } else if key_mid == 23 {
+                                    (3usize, 0.09f32, 0.024f32, 0.18f32, 1.9f32, 15u8)
+                                } else {
+                                    (5usize, 0.13f32, 0.026f32, 0.50f32, 2.2f32, 19u8)
+                                };
+                                for pi_f in 0..burst_n {
+                                    let jx = (vfx_next_f() - 0.5) * vel_sc;
+                                    let jy = (vfx_next_f() - 0.5) * vel_sc;
+                                    let jz = 0.55 + vfx_next_f() * (vel_sc * 0.55);
+                                    let col = if (pi_f & 1) == 0 { 0x0034_EC70u32 } else { 0x001C_963Eu32 };
+                                    push_soft_plume(
+                                        [bpos[0] + jx * 0.07, bpos[1] + jy * 0.07, bpos[2] + burst_z],
+                                        [jx, jy, jz],
+                                        base_sz,
+                                        grow_sz,
+                                        col,
+                                        if key_mid == 22 { 172 } else { 132 },
+                                        0.06,
+                                        ttl,
+                                    );
+                                }
+                            }
                             let variants = [
                                 pack_format::ANIM_CLIP_DIE,
                                 pack_format::ANIM_CLIP_DIE_GUT,
@@ -4746,12 +5218,18 @@ impl SharedAssets {
                             avis.death_clip = pick_clip(pick, pack_format::ANIM_CLIP_DIE);
                         }
                         if b.death_flying {
-                            (pack_format::ANIM_CLIP_AIRBORNE_DEAD, b.anim_phase * 1.35)
+                            (
+                                pick_clip(pack_format::ANIM_CLIP_AIRBORNE_DEAD, avis.death_clip),
+                                b.anim_phase * 1.35,
+                            )
                         } else {
                             (avis.death_clip, b.anim_phase)
                         }
                     } else if is_ai_rich {
-                        // Full retail Halo CE Covenant & Marine state machine (Elites, Grunts, Jackals, Marines)
+                        // Full retail Halo CE Covenant, Marine & Flood state machine
+                        let rising_from_feign = is_flood
+                            && (world.ai[i].flood_resurrect_ticks > 0 || b.anim_clip == pack_format::ANIM_CLIP_RESURRECT)
+                            && has_clip(pack_format::ANIM_CLIP_RESURRECT);
                         avis.was_dead = false;
                         if let Some((vi, seat)) = seated_info {
                             let v = &world.vehicles[vi];
@@ -4774,23 +5252,56 @@ impl SharedAssets {
                                 _ => pack_format::ANIM_CLIP_IDLE,
                             };
                             (seat_clip, b.anim_phase)
+                        } else if rising_from_feign {
+                            // Authentic Halo CE Flood Combat resurrection (`stand unarmed resurrect-front`, clip 63)!
+                            let u = if world.ai[i].flood_resurrect_ticks > 0 {
+                                ((30u8.saturating_sub(world.ai[i].flood_resurrect_ticks.min(30))) as f32 / 30.0).clamp(0.0, 1.0)
+                            } else {
+                                (b.anim_phase / clip_dur(pack_format::ANIM_CLIP_RESURRECT).max(0.25)).clamp(0.0, 1.0)
+                            };
+                            (pack_format::ANIM_CLIP_RESURRECT, u * clip_dur(pack_format::ANIM_CLIP_RESURRECT))
+                        } else if is_flood && (!b.on_ground || world.ai[i].flood_leap_ticks > 0) {
+                            // Flood Combat ballistic leap (`LEAP_START -> LEAP_AIRBORNE -> LEAP_MELEE`) & Infection pounce!
+                            if (b.melee_cooldown > 0
+                                || b.anim_clip == pack_format::ANIM_CLIP_LEAP_MELEE
+                                || b.anim_clip == pack_format::ANIM_CLIP_MELEE_AIRBORNE)
+                                && (has_clip(pack_format::ANIM_CLIP_LEAP_MELEE) || has_clip(pack_format::ANIM_CLIP_MELEE_AIRBORNE))
+                            {
+                                let m_clip = pick_clip(pack_format::ANIM_CLIP_LEAP_MELEE, pack_format::ANIM_CLIP_MELEE_AIRBORNE);
+                                let m_tot = (avis.melee_max.max(b.melee_cooldown).max(18)) as f32;
+                                let u = ((m_tot - b.melee_cooldown as f32) / m_tot).clamp(0.0, 1.0);
+                                (m_clip, u * clip_dur(m_clip))
+                            } else if (b.anim_clip == pack_format::ANIM_CLIP_LEAP_START || avis.air_phase < 0.25)
+                                && has_clip(pack_format::ANIM_CLIP_LEAP_START)
+                            {
+                                (pack_format::ANIM_CLIP_LEAP_START, avis.air_phase * 1.35)
+                            } else {
+                                (
+                                    pick_clip(
+                                        pack_format::ANIM_CLIP_LEAP_AIRBORNE,
+                                        pick_clip(pack_format::ANIM_CLIP_AIRBORNE, pack_format::ANIM_CLIP_IDLE),
+                                    ),
+                                    avis.air_phase,
+                                )
+                            }
                         } else if avis.berserk_vis > 0 && has_clip(pack_format::ANIM_CLIP_BERSERK) {
-                            // Elite iconic arms-out jaws-flared berserk roar (exact cooked clip duration)!
+                            // Elite iconic arms-out jaws-flared berserk roar / Flood Combat Elite surprise!
                             let u = ((36 - avis.berserk_vis) as f32 / 36.0).clamp(0.0, 1.0);
                             (pack_format::ANIM_CLIP_BERSERK, u * clip_dur(pack_format::ANIM_CLIP_BERSERK))
                         } else if avis.evade_vis > 0 && has_clip(avis.evade_clip) {
                             // Elite / Grunt / Jackal / Marine sideways combat roll or grenade dive (exact duration)!
                             let u = ((24 - avis.evade_vis) as f32 / 24.0).clamp(0.0, 1.0);
                             (avis.evade_clip, u * clip_dur(avis.evade_clip))
+                        } else if b.melee_cooldown > 0 && has_clip(pack_format::ANIM_CLIP_MELEE_RIFLE) {
+                            // Elite melee, Hunter shield bash, Flood Combat whip, Carrier swell/pop, Infection bite!
+                            let m_tot = (avis.melee_max.max(b.melee_cooldown).max(20)) as f32;
+                            let u = ((m_tot - b.melee_cooldown as f32) / m_tot).clamp(0.0, 1.0);
+                            (pack_format::ANIM_CLIP_MELEE_RIFLE, u * clip_dur(pack_format::ANIM_CLIP_MELEE_RIFLE))
                         } else if avis.flinch_vis > 0 && has_clip(avis.flinch_clip) {
-                            // Jackal hand-shot shield knockback (`h-ping front r-hand`) or Grunt/Elite/Marine hit stagger!
+                            // Jackal hand-shot shield knockback (`h-ping front r-hand`) or Grunt/Elite/Marine/Flood hit stagger!
                             let total = if b.flinch_ticks > 0 { 22.0 } else { 15.0 };
                             let u = ((total - avis.flinch_vis as f32) / total).clamp(0.0, 1.0);
                             (avis.flinch_clip, u * clip_dur(avis.flinch_clip))
-                        } else if b.melee_cooldown > 0 && has_clip(pack_format::ANIM_CLIP_MELEE_RIFLE) {
-                            // Elite close-quarters melee swipe (`stand pistol melee`, exact duration)!
-                            let u = ((20.0 - (b.melee_cooldown as f32).min(20.0)) / 20.0).clamp(0.0, 1.0);
-                            (pack_format::ANIM_CLIP_MELEE_RIFLE, u * clip_dur(pack_format::ANIM_CLIP_MELEE_RIFLE))
                         } else if avis.throw_vis > 0 && has_clip(pack_format::ANIM_CLIP_THROW_GRENADE) {
                             // Grunt / Elite / Marine grenade throw (`throw-grenade`, exact duration)!
                             let u = ((22 - avis.throw_vis) as f32 / 22.0).clamp(0.0, 1.0);
@@ -4802,7 +5313,21 @@ impl SharedAssets {
                             let spd = psp_math::sqrtf_approx(v_fwd * v_fwd + v_left * v_left);
                             let fleeing = world.ai[i].flee_ticks > 0;
                             let (base_clip, base_phase) = if !b.on_ground {
-                                (pick_clip(pack_format::ANIM_CLIP_AIRBORNE, pack_format::ANIM_CLIP_IDLE), avis.air_phase)
+                                if is_flood {
+                                    if avis.air_phase < 0.22 && has_clip(pack_format::ANIM_CLIP_LEAP_START) {
+                                        (pack_format::ANIM_CLIP_LEAP_START, avis.air_phase * 1.4)
+                                    } else {
+                                        (
+                                            pick_clip(
+                                                pack_format::ANIM_CLIP_LEAP_AIRBORNE,
+                                                pick_clip(pack_format::ANIM_CLIP_AIRBORNE, pack_format::ANIM_CLIP_IDLE),
+                                            ),
+                                            avis.air_phase,
+                                        )
+                                    }
+                                } else {
+                                    (pick_clip(pack_format::ANIM_CLIP_AIRBORNE, pack_format::ANIM_CLIP_IDLE), avis.air_phase)
+                                }
                             } else if fleeing && spd > 0.25 && has_clip(pack_format::ANIM_CLIP_FLEE) {
                                 // Grunt waving-arms panic sprint, Jackal shield-shattered flee & Marine retreat!
                                 (pack_format::ANIM_CLIP_FLEE, avis.move_phase * 1.28)
@@ -4958,9 +5483,11 @@ impl SharedAssets {
                                 }
                             } else if avis.land_ticks > 0 && spd < 1.25 {
                                 if avis.land_hard && has_clip(pack_format::ANIM_CLIP_LAND_HARD) {
-                                    (pack_format::ANIM_CLIP_LAND_HARD, ((14 - avis.land_ticks) as f32) * (1.0 / 24.0))
+                                    let u = ((14 - avis.land_ticks.min(14)) as f32 / 14.0).clamp(0.0, 1.0);
+                                    (pack_format::ANIM_CLIP_LAND_HARD, u * clip_dur(pack_format::ANIM_CLIP_LAND_HARD))
                                 } else if has_clip(pack_format::ANIM_CLIP_LAND_SOFT) {
-                                    (pack_format::ANIM_CLIP_LAND_SOFT, ((8 - avis.land_ticks.min(8)) as f32) * (1.0 / 24.0))
+                                    let u = ((8 - avis.land_ticks.min(8)) as f32 / 8.0).clamp(0.0, 1.0);
+                                    (pack_format::ANIM_CLIP_LAND_SOFT, u * clip_dur(pack_format::ANIM_CLIP_LAND_SOFT))
                                 } else {
                                     (pack_format::ANIM_CLIP_IDLE, b.anim_phase)
                                 }
@@ -5005,30 +5532,63 @@ impl SharedAssets {
                             // 4. Real Bungie retail 3P weapon ready/swap (`stand rifle ready`)
                             // 5. Pistol / Rocket stance preserved while strafing, backpedaling, jumping, turning, or crouch-moving!
                             if b.melee_cooldown > 0 {
-                                let want_melee = if is_carrying_ball {
-                                    pack_format::ANIM_CLIP_MELEE_BALL
-                                } else if is_carrying_flag || b.melee_cooldown > 20 {
-                                    pack_format::ANIM_CLIP_MELEE_FLAG
-                                } else if is_pistol_st {
-                                    pack_format::ANIM_CLIP_MELEE_PISTOL
+                                let wkind_enum = if is_mp {
+                                    b.weapons[(b.active_weapon as usize).min(1)].kind
                                 } else {
-                                    pack_format::ANIM_CLIP_MELEE_RIFLE
+                                    halo_sim::weapon_kind_from_sub(world.ai[i].weapon_kind)
                                 };
-                                if let Some(mclip) = anims.iter().find(|c| c.clip_kind == want_melee) {
-                                    let total_t = if is_obj_carry || b.melee_cooldown > 20 {
+                                let pref_melee = if is_carrying_ball {
+                                    pack_format::ANIM_CLIP_MELEE_BALL
+                                } else if is_carrying_flag {
+                                    pack_format::ANIM_CLIP_MELEE_FLAG
+                                } else {
+                                    match wkind_enum {
+                                        halo_sim::WeaponKind::RocketLauncher => pick_clip(
+                                            pack_format::ANIM_CLIP_MELEE_MISSILE,
+                                            pack_format::ANIM_CLIP_MELEE_RIFLE,
+                                        ),
+                                        halo_sim::WeaponKind::Shotgun => pick_clip(
+                                            pack_format::ANIM_CLIP_MELEE_SHOTGUN,
+                                            pack_format::ANIM_CLIP_MELEE_RIFLE,
+                                        ),
+                                        halo_sim::WeaponKind::SniperRifle => pick_clip(
+                                            pack_format::ANIM_CLIP_MELEE_SNIPER,
+                                            pack_format::ANIM_CLIP_MELEE_RIFLE,
+                                        ),
+                                        halo_sim::WeaponKind::PlasmaRifle => pick_clip(
+                                            pack_format::ANIM_CLIP_MELEE_PLASMA_RIFLE,
+                                            pack_format::ANIM_CLIP_MELEE_RIFLE,
+                                        ),
+                                        halo_sim::WeaponKind::PlasmaPistol => pick_clip(
+                                            pack_format::ANIM_CLIP_MELEE_PLASMA_PISTOL,
+                                            pack_format::ANIM_CLIP_MELEE_PISTOL,
+                                        ),
+                                        halo_sim::WeaponKind::Needler => pick_clip(
+                                            pack_format::ANIM_CLIP_MELEE_NEEDLER,
+                                            pack_format::ANIM_CLIP_MELEE_PISTOL,
+                                        ),
+                                        halo_sim::WeaponKind::Pistol => pack_format::ANIM_CLIP_MELEE_PISTOL,
+                                        halo_sim::WeaponKind::AssaultRifle => pack_format::ANIM_CLIP_MELEE_RIFLE,
+                                    }
+                                };
+                                if let Some(mclip) = anims.iter().find(|c| c.clip_kind == pref_melee) {
+                                    let total_t = if is_obj_carry {
                                         halo_sim::FLAG_MELEE_COOLDOWN_TICKS as f32
                                     } else {
-                                        20.0f32
+                                        halo_sim::weapon_melee_cooldown_ticks(wkind_enum) as f32
                                     };
-                                    let u = ((total_t - b.melee_cooldown as f32) / total_t).clamp(0.0, 1.0);
+                                    let u = ((total_t - b.melee_cooldown as f32) / total_t.max(1.0)).clamp(0.0, 1.0);
                                     let dur_s = ((mclip.frame_count.saturating_sub(1)) as f32)
                                         / (mclip.fps as f32).max(1.0);
-                                    upper_clip_opt = Some((want_melee, u * dur_s));
+                                    upper_clip_opt = Some((pref_melee, u * dur_s));
                                     cyborg_using_retail_melee = true;
                                 }
                             } else if avis.throw_vis > 0 && has_clip(pack_format::ANIM_CLIP_THROW_GRENADE) {
-                                let t_ph = ((22 - avis.throw_vis) as f32) * (1.0 / 19.0);
-                                upper_clip_opt = Some((pack_format::ANIM_CLIP_THROW_GRENADE, t_ph));
+                                let u = ((22 - avis.throw_vis.min(22)) as f32 / 22.0).clamp(0.0, 1.0);
+                                upper_clip_opt = Some((
+                                    pack_format::ANIM_CLIP_THROW_GRENADE,
+                                    u * clip_dur(pack_format::ANIM_CLIP_THROW_GRENADE),
+                                ));
                             } else if b.reload_timer > 0 && avis.reload_max > 0 {
                                 let u = (1.0 - (b.reload_timer as f32 / avis.reload_max.max(1) as f32))
                                     .clamp(0.0, 1.0);
@@ -5108,7 +5668,7 @@ impl SharedAssets {
 
                 if rich_anim {
                     if draw_clip != avis.last_clip && avis.has_prev_local {
-                        avis.blend_len = if b.health <= 0.0 { 3 } else if is_covenant { 4 } else { 5 };
+                        avis.blend_len = if b.health <= 0.0 { 3 } else if is_covenant || is_flood { 4 } else { 5 };
                         avis.blend_rem = avis.blend_len;
                     }
                     avis.last_clip = draw_clip;
@@ -5120,16 +5680,18 @@ impl SharedAssets {
                     Some((vi, halo_sim::vehicle::SeatRole::Passenger))
                         if world.vehicles[vi].kind == halo_sim::vehicle::VehicleKind::Warthog
                 );
+                let is_unarmed_flood = key_mid == 22 || key_mid == 23;
                 let wants_weapon = b.health > 0.0
                     && (seated_info.is_none() || is_hog_passenger)
                     && (b.active_camo_ticks == 0 || b.fire_anim_ticks > 0)
                     && d2 <= 58.0 * 58.0
                     && i != world.player_index
                     && key_mid != 12
-                    && (is_mp || world.ai[i].enabled || key_mid == 5 || key_mid == 13 || key_mid == 17 || key_mid == 3 || key_mid == 4 || key_mid == 11);
+                    && !is_unarmed_flood
+                    && (is_mp || world.ai[i].enabled || key_mid == 5 || key_mid == 13 || key_mid == 17 || key_mid == 3 || key_mid == 4 || key_mid == 11 || key_mid == 20 || key_mid == 21);
 
                 if key_mid == 11 {
-                    (&mut *(&raw mut JACKAL_SHIELD_WORLD))[i & 31][3] = 0.0;
+                    (&mut *(&raw mut JACKAL_SHIELD_POSE))[i & 31].1 = false;
                 }
                 // Evaluate per-biped animated bone matrices using shared precomputed `bind_inv`!
                 let mut hand_local = RigidPose::IDENTITY;
@@ -5162,6 +5724,9 @@ impl SharedAssets {
                             && avis.evade_vis == 0
                             && avis.berserk_vis == 0
                             && avis.flinch_vis == 0
+                            && !carrier_swelling
+                            && world.ai[i].flood_resurrect_ticks == 0
+                            && !(is_flood && (!b.on_ground || world.ai[i].flood_leap_ticks > 0))
                             && bpitch.abs() > 0.03;
                         let has_cyborg_melee = is_cyborg && b.health > 0.0 && seated_info.is_none() && b.melee_cooldown > 0 && !cyborg_using_retail_melee;
                         let has_cyborg_reload = is_cyborg && !has_cyborg_melee && !cyborg_using_retail_reload && cyborg_reload_u.is_some();
@@ -5239,7 +5804,7 @@ impl SharedAssets {
                                 }
                             }
                             if rich_anim {
-                                let blend_n = ncnt.min(28);
+                                let blend_n = ncnt.min(MAX_SKEL_NODES);
                                 if cyborg_blending {
                                     let alpha = (1.0 - (avis.blend_rem as f32) / ((avis.blend_len as f32) + 1.0))
                                         .clamp(0.15, 0.90);
@@ -5525,21 +6090,68 @@ impl SharedAssets {
                                             }
                                         }
                                     }
+                                    30 => {
+                                        const U_HUNTER: [usize; 19] = [
+                                            3, 6, 7, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 21, 23, 24, 26, 28, 29,
+                                        ];
+                                        rotate_nodes_around_pivot(&mut anim_g, &U_HUNTER, 6, q_torso);
+                                        rotate_nodes_around_pivot(&mut anim_g, &[12, 19], 9, q_head);
+                                        for &un in &U_HUNTER {
+                                            if ((used_bones >> un) & 1) != 0 {
+                                                let delta = pose_mul(anim_g[un], bind_inv[un]);
+                                                gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                                            }
+                                        }
+                                    }
+                                    38 => {
+                                        const U_FLOOD_HUMAN: [usize; 30] = [
+                                            6, 7, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+                                            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+                                        ];
+                                        rotate_nodes_around_pivot(&mut anim_g, &U_FLOOD_HUMAN, 6, q_torso);
+                                        rotate_nodes_around_pivot(&mut anim_g, &[15, 22], 9, q_head);
+                                        for &un in &U_FLOOD_HUMAN {
+                                            if ((used_bones >> un) & 1) != 0 {
+                                                let delta = pose_mul(anim_g[un], bind_inv[un]);
+                                                gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                                            }
+                                        }
+                                    }
+                                    40 => {
+                                        const U_FLOOD_ELITE: [usize; 30] = [
+                                            6, 7, 9, 10, 12, 13, 14, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+                                            28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+                                        ];
+                                        rotate_nodes_around_pivot(&mut anim_g, &U_FLOOD_ELITE, 6, q_torso);
+                                        rotate_nodes_around_pivot(&mut anim_g, &[23], 17, q_head);
+                                        for &un in &U_FLOOD_ELITE {
+                                            if ((used_bones >> un) & 1) != 0 {
+                                                let delta = pose_mul(anim_g[un], bind_inv[un]);
+                                                gb[un] = delta_to_ge_bone_matrix_inv(delta, m.center, m.scale, inv_m_scale);
+                                            }
+                                        }
+                                    }
                                     _ => {}
                                 }
                             }
                             if key_mid == 11 && ncnt > 26 {
-                                // Sync Jackal holographic gauntlet shield dome directly to animated `frame shield` (node 26)!
-                                let sp = q_rot(q_from_axis_z(draw_yaw), anim_g[26].pos);
-                                (&mut *(&raw mut JACKAL_SHIELD_WORLD))[i & 31] = [
-                                    bpos[0] + sp[0],
-                                    bpos[1] + sp[1],
-                                    draw_z + sp[2] * crouch_z,
-                                    1.0,
-                                ];
+                                // Sync Jackal holographic gauntlet shield dome pos + rot directly to animated `frame shield` (node 26)!
+                                let q_yaw = q_from_axis_z(draw_yaw);
+                                let sp = q_rot(q_yaw, anim_g[26].pos);
+                                (&mut *(&raw mut JACKAL_SHIELD_POSE))[i & 31] = (
+                                    RigidPose {
+                                        rot: q_mul(q_yaw, anim_g[26].rot),
+                                        pos: [
+                                            bpos[0] + sp[0],
+                                            bpos[1] + sp[1],
+                                            draw_z + sp[2] * crouch_z,
+                                        ],
+                                    },
+                                    true,
+                                );
                             }
                             if wants_weapon {
-                                if let Some((hn, m_pose)) = biped_hand_marker(ncnt) {
+                                if let Some((hn, m_pose)) = biped_hand_marker(key_mid, ncnt) {
                                     if hn < ncnt {
                                         hand_local = pose_mul(anim_g[hn], m_pose);
                                         has_hand = (hand_local.pos[0].abs() + hand_local.pos[1].abs() + hand_local.pos[2].abs()) > 0.01;
@@ -5600,7 +6212,7 @@ impl SharedAssets {
                     let (sy_a, cy_a) = psp_math::sin_cos_approx(draw_yaw);
                     let (sp_a, cp_a) = psp_math::sin_cos_approx(bpitch);
                     let aim_dir = [cy_a * cp_a, sy_a * cp_a, sp_a];
-                    let w_scale = if key_mid == 3 { 1.25 } else if key_mid == 14 { 1.18 } else { 1.12 };
+                    let w_scale = if key_mid == 3 || key_mid == 21 { 1.25 } else if key_mid == 14 { 1.18 } else { 1.12 };
                     HELD_WEAPONS[HELD_WEAPON_COUNT] = HeldWeaponDraw {
                         weapon_kind: wkind,
                         fire_anim_ticks: b.fire_anim_ticks,
@@ -5635,8 +6247,20 @@ impl SharedAssets {
             let mut bip_lit_on = false;
             for part in parts {
                 let is_add = part.preset >= SurfacePreset::Additive as u8;
+                // Jackal baked `.mode` gauntlet shield (`characters\jackal\shaders\jackal shield`,
+                // `preset = AlphaBlend`, bone `26` = `frame shield` on both LOD0 and LOD1):
+                // hide completely when the Jackal's shield is broken (`shield <= 0`) or dead, and
+                // render double-sided translucent energy while active!
+                let is_jackal_shield_part = key_mid == 11
+                    && part.preset == SurfacePreset::AlphaBlend as u8
+                    && part.bone_count == 1
+                    && part.bones[0] == 26;
+                if is_jackal_shield_part && !any_jackal_shield {
+                    continue;
+                }
+                let is_energy = is_add || is_jackal_shield_part;
                 let has_normals = (part.flags & PART_FLAG_NORMALS) != 0;
-                let want_lit = has_normals && !is_add;
+                let want_lit = has_normals && !is_energy;
                 if want_lit && !bip_lit_on {
                     set_world_model_material(m.model_id);
                     bip_lit_on = true;
@@ -5645,16 +6269,23 @@ impl SharedAssets {
                     sys::sceGuLightMode(LightMode::SingleColor);
                     bip_lit_on = false;
                 }
-                if is_add {
+                if is_jackal_shield_part {
+                    sys::sceGuEnable(GuState::Blend);
+                    sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::Fix, 0, 0x00FF_FFFF);
+                    sys::sceGuDepthMask(1);
+                    sys::sceGuDisable(GuState::CullFace);
+                } else if is_add {
                     // Authentic Halo CE `schi` additive glowing armor LEDs (`light shield` / `light shield generator`):
                     // true One+One additive blend with Z-write off so dark background pixels are 100% invisible!
                     sys::sceGuEnable(GuState::Blend);
                     sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, 0x00FF_FFFF, 0x00FF_FFFF);
                     sys::sceGuDepthMask(1);
+                    sys::sceGuEnable(GuState::CullFace);
                 } else {
                     sys::sceGuDepthMask(0);
                     sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
                     sys::sceGuDisable(GuState::Blend);
+                    sys::sceGuEnable(GuState::CullFace);
                 }
                 self.bind_texture(bytes, shared_texs, part.texture_index, key_clut, &mut bound_tex, tex_changes);
 
@@ -5676,7 +6307,10 @@ impl SharedAssets {
                             && part.bones[0] == CYBORG_HEAD_NODE as u8;
                         for slot in 0..run_len {
                             let rm = run_meta[slot];
-                            if (is_cyborg_visor_part && rm.helmet > 0) || (is_add && rm.camo_alpha > 0) {
+                            if (is_cyborg_visor_part && rm.helmet > 0)
+                                || (is_jackal_shield_part && !rm.jackal_shield_up)
+                                || (is_add && rm.camo_alpha > 0)
+                            {
                                 continue;
                             }
                             let tint_stock_visor = is_cyborg_visor_part && rm.helmet == 0 && rm.visor_color > 0;
@@ -5715,13 +6349,13 @@ impl SharedAssets {
                             if rm.camo_alpha > 0 {
                                 sys::sceGuDepthMask(0);
                                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
-                                if !is_add {
+                                if !is_energy {
                                     sys::sceGuDisable(GuState::Blend);
                                 }
                             }
                             // Only run legacy 2nd-pass additive dyn_tint on non-hardware-lit models!
                             // Hardware-lit models receive Light 2 & Light 3 natively in 1 pass!
-                            if !want_lit && rm.camo_alpha == 0 && rm.allow_extra_pass && rm.dyn_tint != 0 && rm.shield_fx == 0 && !is_add {
+                            if !want_lit && rm.camo_alpha == 0 && rm.allow_extra_pass && rm.dyn_tint != 0 && rm.shield_fx == 0 && !is_energy {
                                 sys::sceGuEnable(GuState::Blend);
                                 sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::Fix, BlendFactor::Fix, rm.dyn_tint, 0x00FF_FFFF);
                                 sys::sceGuDepthFunc(DepthFunc::Equal);
@@ -5746,6 +6380,9 @@ impl SharedAssets {
                     let vptr = verts.as_ptr() as *const c_void;
                     let pt_tris = (verts.len() / 3) as u32;
                     for slot in 0..run_len {
+                        if is_jackal_shield_part && !run_meta[slot].jackal_shield_up {
+                            continue;
+                        }
                         sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
                         sys::sceGuDrawArray(
                             GuPrimitive::Triangles,
@@ -5765,6 +6402,9 @@ impl SharedAssets {
                     let vptr = verts.as_ptr() as *const c_void;
                     let pt_tris = (verts.len() / 3) as u32;
                     for slot in 0..run_len {
+                        if is_jackal_shield_part && !run_meta[slot].jackal_shield_up {
+                            continue;
+                        }
                         sys::sceGuSetMatrix(MatrixMode::Model, &run_mats[slot]);
                         sys::sceGuDrawArray(
                             GuPrimitive::Triangles,
@@ -5784,6 +6424,7 @@ impl SharedAssets {
                 sys::sceGuDisable(GuState::Lighting);
                 sys::sceGuLightMode(LightMode::SingleColor);
             }
+            sys::sceGuEnable(GuState::CullFace);
             sys::sceGuDepthMask(0);
             sys::sceGuBlendFunc(BlendOp::Add, BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, 0, 0);
             sys::sceGuDisable(GuState::Blend);
@@ -5903,7 +6544,7 @@ impl SharedAssets {
             let mut jackal_sh_cnt = 0usize;
             for &(i, d2, _) in &vis_bips[..vis_bip_cnt] {
                 let b = &world.bipeds[i];
-                if b.model_id == 11 && b.health > 0.0 && b.shield > 0.0 && b.flinch_ticks == 0 && d2 <= 36.0 * 36.0 {
+                if b.model_id == 11 && b.health > 0.0 && b.shield > 0.0 && d2 <= 36.0 * 36.0 {
                     jackal_sh_cnt += 1;
                 }
             }
@@ -5938,7 +6579,7 @@ impl SharedAssets {
                     let mut wi = 0usize;
                     for &(i, d2, _) in &vis_bips[..vis_bip_cnt] {
                         let b = &world.bipeds[i];
-                        if b.model_id != 11 || b.health <= 0.0 || b.shield <= 0.0 || b.flinch_ticks != 0 || d2 > 36.0 * 36.0 {
+                        if b.model_id != 11 || b.health <= 0.0 || b.shield <= 0.0 || d2 > 36.0 * 36.0 {
                             continue;
                         }
                         let frac = (b.shield / b.max_shield.max(1.0)).clamp(0.0, 1.0);
@@ -5959,22 +6600,51 @@ impl SharedAssets {
                             (a_c | 0x0048_78FFu32, a_r | 0x0018_2EFFu32)
                         };
                         let (sy, cy) = psp_math::sin_cos_approx(b.yaw);
-                        let fwd = [cy, sy, 0.0f32];
-                        let left = [-sy, cy, 0.0f32];
-                        let sw_bone = (*(&raw const JACKAL_SHIELD_WORLD))[i & 31];
-                        let (cx, cy_p, cz) = if sw_bone[3] > 0.5 {
-                            // Anchored directly to live animated Jackal `frame shield` (node 26)!
+                        let base_fwd = [cy, sy, 0.0f32];
+                        let base_left = [-sy, cy, 0.0f32];
+                        let (sh_pose, sh_valid) = (*(&raw const JACKAL_SHIELD_POSE))[i & 31];
+                        let (cx, cy_p, cz, fwd, left, up_v) = if sh_valid {
+                            // Anchored directly to live animated Jackal `frame shield` (node 26) pos + forearm tilt!
+                            let b_up = q_rot(sh_pose.rot, [0.0, 0.0, 1.0]);
+                            let b_fwd = q_rot(sh_pose.rot, [1.0, 0.0, 0.0]);
+                            // Blend 45% live forearm pitch/roll with facing normal so the energy dome tilts organically
+                            // during crouch/sprint/stagger while staying oriented toward incoming fire!
+                            let fx = base_fwd[0] * 0.65 + b_fwd[0] * 0.35;
+                            let fy = base_fwd[1] * 0.65 + b_fwd[1] * 0.35;
+                            let fz = b_fwd[2] * 0.45;
+                            let finv = psp_math::rsqrtf_approx((fx * fx + fy * fy + fz * fz).max(1e-4));
+                            let f = [fx * finv, fy * finv, fz * finv];
+                            let ux0 = b_up[0] * 0.45;
+                            let uy0 = b_up[1] * 0.45;
+                            let uz0 = 0.70 + b_up[2] * 0.35;
+                            // Gram-Schmidt orthonormalize `(left, up)` perpendicular to `f`
+                            let lx0 = uz0 * f[1] - uy0 * f[2];
+                            let ly0 = ux0 * f[2] - uz0 * f[0];
+                            let lz0 = uy0 * f[0] - ux0 * f[1];
+                            let linv = psp_math::rsqrtf_approx((lx0 * lx0 + ly0 * ly0 + lz0 * lz0).max(1e-4));
+                            let l = [lx0 * linv, ly0 * linv, lz0 * linv];
+                            let u = [
+                                f[1] * l[2] - f[2] * l[1],
+                                f[2] * l[0] - f[0] * l[2],
+                                f[0] * l[1] - f[1] * l[0],
+                            ];
                             (
-                                sw_bone[0] + fwd[0] * 0.08,
-                                sw_bone[1] + fwd[1] * 0.08,
-                                sw_bone[2] + 0.04,
+                                sh_pose.pos[0] + f[0] * 0.08,
+                                sh_pose.pos[1] + f[1] * 0.08,
+                                sh_pose.pos[2] + 0.04,
+                                f,
+                                l,
+                                u,
                             )
                         } else {
                             let hz = if b.crouching { 0.27f32 } else { 0.36f32 };
                             (
-                                b.pos[0] + fwd[0] * 0.30 + left[0] * 0.13,
-                                b.pos[1] + fwd[1] * 0.30 + left[1] * 0.13,
+                                b.pos[0] + base_fwd[0] * 0.30 + base_left[0] * 0.13,
+                                b.pos[1] + base_fwd[1] * 0.30 + base_left[1] * 0.13,
                                 b.pos[2] + hz,
+                                base_fwd,
+                                base_left,
+                                [0.0f32, 0.0, 1.0],
                             )
                         };
                         let apex = TexShadowVert {
@@ -5983,7 +6653,7 @@ impl SharedAssets {
                             color: core_col,
                             x: cx + fwd[0] * 0.075,
                             y: cy_p + fwd[1] * 0.075,
-                            z: cz,
+                            z: cz + fwd[2] * 0.075,
                         };
                         let rw = 0.25f32;
                         let rh = 0.33f32;
@@ -5997,17 +6667,17 @@ impl SharedAssets {
                                 u: 0.5 + c0 * 0.44,
                                 v: 0.5 + s0 * 0.44,
                                 color: rim_col,
-                                x: cx + left[0] * (c0 * rw),
-                                y: cy_p + left[1] * (c0 * rw),
-                                z: cz + s0 * rh,
+                                x: cx + left[0] * (c0 * rw) + up_v[0] * (s0 * rh),
+                                y: cy_p + left[1] * (c0 * rw) + up_v[1] * (s0 * rh),
+                                z: cz + left[2] * (c0 * rw) + up_v[2] * (s0 * rh),
                             };
                             let v2 = TexShadowVert {
                                 u: 0.5 + c1 * 0.44,
                                 v: 0.5 + s1 * 0.44,
                                 color: rim_col,
-                                x: cx + left[0] * (c1 * rw),
-                                y: cy_p + left[1] * (c1 * rw),
-                                z: cz + s1 * rh,
+                                x: cx + left[0] * (c1 * rw) + up_v[0] * (s1 * rh),
+                                y: cy_p + left[1] * (c1 * rw) + up_v[1] * (s1 * rh),
+                                z: cz + left[2] * (c1 * rw) + up_v[2] * (s1 * rh),
                             };
                             verts.add(wi).write(apex);
                             verts.add(wi + 1).write(v1);
@@ -6067,6 +6737,13 @@ impl SharedAssets {
                 sys::sceGumLoadIdentity();
                 let spos = ScePspFVector3 { x: b.pos[0], y: b.pos[1], z: b.pos[2] };
                 sys::sceGumTranslate(&spos);
+                if b.model_id == 23 {
+                    let s = ScePspFVector3 { x: 0.40, y: 0.40, z: 1.0 };
+                    sys::sceGumScale(&s);
+                } else if b.model_id == 22 {
+                    let s = ScePspFVector3 { x: 1.25, y: 1.25, z: 1.0 };
+                    sys::sceGumScale(&s);
+                }
                 sys::sceGumDrawArray(
                     GuPrimitive::Triangles,
                     VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF | VertexType::TRANSFORM_3D,
@@ -6840,10 +7517,12 @@ impl SharedAssets {
                     let vx = (-u0[0] * sa + v0[0] * ca) * r;
                     let vy = (-u0[1] * sa + v0[1] * ca) * r;
                     let vz = (-u0[2] * sa + v0[2] * ca) * r;
+                    // Authentic Halo CE semi-transparent wet blood decals (ground/floor textures show through!)
                     let base_col = match d.kind {
-                        halo_sim::DECAL_BLOOD_ALIEN => 0xF4F0_4896u32, // Vivid glowing Covenant blue-violet blood!
-                        halo_sim::DECAL_SCORCH => 0xDC14_1312u32,      // Soft charred soot grenade/rocket crater!
-                        _ => 0xF414_16B4u32,                           // Rich crimson Human/Spartan blood splatter!
+                        halo_sim::DECAL_BLOOD_ALIEN => 0x96CC_3E7Cu32, // Translucent Covenant blue-violet blood stain
+                        halo_sim::DECAL_BLOOD_FLOOD => 0x8A28_5E54u32, // Translucent muted olive-ochre-brown Flood ichor stain
+                        halo_sim::DECAL_SCORCH => 0xB414_1312u32,      // Soft translucent charred blast crater
+                        _ => 0x9212_158Cu32,                           // Translucent wet dark crimson Human/Spartan blood stain
                     };
                     let rem = life - age;
                     let fade = if rem < halo_sim::BLOOD_DECAL_FADE_TICKS {
@@ -8160,6 +8839,7 @@ pub unsafe fn draw_fp_ball_viewmodel(tick: u32, melee_cd: u8) -> u32 {
 /// Render translucent glowing cyan Forerunner containment barrier walls across ALL FOUR
 /// walkable perimeter openings of the standalone `ff_halo` Firefight arena (South pass, West exit,
 /// North valley, and East canyon gap). Restores all GU blend/cull/depth states for PSP-3000.
+#[allow(dead_code)]
 pub unsafe fn draw_firefight_barriers_3d(world: &World) -> u32 {
     use halo_sim::firefight::{FF_A30_X_MAX, FF_A30_X_MIN, FF_A30_Y_MAX, FF_A30_Y_MIN};
 

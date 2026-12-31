@@ -28,8 +28,8 @@ pub const MAX_PACKET: usize = HEADER + 208;
 
 /// Tagged profile length (`PlayerProfile::to_wire_tagged`): 18 legacy bytes + 4-byte service tag.
 const PROF: usize = PROFILE_WIRE_TAGGED_SIZE;
-/// `Hello` payload: 33 manifest bytes (sim + 7 map digests + caps) + tagged profile.
-const HELLO_LEN: usize = 33 + PROF;
+/// `Hello` payload: 41 manifest bytes (sim + 9 map digests + caps) + tagged profile.
+const HELLO_LEN: usize = 41 + PROF;
 /// `HelloLocked` payload: `Hello` + 8-byte password token.
 const HELLO_LOCKED_LEN: usize = HELLO_LEN + 8;
 /// `State` payload: rules(5) + ready(1) + two tagged profiles.
@@ -161,6 +161,7 @@ fn write_rules(r: Rules) -> Result<[u8; 5], Error> {
         MpMode::CrazyKing => 4u8,
         MpMode::Oddball => 5u8,
         MpMode::TeamOddball => 6u8,
+        MpMode::Firefight => 7u8,
     };
     let mode_byte = mode_id | ((r.variant as u8) << 4) | ((r.friendly_fire as u8) << 7);
     Ok([r.map as u8, mode_byte, r.score_limit as u8, count, difficulty])
@@ -175,6 +176,7 @@ fn read_rules(bytes: &[u8]) -> Result<Rules, Error> {
         4 => MpMode::CrazyKing,
         5 => MpMode::Oddball,
         6 => MpMode::TeamOddball,
+        7 => MpMode::Firefight,
         _ => return Err(Error::Rules),
     };
     let variant = MpVariant::from_u8((bytes[1] >> 4) & 0x07).ok_or(Error::Rules)?;
@@ -223,8 +225,10 @@ impl Packet {
                 data[20..24].copy_from_slice(&m.maps[Map::Wizard].to_le_bytes());
                 data[24..28].copy_from_slice(&m.maps[Map::Damnation].to_le_bytes());
                 data[28..32].copy_from_slice(&m.maps[Map::Sidewinder].to_le_bytes());
-                data[32] = m.capabilities.team_slayer as u8 | ((m.capabilities.bots as u8) << 1);
-                data[33..HELLO_LEN].copy_from_slice(&m.profile.to_wire_tagged());
+                data[32..36].copy_from_slice(&m.maps[Map::FirefightHalo].to_le_bytes());
+                data[36..40].copy_from_slice(&m.maps[Map::FirefightSpark].to_le_bytes());
+                data[40] = m.capabilities.team_slayer as u8 | ((m.capabilities.bots as u8) << 1);
+                data[41..HELLO_LEN].copy_from_slice(&m.profile.to_wire_tagged());
                 if let Message::HelloLocked { token, .. } = self.message {
                     data[HELLO_LEN..HELLO_LOCKED_LEN].copy_from_slice(&token.to_le_bytes());
                     (1, HELLO_LOCKED_LEN as u16)
@@ -378,12 +382,14 @@ impl Packet {
         let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i+1], bytes[i+2], bytes[i+3]]);
         let message = match (bytes[5], data.len()) {
             (1, HELLO_LEN | HELLO_LOCKED_LEN) => {
-                if data[32] & !3 != 0 { return Err(Error::Fields); }
-                let profile = PlayerProfile::from_wire_tagged(&data[33..HELLO_LEN]).ok_or(Error::Fields)?;
+                if data[40] & !3 != 0 { return Err(Error::Fields); }
+                let profile = PlayerProfile::from_wire_tagged(&data[41..HELLO_LEN]).ok_or(Error::Fields)?;
                 let manifest = Manifest {
                     simulation: word(24),
-                    maps: Maps::new(word(28), word(32), word(36), word(40), word(44), word(48), word(52)),
-                    capabilities: Capabilities { team_slayer: data[32] & 1 != 0, bots: data[32] & 2 != 0 },
+                    maps: Maps::new(
+                        word(28), word(32), word(36), word(40), word(44), word(48), word(52), word(56), word(60),
+                    ),
+                    capabilities: Capabilities { team_slayer: data[40] & 1 != 0, bots: data[40] & 2 != 0 },
                     profile,
                 };
                 if data.len() == HELLO_LOCKED_LEN {

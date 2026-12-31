@@ -237,6 +237,13 @@ def cook_maps(cook_bin: Path, maps_files: dict[str, Path], out_dir: Path, mode: 
         ff_out.mkdir(parents=True, exist_ok=True)
         run_cmd([str(cook_bin), str(maps_files["a30"]), "--firefight-halo", "--out", str(ff_out)])
 
+    # 4c. Standalone sliced Flood Firefight arena (packs/ff_spark/) whenever c10.map is present
+    if "c10" in maps_files:
+        print_header("Converting Flood Firefight arena: ff_spark")
+        ff_out = packs_dir / "ff_spark"
+        ff_out.mkdir(parents=True, exist_ok=True)
+        run_cmd([str(cook_bin), str(maps_files["c10"]), "--firefight-spark", "--out", str(ff_out)])
+
     # 5. Optional Campaign maps
     if mode == "all":
         for name, extra_bsps in CAMPAIGN_MAPS:
@@ -643,6 +650,17 @@ def main() -> int:
             continue
         print(f"  [OK] {found.name}")
         maps_files[name] = found
+
+    # Optional Flood Firefight source maps (`c10.map` + sibling `c20.map` for Flood Carrier)
+    for opt_name in ("c10", "c20"):
+        if opt_name in maps_files:
+            continue
+        found = find_map_file(maps_dir, opt_name)
+        if found is not None:
+            ok, _ = check_map_header(found)
+            if ok:
+                print(f"  [OK] {found.name} (optional Flood Firefight)")
+                maps_files[opt_name] = found
 
     if problems:
         print("\nSome required map files are missing or not compatible:")

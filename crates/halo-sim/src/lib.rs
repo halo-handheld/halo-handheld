@@ -86,6 +86,7 @@ pub const DECAL_BLOOD_RED: u8 = 1;
 pub const DECAL_BLOOD_ALIEN: u8 = 2;
 pub const DECAL_SCORCH: u8 = 3;
 pub const DECAL_PLASMA_BURN: u8 = 4;
+pub const DECAL_BLOOD_FLOOD: u8 = 5;
 
 // Halo CE biped dimensions in Halo world units (1 wu = 3.048 m)
 pub const PLAYER_RADIUS: f32 = 0.24;
@@ -212,7 +213,7 @@ pub const WEAPON_AR: WeaponSpec = WeaponSpec {
     mag_size: 60,
     fire_cooldown_ticks: 2, // 15 rounds/sec at 30 Hz
     reload_ticks: 87,
-    damage: 9.5,
+    damage: 10.0,           // Exact retail `bloodgulch.map` `assault rifle\bullet.jpt!` = 10.0 (1.0x shield / 1.0x armor)
     range_wu: 22.0,            // Close-to-mid CQC rifle cutoff (~67 m; cannot snipe across canyons!)
     autoaim_range_wu: 15.0,    // RRR = 7.5 wu (~23 m close-quarters), fades to 0 by 15.0 wu
     tag_aim_assist_rad: 0.044, // ~2.5 deg
@@ -262,7 +263,7 @@ pub const WEAPON_PLASMA_RIFLE: WeaponSpec = WeaponSpec {
     mag_size: 100,
     fire_cooldown_ticks: 4,
     reload_ticks: 58,
-    damage: 9.5,
+    damage: 13.0, // Exact retail `bloodgulch.map` `plasma rifle\bolt.jpt!` = 12..14 (2.0x shield = 26.0, 0.5x armor + 0.15s stun!)
     range_wu: 50.0,
     autoaim_range_wu: 25.0,
     tag_aim_assist_rad: 0.044, // ~2.5 deg (0.5 * 5.0 deg retail)
@@ -286,7 +287,7 @@ pub const WEAPON_PLASMA_PISTOL: WeaponSpec = WeaponSpec {
     mag_size: 100,
     fire_cooldown_ticks: 6,
     reload_ticks: 34,
-    damage: 9.0,
+    damage: 18.0, // Exact retail `bloodgulch.map` `plasma pistol\bolt.jpt!` = 16..20 (0.6x shield/armor = 10.8 + 0.15s stun!)
     range_wu: 50.0,
     autoaim_range_wu: 20.0,
     tag_aim_assist_rad: 0.044, // ~2.5 deg (0.5 * 5.0 deg retail)
@@ -310,7 +311,7 @@ pub const WEAPON_SNIPER: WeaponSpec = WeaponSpec {
     mag_size: 4,
     fire_cooldown_ticks: 16, // ~0.53s semi-auto cadence at 30 Hz
     reload_ticks: 72,
-    damage: 75.0,            // 1-shot strips full Spartan shield; true precision headshot = instant kill!
+    damage: 101.0,           // Exact retail `bloodgulch.map` `sniper bullet.jpt!` = 101.0 (strips 75 shield + 26 HP bleed; headshot = instant kill!)
     range_wu: 220.0,         // Cross-canyon Blood Gulch hitscan reach
     autoaim_range_wu: 35.0,
     tag_aim_assist_rad: 0.010,
@@ -547,8 +548,10 @@ pub struct Biped {
     /// Sub-unit battery fraction for Plasma Pistol uncharged shots (0..5 -> 1 battery per 5 shots = 500 shots).
     pub plasma_pistol_frac: u8,
     pub recent_damage_ticks: u16,
-    /// Named scripted vehicle (e.g. `lz_cship`) this AI biped is currently riding inside (`-1` if on foot).
+    /// Named scripted vehicle (e.g. `lz_cship`) or Firefight Spirit bay (`0x7000..=0x7005`) this AI biped is currently riding inside (`-1` if on foot).
     pub riding_obj_name_idx: i16,
+    /// Brief fall-damage grace timer (ticks) after leaping out of a hovering Covenant Spirit troop bay.
+    pub dropship_safe_fall_ticks: u8,
     /// Plasma grenade inventory (`0..=4`) and active grenade type (`0 = Frag`, `1 = Plasma`).
     pub plasma_grenades: u8,
     pub selected_grenade: u8,
@@ -586,6 +589,12 @@ pub struct Biped {
     pub death_bounced: bool,
     /// OpenCE `player->teleporter_index`: `0` = unlocked, `1..=4` = locked on `teleporters[val - 1]` until stepping > 1.35 wu away.
     pub teleporter_lock: u8,
+    /// Retail Halo CE Plasma Rifle / Plasma Pistol hit stun timer (`body_stun_ticks`, ~5 ticks = 0.16s).
+    /// Slows movement speed to 62% while under sustained plasma fire (`units.c:5586` & `bipeds.c` `movement_penalty`).
+    pub stun_ticks: u8,
+    /// True once the player has tucked their legs upward (`+0.22 wu`) during the current jump (authentic Halo CE crouch-jump,
+    /// cleared on ground touchdown so mid-air crouch spamming can never double-jump!).
+    pub air_crouch_tucked: bool,
 }
 
 impl Biped {
@@ -662,6 +671,7 @@ impl Biped {
         plasma_pistol_frac: 0,
         recent_damage_ticks: 0,
         riding_obj_name_idx: -1,
+        dropship_safe_fall_ticks: 0,
         plasma_grenades: 0,
         selected_grenade: 0,
         grenade_cd: 0,
@@ -686,6 +696,8 @@ impl Biped {
         death_flying: false,
         death_bounced: false,
         teleporter_lock: 0,
+        stun_ticks: 0,
+        air_crouch_tucked: false,
     };
 
     fn human(spawn_pos: [f32; 3], spawn_facing: f32) -> Self {
@@ -714,6 +726,7 @@ impl Biped {
         (old, self.weapons[self.active_weapon as usize].kind)
     }
 
+    #[inline(never)]
     fn apply_look(&mut self, cv: ControlValues, invert_pitch: bool) -> (f32, f32) {
         self.wake();
 
@@ -722,10 +735,21 @@ impl Biped {
         let dpitch = cv.look_pitch * look_scale * 0.85 * if invert_pitch { -1.0 } else { 1.0 };
         self.yaw += dyaw;
         self.pitch = (self.pitch + dpitch).clamp(-1.38, 1.38);
+        // Authentic Halo CE mid-air crouch-jump (`bipeds.c:668`): crouching while airborne tucks
+        // feet upward by `PLAYER_HEIGHT_STAND - PLAYER_HEIGHT_CROUCH` (0.22 wu) ONCE per jump so
+        // players can clear classic Halo CE crouch-jump ledges cleanly without double-jump exploits!
+        let was_crouching = self.crouching;
         self.crouching = cv.crouch;
+        if self.on_ground {
+            self.air_crouch_tucked = false;
+        } else if cv.crouch && !was_crouching && !self.air_crouch_tucked {
+            self.pos[2] += PLAYER_HEIGHT_STAND - PLAYER_HEIGHT_CROUCH;
+            self.air_crouch_tucked = true;
+        }
         (dyaw, dpitch)
     }
 
+    #[inline(never)]
     fn apply_movement(
         &mut self,
         cv: ControlValues,
@@ -737,7 +761,11 @@ impl Biped {
         let (sy, cy) = sim_sin_cos(self.yaw);
         let fwd = [cy, sy];
         let right = [sy, -cy];
-        let max_speed = if self.crouching { gameplay.crouch_speed } else { gameplay.run_forward };
+        let mut max_speed = if self.crouching { gameplay.crouch_speed } else { gameplay.run_forward };
+        if self.stun_ticks > 0 {
+            // Retail Halo CE Plasma Rifle / Plasma Pistol stun (`units.c:5586`, `movement_penalty`)
+            max_speed *= 0.62;
+        }
 
         let mf = if walk_allowed { cv.move_forward } else { 0.0 };
         let mr = if walk_allowed { cv.move_right } else { 0.0 };
@@ -749,7 +777,8 @@ impl Biped {
             wish_y /= wish_len;
         }
 
-        let accel = if self.on_ground { 0.35 } else { 0.08 };
+        // Crisp Halo CE ground strafe response (`0.42` ground / `0.09` air) for snappy Pistol duels
+        let accel = if self.on_ground { 0.42 } else { 0.09 };
         let target_vx = wish_x * max_speed;
         let target_vy = wish_y * max_speed;
         self.vel[0] += (target_vx - self.vel[0]) * accel;
@@ -818,13 +847,21 @@ impl Biped {
         !self.is_player && matches!(self.model_id, 3 | 4 | 11 | 15)
     }
 
+    /// True for Halo CE Flood forms (Combat Human/Elite, Carrier, Infection) who burst toxic green-yellow ichor/spores.
+    #[inline]
+    pub fn has_flood_blood(&self) -> bool {
+        !self.is_player && matches!(self.model_id, 20 | 21 | 22 | 23)
+    }
+
     /// Solid horizontal collision cylinder radius (world units, matching Halo CE `bipd` tags).
     #[inline]
     pub fn collision_radius(&self) -> f32 {
         match self.model_id {
             4 => 0.21,  // Grunt
             15 => 0.36, // Hunter
-            _ => PLAYER_RADIUS, // 0.24 wu: Spartan, Elite, Marine, Jackal, Crewman, Captain, Johnson
+            22 => 0.30, // Flood Carrier
+            23 => 0.14, // Flood Infection Form
+            _ => PLAYER_RADIUS, // 0.24 wu: Spartan, Elite, Marine, Jackal, Flood Combat, etc.
         }
     }
 
@@ -835,19 +872,21 @@ impl Biped {
             match self.model_id {
                 4 => 0.38,
                 15 => 0.80,
+                23 => 0.22,
                 _ => PLAYER_HEIGHT_CROUCH,
             }
         } else {
             match self.model_id {
                 4 => 0.48,  // Grunt
                 15 => 0.96, // Hunter
+                23 => 0.24, // Flood Infection Form
                 _ => PLAYER_HEIGHT_STAND,
             }
         }
     }
 
     /// Per-species hitscan capsule `(z_low, z_high, radius, head_z, aim_chest_z, aim_head_z)`
-    /// matching Halo CE `bipd` proportions so short Grunts and tall Hunters register shots & headshots accurately!
+    /// matching Halo CE `bipd` proportions so short Grunts, Flood Infection Forms, and tall Hunters register shots & headshots accurately!
     #[inline]
     pub fn hit_capsule(&self) -> (f32, f32, f32, f32, f32, f32) {
         self.hit_capsule_at(self.crouching)
@@ -858,13 +897,18 @@ impl Biped {
             match self.model_id {
                 4 => (0.12, 0.36, 0.30, 0.26, 0.22, 0.31),  // Crouched Grunt
                 15 => (0.22, 0.72, 0.42, 0.60, 0.44, 0.66), // Crouched Hunter
+                22 => (0.14, 0.64, 0.40, 0.50, 0.38, 0.54), // Flood Carrier
+                23 => (0.00, 0.32, 0.28, 0.26, 0.14, 0.22), // Flood Infection Form
                 _ => (0.15, 0.40, 0.33, 0.31, 0.26, 0.36),  // Crouched Spartan/Elite/Marine/Jackal
             }
         } else {
             match self.model_id {
-                4 => (0.14, 0.46, 0.30, 0.33, 0.26, 0.40),  // Standing Grunt (head ~0.33..0.48!)
-                15 => (0.24, 0.88, 0.42, 0.72, 0.52, 0.78), // Standing Hunter
-                _ => (0.18, 0.64, 0.34, 0.49, 0.42, 0.57),  // Standing Spartan/Elite/Marine/Jackal
+                4 => (0.14, 0.46, 0.30, 0.33, 0.26, 0.40),       // Standing Grunt (head ~0.33..0.48!)
+                15 => (0.24, 0.88, 0.42, 0.72, 0.52, 0.78),      // Standing Hunter
+                20 | 21 => (0.16, 0.66, 0.36, 0.49, 0.42, 0.57), // Standing Flood Combat Human / Elite
+                22 => (0.14, 0.68, 0.40, 0.52, 0.40, 0.56),      // Standing Flood Carrier
+                23 => (0.00, 0.32, 0.28, 0.26, 0.14, 0.22),      // Flood Infection Form (generous CQB pop hitbox!)
+                _ => (0.18, 0.64, 0.34, 0.49, 0.42, 0.57),       // Standing Spartan/Elite/Marine/Jackal
             }
         }
     }
@@ -879,7 +923,13 @@ impl Biped {
     }
 
     pub fn eye_pos(&self) -> [f32; 3] {
-        let h = if self.crouching { PLAYER_EYE_CROUCH } else { PLAYER_EYE_STAND };
+        let h = if self.model_id == 23 {
+            0.18
+        } else if self.crouching {
+            PLAYER_EYE_CROUCH
+        } else {
+            PLAYER_EYE_STAND
+        };
         [self.pos[0], self.pos[1], self.pos[2] + h]
     }
 
@@ -1688,14 +1738,20 @@ impl World {
     }
 
     pub fn spawn_biped(&mut self, pos: [f32; 3], facing: f32) -> Result<usize, PoolFull> {
-        for (i, b) in self.bipeds.iter_mut().enumerate() {
-            if !b.active {
+        let (start, end) = if self.firefight.coop_online {
+            let s = halo_net::play::firefight::FF_MAX_PLAYERS;
+            (s, (s + halo_net::play::firefight::FF_MAX_WIRE_ENEMIES).min(MAX_BIPEDS))
+        } else {
+            (0, MAX_BIPEDS)
+        };
+        for i in start..end {
+            if !self.bipeds[i].active {
                 let mut nb = Biped::EMPTY;
                 nb.active = true;
                 nb.sleeping = false;
                 nb.pos = pos;
                 nb.yaw = facing;
-                *b = nb;
+                self.bipeds[i] = nb;
                 return Ok(i);
             }
         }
@@ -1807,6 +1863,50 @@ impl World {
                 d.active = false;
             }
         }
+    }
+
+    /// Spawn authentic Halo CE blood/ichor particles + ground stains for biped `biped_idx`
+    /// (red for Humans/Spartans, blue-purple for Covenant, toxic olive-green for Flood!).
+    pub fn spawn_blood_splatter_for(&mut self, biped_idx: usize, hit_pos: [f32; 3], lethal: bool, col: CollisionWorld<'_>) {
+        if biped_idx < MAX_BIPEDS && self.bipeds[biped_idx].has_flood_blood() {
+            let p_cnt = if lethal { 8 } else { 4 };
+            for k in 0..p_cnt {
+                let a = (k as f32) * (core::f32::consts::TAU / p_cnt as f32) + self.next_rand_f32() * 0.5;
+                let (sa, ca) = sim_sin_cos(a);
+                let spd = if lethal { 1.65 } else { 1.05 };
+                // Authentic Halo CE Flood ichor droplets: translucent murky olive-ochre-brown (never neon lime!)
+                let p_col = if (k & 1) == 0 { 0xB828_5E52u32 } else { 0xA030_6C64u32 };
+                self.spawn_particle(
+                    hit_pos,
+                    [ca * spd, sa * spd, if lethal { 1.30 } else { 0.65 }],
+                    p_col,
+                    if lethal { 0.095 } else { 0.060 },
+                    if lethal { 15 } else { 10 },
+                );
+            }
+            let probe = [hit_pos[0], hit_pos[1], hit_pos[2] + 0.35];
+            let (base_p, base_n) = if let Some(fh) = self.raycast_all(probe, [0.0, 0.0, -1.0], 3.0, col) {
+                (fh.point, fh.normal)
+            } else {
+                ([hit_pos[0], hit_pos[1], hit_pos[2] - 0.35], [0.0, 0.0, 1.0])
+            };
+            let stains = if lethal { 3 } else { 1 };
+            for s in 0..stains {
+                let off_r = if s == 0 { 0.0 } else { 0.20 + self.next_rand_f32() * 0.34 };
+                let ang = self.next_rand_f32() * core::f32::consts::TAU;
+                let (sa, ca) = sim_sin_cos(ang);
+                let sp = [base_p[0] + ca * off_r, base_p[1] + sa * off_r, base_p[2]];
+                let rad = if lethal {
+                    if s == 0 { 0.54 } else { 0.28 + self.next_rand_f32() * 0.22 }
+                } else {
+                    0.22 + self.next_rand_f32() * 0.14
+                };
+                self.add_blood_or_scorch_decal(sp, base_n, DECAL_BLOOD_FLOOD, rad);
+            }
+            return;
+        }
+        let is_alien = biped_idx < MAX_BIPEDS && self.bipeds[biped_idx].has_alien_blood();
+        self.spawn_blood_splatter(hit_pos, is_alien, lethal, col);
     }
 
     /// Spawn authentic Halo CE blood mist particles + ground blood stain decals
@@ -2011,6 +2111,7 @@ impl World {
             pack_format::campaign::MpMode::Oddball => pack_format::SoundId::AnnOddball,
             pack_format::campaign::MpMode::TeamOddball => pack_format::SoundId::AnnTeamOddball,
             pack_format::campaign::MpMode::SlayerFfa => pack_format::SoundId::AnnSlayer,
+            pack_format::campaign::MpMode::Firefight => pack_format::SoundId::TeleporterActivate,
         };
         self.queue_announcer(start_voice);
     }
@@ -2032,6 +2133,7 @@ impl World {
             pack_format::campaign::MpMode::Oddball => pack_format::SoundId::AnnOddball,
             pack_format::campaign::MpMode::TeamOddball => pack_format::SoundId::AnnTeamOddball,
             pack_format::campaign::MpMode::SlayerFfa => pack_format::SoundId::AnnSlayer,
+            pack_format::campaign::MpMode::Firefight => pack_format::SoundId::TeleporterActivate,
         };
         self.queue_announcer(start_voice);
     }
@@ -2126,6 +2228,9 @@ impl World {
         if attacker_idx == victim_idx || attacker_idx >= MAX_BIPEDS || victim_idx >= MAX_BIPEDS {
             return false;
         }
+        if self.firefight.active || self.mp_config.mode.is_firefight() {
+            return self.bipeds[attacker_idx].team == self.bipeds[victim_idx].team;
+        }
         if !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) {
             return false;
         }
@@ -2143,6 +2248,121 @@ impl World {
             && (self.is_warmup || (self.mp_config.mode.is_team() && self.mp_config.friendly_fire))
     }
 
+    /// Authentic Halo CE corpse mutilation ("double-tap" counterplay): shooting, shotgunning,
+    /// meleeing, or exploding a downed Flood Combat Form that is feigning death (`flood_feign_ticks > 0`)
+    /// shreds its biomass permanently, cancels its resurrection, bursts ichor, and credits the kill!
+    pub fn mutilate_feigning_flood_corpse(
+        &mut self,
+        killer_idx: usize,
+        corpse_idx: usize,
+        hit_pos: [f32; 3],
+        col: CollisionWorld<'_>,
+    ) -> bool {
+        if corpse_idx >= MAX_BIPEDS
+            || !self.bipeds[corpse_idx].active
+            || self.bipeds[corpse_idx].health > 0.0
+            || self.ai[corpse_idx].flood_feign_ticks == 0
+        {
+            return false;
+        }
+        self.ai[corpse_idx].flood_feign_ticks = 0;
+        self.ai[corpse_idx].flood_perma_kill = true;
+        self.bipeds[corpse_idx].death_ticks = self.bipeds[corpse_idx].death_ticks.max(150);
+        for k in 0..8usize {
+            let ang = (k as f32) * (core::f32::consts::TAU / 8.0);
+            let (sa, ca) = sim_sin_cos(ang);
+            let col_abgr = if (k & 1) == 0 { 0xB82A_6054u32 } else { 0xA034_6E66u32 };
+            self.spawn_particle(
+                [hit_pos[0], hit_pos[1], hit_pos[2] + 0.16],
+                [ca * 1.9, sa * 1.9, 1.35],
+                col_abgr,
+                0.085,
+                14,
+            );
+        }
+        self.audio_queue.push_3d(pack_format::SoundId::FloodCombatDeath, hit_pos, 0.92);
+        self.record_kill_and_blood(killer_idx, corpse_idx, col);
+        true
+    }
+
+    /// Authentic Halo CE weapon-arm dismemberment: heavy non-lethal flesh damage below `38%` HP
+    /// blows off a Flood Combat Form's weapon arm, drops its gun onto the ground for scavenging,
+    /// and forces it into a relentless pure melee rush!
+    fn try_disarm_flood_combat(
+        &mut self,
+        target_idx: usize,
+        hit_pos: [f32; 3],
+        dmg: f32,
+        col: CollisionWorld<'_>,
+    ) {
+        if target_idx >= MAX_BIPEDS
+            || !self.bipeds[target_idx].active
+            || self.bipeds[target_idx].health <= 0.0
+            || self.bipeds[target_idx].shield > 0.0
+            || dmg < 10.0
+        {
+            return;
+        }
+        let ak = self.ai[target_idx].actor_kind;
+        let wk = self.ai[target_idx].weapon_kind;
+        if !ai::is_flood_combat_actor(ak) || wk > 7 || self.ai[target_idx].flood_disarmed {
+            return;
+        }
+        if self.bipeds[target_idx].health <= self.bipeds[target_idx].max_health * 0.38 {
+            self.ai[target_idx].flood_disarmed = true;
+            self.ai[target_idx].weapon_kind = 255;
+            self.ai[target_idx].burst_rem = 0;
+            self.bipeds[target_idx].flinch_ticks = self.bipeds[target_idx].flinch_ticks.max(14);
+            let drop_pos = self.bipeds[target_idx].pos;
+            if !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) {
+                self.spawn_enemy_weapon_drop(drop_pos, ak, wk);
+            }
+            self.spawn_blood_splatter_for(target_idx, hit_pos, false, col);
+            for k in 0..6usize {
+                let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
+                let (sa, ca) = sim_sin_cos(ang);
+                self.spawn_particle(
+                    hit_pos,
+                    [ca * 1.7, sa * 1.7, 1.25],
+                    0xB82A_6054u32,
+                    0.075,
+                    12,
+                );
+            }
+            self.audio_queue.push_3d(pack_format::SoundId::FloodCombatPain, hit_pos, 0.96);
+        }
+    }
+
+    /// Raycast for a prone feigning-death Flood Combat corpse along `(eye, dir)` up to `max_t`.
+    fn raycast_feigning_flood_corpse(
+        &self,
+        pi: usize,
+        eye: [f32; 3],
+        dir: [f32; 3],
+        max_t: f32,
+    ) -> Option<(usize, f32, [f32; 3])> {
+        let mut best: Option<(usize, f32, [f32; 3])> = None;
+        for (ti, tb) in self.bipeds.iter().enumerate() {
+            if ti == pi || !tb.active || tb.health > 0.0 || self.ai[ti].flood_feign_ticks == 0 {
+                continue;
+            }
+            let c = [tb.pos[0], tb.pos[1], tb.pos[2] + 0.24];
+            let oc = [c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]];
+            let proj = oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2];
+            if proj <= 0.1 || proj >= max_t {
+                continue;
+            }
+            let px = eye[0] + dir[0] * proj;
+            let py = eye[1] + dir[1] * proj;
+            let pz = eye[2] + dir[2] * proj;
+            let d2 = (px - c[0]) * (px - c[0]) + (py - c[1]) * (py - c[1]) + (pz - c[2]) * (pz - c[2]);
+            if d2 <= 0.62 * 0.62 && best.map_or(true, |(_, bt, _)| proj < bt) {
+                best = Some((ti, proj, [px, py, pz]));
+            }
+        }
+        best
+    }
+
     /// Record a lethal kill for scoreboard, MP team scores, enemy_kills_count, ground blood pool,
     /// AND authentic OpenCE campaign squad reactions (Hunter bond-brother rage, Elite-death Grunt panic, squad alert)!
     pub fn record_kill_and_blood(&mut self, killer_idx: usize, victim_idx: usize, col: CollisionWorld<'_>) {
@@ -2150,8 +2370,69 @@ impl World {
             return;
         }
         let vpos = self.bipeds[victim_idx].pos;
-        let is_alien = self.bipeds[victim_idx].has_alien_blood();
-        self.spawn_blood_splatter([vpos[0], vpos[1], vpos[2] + 0.40], is_alien, true, col);
+        let victim_ak = self.ai[victim_idx].actor_kind;
+        let z_off = if victim_ak == ai::ACTOR_FLOOD_INFECTION { 0.18 } else { 0.40 };
+        self.spawn_blood_splatter_for(victim_idx, [vpos[0], vpos[1], vpos[2] + z_off], true, col);
+        if victim_ak == ai::ACTOR_FLOOD_INFECTION {
+            // Popped Flood Infection Form: toxic green spore burst + fast husk cleanup + retail `c10.map`
+            // `death_damage` (`rad=0.50..0.75..0.85 wu`, `dmg=1.0`) chain-popping adjacent Infection Forms!
+            self.bipeds[victim_idx].death_ticks = self.bipeds[victim_idx].death_ticks.max(228);
+            for k in 0..6usize {
+                let ang = (k as f32) * (core::f32::consts::TAU / 6.0);
+                let (sa, ca) = sim_sin_cos(ang);
+                self.spawn_particle(
+                    [vpos[0], vpos[1], vpos[2] + 0.18],
+                    [ca * 1.8, sa * 1.8, 1.35],
+                    0xFF48_F860,
+                    0.075,
+                    12,
+                );
+            }
+            const CHAIN_POP_R2: f32 = 0.85 * 0.85;
+            for oi in 0..MAX_BIPEDS {
+                if oi == victim_idx || !self.bipeds[oi].active || self.bipeds[oi].health <= 0.0 {
+                    continue;
+                }
+                if self.ai[oi].actor_kind == ai::ACTOR_FLOOD_INFECTION {
+                    let op = self.bipeds[oi].pos;
+                    let (dx, dy, dz) = (op[0] - vpos[0], op[1] - vpos[1], op[2] - vpos[2]);
+                    if dx * dx + dy * dy + dz * dz <= CHAIN_POP_R2 {
+                        self.bipeds[oi].health = 0.0;
+                        self.audio_queue.push_3d(pack_format::SoundId::FloodInfectionPop, op, 0.78);
+                        self.record_kill_and_blood(killer_idx, oi, col);
+                    }
+                }
+            }
+        } else if victim_ak == ai::ACTOR_FLOOD_CARRIER && !self.ai[victim_idx].carrier_detonated {
+            // Authentic Halo CE Flood Carrier Form lethal belly-flop swell windup (`ANIM_CLIP_MELEE_RIFLE = 38`
+            // + `FloodCarrierSwell`), ticked to detonation inside `integrate_world` (shorter on explosive/Shotgun hits)!
+            if self.ai[victim_idx].carrier_swell_ticks == 0 {
+                self.ai[victim_idx].carrier_swell_ticks = if self.ai[victim_idx].flood_perma_kill { 6 } else { 14 };
+                self.bipeds[victim_idx].melee_cooldown = 20;
+                self.bipeds[victim_idx].anim_clip = pack_format::ANIM_CLIP_MELEE_RIFLE;
+                self.bipeds[victim_idx].anim_phase = 0.0;
+                self.audio_queue.push_3d(pack_format::SoundId::FloodCarrierSwell, vpos, 1.0);
+            }
+        } else if ai::is_flood_combat_actor(victim_ak)
+            && !self.ai[victim_idx].flood_resurrected
+            && !self.ai[victim_idx].flood_perma_kill
+            && (self.next_rand_u32() % 100)
+                < if self.firefight.is_flood_firefight()
+                    && self.firefight.has_skull(firefight::FF_SKULL_TOUGH_LUCK)
+                {
+                    75
+                } else {
+                    55
+                }
+        {
+            // Authentic Halo CE Flood Combat Form feign-death -> resurrection (`ChupathingyCE/source/units/units.c:5603, 4147`)!
+            // Body-shot knockdowns (non-Shotgun/Melee/Explosive) can rise back up ONCE after ~2.3–3.0s
+            // playing `ANIM_CLIP_RESURRECT = 63` + `FloodCombatAlert` — unless double-tapped/mutilated!
+            self.ai[victim_idx].flood_resurrected = true;
+            self.ai[victim_idx].flood_feign_ticks = 68 + ((self.next_rand_u32() % 24) as u8);
+            self.bipeds[victim_idx].last_hit_flags = 0;
+            return;
+        }
 
         self.bipeds[victim_idx].deaths = self.bipeds[victim_idx].deaths.saturating_add(1);
         self.bipeds[victim_idx].current_spree = 0;
@@ -2161,7 +2442,6 @@ impl World {
         self.bipeds[victim_idx].last_hit_flags = 0;
         let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
         let victim_team = self.bipeds[victim_idx].team;
-        let victim_ak = self.ai[victim_idx].actor_kind;
         let is_suicide = killer_idx >= MAX_BIPEDS || killer_idx == victim_idx;
 
         let mut kill_flags = victim_hit_flags;
@@ -2263,8 +2543,9 @@ impl World {
                 if is_first_strike {
                     self.mp_first_strike_awarded = true;
                 }
-                if self.firefight.active && self.bipeds[victim_idx].team == TEAM_COVENANT {
+                if self.firefight.active && ai::is_firefight_enemy_team(victim_team) {
                     self.on_firefight_enemy_killed(
+                        killer_idx,
                         victim_idx,
                         (kill_flags & halo_net::play::KILL_FLAG_HEADSHOT) != 0,
                     );
@@ -2275,7 +2556,7 @@ impl World {
                         self.mp_you_killed_name_id = self.bipeds[victim_idx].name_id;
                         self.mp_you_killed_ticks = 95;
                     }
-                    if is_mp || (self.firefight.active && self.bipeds[victim_idx].team == TEAM_COVENANT) {
+                    if is_mp || (self.firefight.active && ai::is_firefight_enemy_team(victim_team)) {
                         // 5 Halo skill medals (First Strike, Headshot, Sticky, Backsmack, Splatter)!
                         if is_first_strike {
                             self.award_skill_medal(MEDAL_FIRST_STRIKE);
@@ -3041,7 +3322,8 @@ impl World {
         }
         let b_team = b.team;
         let died = prev_hp > 0.0 && b.health <= 0.0;
-        if prev_shield > 0.0 && b.shield <= 0.0 {
+        let shield_broke = prev_shield > 0.0 && b.shield <= 0.0;
+        if shield_broke {
             // Authentic Halo CE: other players/bots/Elites emit ONLY an external 3D distance-attenuated shield pop,
             // never the local player's 2D helmet HUD visor depletion alarm!
             self.audio_queue.push_3d(pack_format::SoundId::ShieldPopExt, pos, 0.85);
@@ -3070,7 +3352,12 @@ impl World {
             let is_mp = pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
             let ak = self.ai[target_idx].actor_kind;
             let wk = self.ai[target_idx].weapon_kind;
-            if !is_mp && ak != ai::ACTOR_SPARTAN_BOT && b_team == TEAM_COVENANT {
+            if !is_mp
+                && ak != ai::ACTOR_SPARTAN_BOT
+                && ai::is_firefight_enemy_team(b_team)
+                && !self.ai[target_idx].flood_resurrected
+                && !self.ai[target_idx].flood_disarmed
+            {
                 self.spawn_enemy_weapon_drop(pos, ak, wk);
             }
             if !is_mp
@@ -3088,6 +3375,17 @@ impl World {
                 ai::ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntDeath, pos, 0.95),
                 ai::ACTOR_JACKAL => self.audio_queue.push_3d(pack_format::SoundId::JackalDeath, pos, 0.95),
                 ai::ACTOR_HUNTER => self.audio_queue.push_3d(pack_format::SoundId::HunterDeath, pos, 1.0),
+                ai::ACTOR_FLOOD_COMBAT_HUMAN | ai::ACTOR_FLOOD_COMBAT_ELITE => {
+                    self.audio_queue.push_3d(pack_format::SoundId::FloodCombatDeath, pos, 0.98);
+                }
+                ai::ACTOR_FLOOD_CARRIER => {
+                    if !self.ai[target_idx].carrier_detonated {
+                        self.audio_queue.push_3d(pack_format::SoundId::FloodCarrierPop, pos, 1.0);
+                    }
+                }
+                ai::ACTOR_FLOOD_INFECTION => {
+                    self.audio_queue.push_3d(pack_format::SoundId::FloodInfectionPop, pos, 0.92);
+                }
                 ai::ACTOR_SPARTAN_BOT => {
                     if !self.bipeds[target_idx].death_flying {
                         self.audio_queue.push_3d(pack_format::SoundId::ChiefDeathQuiet, pos, 0.90);
@@ -3095,17 +3393,29 @@ impl World {
                 }
                 _ => self.audio_queue.push_3d(pack_format::SoundId::MarinePain, pos, 0.85),
             }
-        } else if (self.tick_count & 3) == 0 {
-            match self.ai[target_idx].actor_kind {
-                ai::ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::ElitePain, pos, 0.75),
-                ai::ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntPain, pos, 0.75),
-                ai::ACTOR_JACKAL => self.audio_queue.push_3d(pack_format::SoundId::JackalPain, pos, 0.78),
-                ai::ACTOR_HUNTER => self.audio_queue.push_3d(pack_format::SoundId::HunterPain, pos, 0.85),
-                _ => self.audio_queue.push_3d(pack_format::SoundId::MarinePain, pos, 0.7),
+        } else {
+            let hp_hit = prev_hp > self.bipeds[target_idx].health + 0.01;
+            let shield_hit = prev_shield > self.bipeds[target_idx].shield + 0.01;
+            let emit_pain = shield_broke
+                || (hp_hit && ((self.tick_count & 3) == 0 || self.bipeds[target_idx].hit_flash_ticks == 0 || ((self.tick_count.wrapping_add(target_idx as u32)) % 3) == 0))
+                || (shield_hit && (self.bipeds[target_idx].hit_flash_ticks >= 14 || (self.tick_count & 3) == 0));
+            if emit_pain {
+                match self.ai[target_idx].actor_kind {
+                    ai::ACTOR_ELITE => self.audio_queue.push_3d(pack_format::SoundId::ElitePain, pos, 0.88),
+                    ai::ACTOR_GRUNT => self.audio_queue.push_3d(pack_format::SoundId::GruntPain, pos, 0.82),
+                    ai::ACTOR_JACKAL => self.audio_queue.push_3d(pack_format::SoundId::JackalPain, pos, 0.85),
+                    ai::ACTOR_HUNTER => self.audio_queue.push_3d(pack_format::SoundId::HunterPain, pos, 0.92),
+                    ai::ACTOR_FLOOD_COMBAT_HUMAN | ai::ACTOR_FLOOD_COMBAT_ELITE | ai::ACTOR_FLOOD_CARRIER => {
+                        self.audio_queue.push_3d(pack_format::SoundId::FloodCombatPain, pos, 0.88);
+                    }
+                    ai::ACTOR_FLOOD_INFECTION => {}
+                    _ => self.audio_queue.push_3d(pack_format::SoundId::MarinePain, pos, 0.72),
+                }
             }
         }
     }
 
+    #[inline(never)]
     pub fn tick_controls_world(&mut self, cv: ControlValues, col_in: CollisionWorld<'_>) {
         if self.mp_winner >= 0 {
             // Freeze combat & movement cleanly while showing the post-game leaderboard countdown.
@@ -3222,6 +3532,9 @@ impl World {
                     // ODST / Reach Firefight respawn: ensure player never respawns with 0 reserve ammo
                     b.weapons[0].reserve_ammo = b.weapons[0].reserve_ammo.max(m0.saturating_mul(2));
                     b.weapons[1].reserve_ammo = b.weapons[1].reserve_ammo.max(m1.saturating_mul(2));
+                    if self.script_vm.mission_id == pack_format::campaign::FIREFIGHT_SPARK_MISSION_ID {
+                        b.flashlight = true;
+                    }
                 }
                 b.reload_timer = 0;
                 b.shotgun_reload_stage = 0;
@@ -3279,8 +3592,10 @@ impl World {
                 }
             }
             // SELECT is reserved for the scoreboard in bot matches.
+            let mut toggled_flashlight = false;
             if cv.flashlight && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id) {
                 b.flashlight = !b.flashlight;
+                toggled_flashlight = true;
             }
 
             let walk_allowed = (!self.hs_vm.loaded || self.hs_vm.input_enabled) && !self.hs_vm.player_in_cryotube;
@@ -3290,6 +3605,9 @@ impl World {
             );
 
             b.melee_cooldown = b.melee_cooldown.saturating_sub(1);
+            if toggled_flashlight {
+                self.audio_queue.push_2d(pack_format::SoundId::AssaultRifleDryFire, 0.55);
+            }
             if let Some((old, new)) = swapped_weapons {
                 self.fp_weapon.on_weapon_swap(old, new);
             }
@@ -3398,6 +3716,7 @@ impl World {
 
     // Both modes use the same collision, timing, inventory and scoring code.
     // Duels have per-seat footsteps. Offline play has one local footstep clock.
+    #[inline(never)]
     fn player_ranged(&mut self, pi: usize, cv: ControlValues, col: CollisionWorld<'_>,
                      (sy, cy): (f32, f32), mut effects: Option<&mut Effects>, targets: multiplayer::Targets) -> RangedStep {
         let offline = effects.is_none();
@@ -3687,7 +4006,8 @@ impl World {
             if offline && player_moving_ground {
                 if self.audio_queue.footstep_timer == 0 {
                     self.audio_queue.footstep_timer = 13;
-                    self.audio_queue.push_3d(pack_format::SoundId::Footstep, player_pos_now, 0.45);
+                    let step_gain = if self.firefight.is_flood_firefight() { 0.72 } else { 0.45 };
+                    self.audio_queue.push_3d(pack_format::SoundId::Footstep, player_pos_now, step_gain);
                 } else {
                     self.audio_queue.footstep_timer -= 1;
                 }
@@ -3716,6 +4036,9 @@ impl World {
                     }
                     if b.plasma_overheated && b.plasma_heat <= 0.15 {
                         b.plasma_overheated = false;
+                        if local {
+                            self.fp_weapon.on_overheat_exit(wkind);
+                        }
                     }
                     if !busy_throwing && wkind == WeaponKind::PlasmaPistol && !b.plasma_overheated {
                         if cv.fire && b.weapons[b.active_weapon as usize].mag_ammo > 0 {
@@ -3734,16 +4057,25 @@ impl World {
                                 }
                             }
                             b.was_firing_plasma = true;
+                            if local && b.plasma_charge >= 0.25 {
+                                self.fp_weapon.on_overcharge_state(wkind, true);
+                            }
                         } else if b.was_firing_plasma && !cv.fire {
                             if b.plasma_charge >= 0.45 && b.weapons[b.active_weapon as usize].mag_ammo > 0 {
                                 emp_release_fire = true;
                             }
                             b.plasma_charge = 0.0;
                             b.was_firing_plasma = false;
+                            if local && !emp_release_fire {
+                                self.fp_weapon.on_overcharge_state(wkind, false);
+                            }
                         }
                     } else {
                         b.plasma_charge = 0.0;
                         b.was_firing_plasma = false;
+                        if local {
+                            self.fp_weapon.on_overcharge_state(wkind, false);
+                        }
                     }
                 } else {
                     b.plasma_heat = (b.plasma_heat - 0.02).max(0.0);
@@ -3798,11 +4130,15 @@ impl World {
                     let slot = &mut self.bipeds[pi].weapons[self.bipeds[pi].active_weapon as usize];
                     slot.mag_ammo = slot.mag_ammo.saturating_sub(ammo_cost);
                 }
+                let mut just_overheated = false;
                 if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
                     let heat_add = if emp_release_fire { 1.0 } else if wkind == WeaponKind::PlasmaRifle { 0.085 } else { 0.11 };
                     let b = &mut self.bipeds[pi];
                     b.plasma_heat = (b.plasma_heat + heat_add).min(1.0);
                     if b.plasma_heat >= 1.0 {
+                        if !b.plasma_overheated {
+                            just_overheated = true;
+                        }
                         b.plasma_overheated = true;
                     }
                 }
@@ -3820,7 +4156,15 @@ impl World {
                 self.bipeds[pi].fire_cooldown = if emp_release_fire { 18 } else { pr_cd };
                 self.bipeds[pi].fire_anim_ticks = if matches!(wkind, WeaponKind::RocketLauncher | WeaponKind::Shotgun) { 12 } else if wkind == WeaponKind::Pistol || emp_release_fire { 10 } else { 6 };
                 result.fired = true;
-                if local { self.fp_weapon.on_fire(wkind); }
+                if local {
+                    if emp_release_fire {
+                        self.fp_weapon.on_fire_charged(wkind);
+                    } else if just_overheated {
+                        self.fp_weapon.on_overheat(wkind);
+                    } else {
+                        self.fp_weapon.on_fire(wkind);
+                    }
+                }
                 self.play_fire_sound(pi, wkind, emp_release_fire);
 
                 // Retail Halo CE weapon error bloom (`weapons.c:2571-2584`):
@@ -3979,13 +4323,17 @@ impl World {
                         }
                     }
                     for ti in 0..MAX_BIPEDS {
-                        let dmg = total_dmg[ti];
+                        let mut dmg = total_dmg[ti];
                         if dmg <= 0.0 {
                             continue;
                         }
                         let hp = hit_pos[ti];
                         let prev_sh = self.bipeds[ti].shield;
                         let prev_hp = self.bipeds[ti].health;
+                        if ai::is_flood_actor(self.ai[ti].actor_kind) {
+                            dmg *= 1.25; // Retail Halo CE M90 Shotgun anti-Flood biomass shredding bonus!
+                        }
+                        self.ai[ti].flood_perma_kill = true;
                         self.bipeds[ti].apply_damage(dmg);
                         self.notify_ai_damaged(ti, pi, dmg, prev_sh);
                         self.emit_damage_audio(ti, prev_sh, prev_hp);
@@ -3993,11 +4341,21 @@ impl World {
                         let broke = prev_sh > 0.0 && self.bipeds[ti].shield <= 0.0;
                         self.impact(&mut effects, if broke { ImpactKind::ShieldBreak } else { ImpactKind::Hit }, hp, [0.; 3]);
                         if self.bipeds[ti].shield <= 0.0 {
-                            let is_al = self.bipeds[ti].has_alien_blood();
-                            self.spawn_blood_splatter(hp, is_al, false, col);
+                            self.spawn_blood_splatter_for(ti, hp, false, col);
                         }
                         if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
+                            if ai::is_flood_combat_actor(self.ai[ti].actor_kind) {
+                                self.launch_explosive_death(ti, eye, 0.85, 0.92);
+                            }
                             self.record_kill_and_blood(pi, ti, col);
+                        } else {
+                            self.try_disarm_flood_combat(ti, hp, dmg, col);
+                        }
+                    }
+                    // Shotgun double-tap mutilation of any downed feigning Flood Combat corpse in front!
+                    if let Some((ci, _, chp)) = self.raycast_feigning_flood_corpse(pi, eye, shot_dir, 10.5) {
+                        if self.mutilate_feigning_flood_corpse(pi, ci, chp, col) {
+                            result.hit = true;
                         }
                     }
                     self.hs_vm.add_explosion_shake(0.14);
@@ -4165,6 +4523,9 @@ impl World {
                         }
                         let mut dmg = spec.damage * spec.distance_damage_scale(hit_t);
                         let is_hunter = self.ai[ti].actor_kind == ai::ACTOR_HUNTER;
+                        let is_flood_target = ai::is_flood_actor(self.ai[ti].actor_kind);
+                        // Retail Halo CE: Flood have NO brain/skull headshot instakill (parasite lives in chest!).
+                        let eff_headshot = is_headshot && !is_flood_target;
                         // 1:1 Halo CE Hunter (`ACTOR_HUNTER == 8`): heavy front armor deflects bullets (0.15x),
                         // while exposed orange Lekgolo worm flesh on its back takes massive weak-spot damage (1-shot M6D Pistol)!
                         let mut use_split: Option<(f32, f32)> = None;
@@ -4180,29 +4541,63 @@ impl World {
                                     dmg * 3.0
                                 };
                             }
-                        } else if wkind == WeaponKind::SniperRifle && is_headshot {
+                        } else if is_flood_target {
+                            // Retail Halo CE Flood biomass damage table (`c10.map` `coll`/`jpt!`):
+                            // Sniper/Pistol rounds pass right through Flood (zero headshot instakill),
+                            // while Assault Rifle, Shotgun, Plasma Rifle, Grenades & Melee shred them!
+                            match wkind {
+                                WeaponKind::SniperRifle => use_split = Some((0.50, 0.25)),
+                                WeaponKind::Pistol => use_split = Some((0.90, 0.85)),
+                                WeaponKind::AssaultRifle => use_split = Some((1.00, 1.25)),
+                                WeaponKind::PlasmaRifle => {
+                                    use_split = Some((2.00, 1.10));
+                                    self.bipeds[ti].stun_ticks = self.bipeds[ti].stun_ticks.max(5);
+                                }
+                                WeaponKind::PlasmaPistol => {
+                                    use_split = Some((1.00, 1.00));
+                                    self.bipeds[ti].stun_ticks = self.bipeds[ti].stun_ticks.max(5);
+                                }
+                                _ => {}
+                            }
+                        } else if wkind == WeaponKind::SniperRifle && eff_headshot {
                             // 1:1 Halo CE SRS99C-S2 AM Sniper Rifle headshot: 1-shot lethal kill even through full shields!
                             dmg = (dmg * 3.0).max(self.bipeds[ti].shield + self.bipeds[ti].health + 5.0);
-                        } else if wkind == WeaponKind::Pistol && is_headshot && prev_sh <= 0.0 {
-                            // OpenCE D6: M6D Pistol headshot on unshielded target is an instant lethal kill (4.0x)!
-                            dmg = (dmg * 4.0).max(self.bipeds[ti].health + 1.0);
+                        } else if wkind == WeaponKind::Pistol {
+                            // Exact retail Xbox Halo CE M6D Pistol (`bloodgulch.map` `pistol\bullet.jpt!` + `damage.c:930 & 1227`):
+                            // 25.0 base, 1.0x vs cyborg_shield (25.0/shot), 1.5x vs cyborg_armor (37.5/shot -> 5-shot body kill),
+                            // and iconic 3-shot headshot kill (any headshot that breaks remaining shield `prev_sh <= dmg + 0.05`
+                            // or hits unshielded flesh kills instantly!).
+                            if eff_headshot && prev_sh <= dmg + 0.05 {
+                                dmg = (dmg * 4.0).max(self.bipeds[ti].shield + self.bipeds[ti].health + 1.0);
+                            } else {
+                                use_split = Some((1.0, 1.5));
+                            }
                         } else if wkind == WeaponKind::AssaultRifle {
-                            // Retail Halo CE MA5B AR: 0.5x vs energy shields, 1.0x vs unshielded health.
-                            use_split = Some((0.5, 1.0));
+                            // Exact retail Xbox Halo CE MA5B AR (`bloodgulch.map` `assault rifle\bullet.jpt!`):
+                            // 10.0 base, 1.0x vs cyborg_shield, 1.0x vs cyborg_armor (8 shots strip shield, 16 shots kill!).
+                            use_split = Some((1.0, 1.0));
                         } else if wkind == WeaponKind::PlasmaRifle {
-                            // Retail Halo CE Plasma Rifle: 2.0x vs energy shields, 0.5x vs health, 2.0x headshot multiplier.
-                            let hs_mult = if is_headshot { 2.0 } else { 1.0 };
+                            // Exact retail Xbox Halo CE Plasma Rifle (`bloodgulch.map` `plasma rifle\bolt.jpt!`):
+                            // 13.0 base, 2.0x vs energy shields (26.0/bolt -> 3 bolts strip full shield!), 0.5x vs armor,
+                            // 2.0x MP headshot on flesh, plus iconic 0.15s (`5` ticks) Plasma Stun movement slow!
+                            let hs_mult = if eff_headshot { 2.0 } else { 1.0 };
                             use_split = Some((2.0, 0.5 * hs_mult));
-                        } else if wkind == WeaponKind::PlasmaPistol && prev_sh > 0.0 {
-                            // Plasma deals bonus shield damage in Halo CE (1.5x vs shields)
-                            dmg *= 1.5;
+                            self.bipeds[ti].stun_ticks = self.bipeds[ti].stun_ticks.max(5);
+                        } else if wkind == WeaponKind::PlasmaPistol {
+                            // Exact retail Xbox Halo CE Plasma Pistol (`bloodgulch.map` `plasma pistol\bolt.jpt!`):
+                            // 18.0 base, 0.6x vs shields & armor (10.8/shot) + 0.15s (`5` ticks) Plasma Stun!
+                            use_split = Some((0.6, 0.6));
+                            self.bipeds[ti].stun_ticks = self.bipeds[ti].stun_ticks.max(5);
                         }
                         self.bipeds[ti].last_hit_flags =
-                            if is_headshot && matches!(wkind, WeaponKind::Pistol | WeaponKind::SniperRifle) {
+                            if eff_headshot && matches!(wkind, WeaponKind::Pistol | WeaponKind::SniperRifle) {
                                 halo_net::play::KILL_FLAG_HEADSHOT
                             } else {
                                 0
                             };
+                        if eff_headshot || (!is_flood_target && wkind == WeaponKind::SniperRifle) {
+                            self.ai[ti].flood_perma_kill = true;
+                        }
                         if self.ai[ti].actor_kind == ai::ACTOR_JACKAL {
                             if let Some((_, hp_mult)) = use_split {
                                 dmg *= hp_mult;
@@ -4217,7 +4612,7 @@ impl World {
                         result.hit = true;
                         let kind = if matches!(wkind, WeaponKind::PlasmaRifle | WeaponKind::PlasmaPistol) {
                             ImpactKind::Plasma
-                        } else if is_headshot && matches!(wkind, WeaponKind::Pistol | WeaponKind::SniperRifle) {
+                        } else if eff_headshot && matches!(wkind, WeaponKind::Pistol | WeaponKind::SniperRifle) {
                             ImpactKind::Critical
                         } else { ImpactKind::Hit };
                         self.impact(&mut effects, kind, hp, [0.; 3]);
@@ -4236,10 +4631,17 @@ impl World {
                         } else {
                             self.notify_ai_damaged(ti, pi, dmg, prev_sh);
                             if self.bipeds[ti].shield <= 0.0 {
-                                let is_al = self.bipeds[ti].has_alien_blood();
-                                self.spawn_blood_splatter(hp, is_al, false, col);
+                                self.spawn_blood_splatter_for(ti, hp, false, col);
+                                self.try_disarm_flood_combat(ti, hp, dmg, col);
                             }
                         }
+                    }
+                } else if let Some((ci, _, chp)) = self.raycast_feigning_flood_corpse(pi, eye, shot_dir, world_hit_t) {
+                    // Authentic Halo CE double-tap corpse mutilation: shooting a downed feigning Flood
+                    // permanently destroys its biomass before it can rise!
+                    if self.mutilate_feigning_flood_corpse(pi, ci, chp, col) {
+                        result.hit = true;
+                        self.impact(&mut effects, ImpactKind::Hit, chp, [0.; 3]);
                     }
                 } else if let Some(wh) = world_hit {
                     if let Some((vi, vh)) = self.raycast_vehicle(eye, shot_dir, world_hit_t + 0.02, shooter_veh) {
@@ -4492,13 +4894,44 @@ impl World {
             }
             self.emit_damage_audio(ti, ps, ph);
             if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
+                self.ai[ti].flood_perma_kill = true;
                 self.record_kill_and_blood(pi, ti, col);
             } else if self.bipeds[ti].shield <= 0.0 {
-                let is_al = self.bipeds[ti].has_alien_blood();
                 let hp = [self.bipeds[ti].pos[0], self.bipeds[ti].pos[1], self.bipeds[ti].pos[2] + 0.45];
-                self.spawn_blood_splatter(hp, is_al, false, col);
+                self.spawn_blood_splatter_for(ti, hp, false, col);
+                self.try_disarm_flood_combat(ti, hp, 80.0, col);
             }
             return true;
+        }
+
+        // Authentic Halo CE melee corpse-smash: punching a downed feigning Flood Combat corpse
+        // permanently mutilates it so it cannot resurrect!
+        for ti in 0..MAX_BIPEDS {
+            if ti == pi || !self.bipeds[ti].active || self.bipeds[ti].health > 0.0 || self.ai[ti].flood_feign_ticks == 0 {
+                continue;
+            }
+            let tp = [self.bipeds[ti].pos[0], self.bipeds[ti].pos[1], self.bipeds[ti].pos[2] + 0.25];
+            let dx = tp[0] - eye[0];
+            let dy = tp[1] - eye[1];
+            let dz = tp[2] - eye[2];
+            let dist = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+            if dist <= 1.55 {
+                let inv_d = 1.0 / dist.max(0.05);
+                let dot = (dx * aim_dir[0] + dy * aim_dir[1] + dz * aim_dir[2]) * inv_d;
+                if dot >= 0.30 || dist <= 0.90 {
+                    if self.mutilate_feigning_flood_corpse(pi, ti, tp, col) {
+                        if local {
+                            self.audio_queue.push_2d(pack_format::SoundId::MeleeImpact, 0.92);
+                            self.hs_vm.add_explosion_shake(0.14);
+                            self.last_shot_hit = true;
+                            self.trigger_hitmarker(false);
+                        } else {
+                            self.audio_queue.push_3d(pack_format::SoundId::MeleeImpact, tp, 0.92);
+                        }
+                        return true;
+                    }
+                }
+            }
         }
 
         // Retail `units.c:9069-9081`: meleeing an adjacent vehicle nudges it, deals light hull damage, and plays thud.
@@ -4627,8 +5060,205 @@ impl World {
         false
     }
 
+    /// Authentic Halo CE Biped-vs-Biped solid cylinder separation & classic head-standing (`bipeds.c`).
+    /// Marked `#[inline(never)]` so `integrate_world` stays safely inside the MIPS PC16 branch range on PSP!
+    #[inline(never)]
+    fn resolve_biped_biped_collisions(&mut self, seated_mask: u64, col: CollisionWorld<'_>) {
+        if self.hs_vm.cinematic_active || self.hs_vm.player_in_cryotube {
+            return;
+        }
+        let bsp_only = col.without_props();
+        let has_bsp = !bsp_only.tris.is_empty();
+        for i in 0..MAX_BIPEDS {
+            if !self.bipeds[i].active
+                || self.bipeds[i].health <= 0.0
+                || self.bipeds[i].on_ladder
+                || (seated_mask & (1u64 << i)) != 0
+                || self.bipeds[i].riding_obj_name_idx >= 0
+            {
+                continue;
+            }
+            for j in (i + 1)..MAX_BIPEDS {
+                if !self.bipeds[j].active
+                    || self.bipeds[j].health <= 0.0
+                    || self.bipeds[j].on_ladder
+                    || (seated_mask & (1u64 << j)) != 0
+                    || self.bipeds[j].riding_obj_name_idx >= 0
+                {
+                    continue;
+                }
+                let pi = self.bipeds[i].pos;
+                let pj = self.bipeds[j].pos;
+                let ri = self.bipeds[i].collision_radius();
+                let rj = self.bipeds[j].collision_radius();
+                let min_r = ri + rj;
+                let dx = pj[0] - pi[0];
+                let dy = pj[1] - pi[1];
+                let d2 = dx * dx + dy * dy;
+                if d2 >= min_r * min_r {
+                    continue;
+                }
+                let hi = self.bipeds[i].collision_height();
+                let hj = self.bipeds[j].collision_height();
+                if pi[2] >= pj[2] + hj + 0.04 || pj[2] >= pi[2] + hi + 0.04 {
+                    continue;
+                }
+                // Classic Halo CE head-standing
+                if pi[2] >= pj[2] + hj - 0.14 && self.bipeds[i].vel[2] <= 0.25 {
+                    self.bipeds[i].pos[2] = pj[2] + hj;
+                    if self.bipeds[i].vel[2] < 0.0 {
+                        self.bipeds[i].vel[2] = 0.0;
+                    }
+                    self.bipeds[i].on_ground = true;
+                    self.bipeds[i].air_crouch_tucked = false;
+                    continue;
+                }
+                if pj[2] >= pi[2] + hi - 0.14 && self.bipeds[j].vel[2] <= 0.25 {
+                    self.bipeds[j].pos[2] = pi[2] + hi;
+                    if self.bipeds[j].vel[2] < 0.0 {
+                        self.bipeds[j].vel[2] = 0.0;
+                    }
+                    self.bipeds[j].on_ground = true;
+                    self.bipeds[j].air_crouch_tucked = false;
+                    continue;
+                }
+                // Horizontal cylinder separation + subtle bot-vs-bot shoulder-slide so bots pass smoothly in hallways!
+                let (nx, ny, pen) = if d2 > 1e-6 {
+                    let d = sqrtf_approx(d2);
+                    (dx / d, dy / d, (min_r - d).min(0.24))
+                } else {
+                    (1.0, 0.0, 0.12)
+                };
+                let half = pen * 0.52;
+                let (tx, ty) = if !self.bipeds[i].is_player && !self.bipeds[j].is_player {
+                    (-ny * (pen * 0.28), nx * (pen * 0.28))
+                } else {
+                    (0.0, 0.0)
+                };
+                let cand_i = [pi[0] - nx * half + tx, pi[1] - ny * half + ty, pi[2]];
+                let cand_j = [pj[0] + nx * half - tx, pj[1] + ny * half - ty, pj[2]];
+                let ok_i = !has_bsp || check_wall_segment(pi, cand_i, bsp_only).is_none();
+                let ok_j = !has_bsp || check_wall_segment(pj, cand_j, bsp_only).is_none();
+                if ok_i {
+                    self.bipeds[i].pos[0] = cand_i[0];
+                    self.bipeds[i].pos[1] = cand_i[1];
+                    let vn_i = self.bipeds[i].vel[0] * nx + self.bipeds[i].vel[1] * ny;
+                    if vn_i > 0.0 {
+                        self.bipeds[i].vel[0] -= nx * vn_i * 0.75;
+                        self.bipeds[i].vel[1] -= ny * vn_i * 0.75;
+                    }
+                    self.bipeds[i].wake();
+                }
+                if ok_j {
+                    self.bipeds[j].pos[0] = cand_j[0];
+                    self.bipeds[j].pos[1] = cand_j[1];
+                    let vn_j = self.bipeds[j].vel[0] * nx + self.bipeds[j].vel[1] * ny;
+                    if vn_j < 0.0 {
+                        self.bipeds[j].vel[0] -= nx * vn_j * 0.75;
+                        self.bipeds[j].vel[1] -= ny * vn_j * 0.75;
+                    }
+                    self.bipeds[j].wake();
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn step_needler_supercombine(
+        &mut self,
+        duel: bool,
+        col: CollisionWorld<'_>,
+        effects: &mut Option<&mut Effects>,
+    ) {
+        for bi in 0..MAX_BIPEDS {
+            if !self.bipeds[bi].active || self.bipeds[bi].stuck_needles == 0 {
+                continue;
+            }
+            let stuck = self.bipeds[bi].stuck_needles;
+            if self.bipeds[bi].needle_fuse_ticks > 0 {
+                self.bipeds[bi].needle_fuse_ticks -= 1;
+            }
+            if (self.tick_count & 3) == 0 {
+                let bp = self.bipeds[bi].pos;
+                self.spawn_particle([bp[0], bp[1], bp[2] + 0.50], [0.0, 0.0, 0.9], 0xFFFF_50FF, 0.065, 6);
+            }
+            let supercombine = stuck >= 7 && self.bipeds[bi].needle_fuse_ticks <= 34;
+            let small_pop = self.bipeds[bi].needle_fuse_ticks == 0;
+            if supercombine || small_pop {
+                let npos = [self.bipeds[bi].pos[0], self.bipeds[bi].pos[1], self.bipeds[bi].pos[2] + 0.45];
+                let owner_idx = (self.bipeds[bi].needle_owner as usize).min(MAX_BIPEDS - 1);
+                self.bipeds[bi].stuck_needles = 0;
+                self.bipeds[bi].needle_fuse_ticks = 0;
+                if supercombine {
+                    let blast_r = 3.5f32;
+                    for ti in 0..MAX_BIPEDS {
+                        if !self.bipeds[ti].active || self.bipeds[ti].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, ti) {
+                            continue;
+                        }
+                        let dx = self.bipeds[ti].pos[0] - npos[0];
+                        let dy = self.bipeds[ti].pos[1] - npos[1];
+                        let dz = (self.bipeds[ti].pos[2] + 0.42) - npos[2];
+                        let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
+                        if d < blast_r {
+                            let fall = if ti == bi { 1.0 } else { (1.0 - d / blast_r).clamp(0.25, 1.0) };
+                            let is_campaign_ai = !duel
+                                && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
+                                && owner_idx != self.player_index;
+                            let base_sc = if !duel && ti == self.player_index {
+                                match self.difficulty {
+                                    pack_format::campaign::Difficulty::Easy => 50.0f32,
+                                    pack_format::campaign::Difficulty::Normal => 68.0f32,
+                                    pack_format::campaign::Difficulty::Heroic => 118.0f32,
+                                    pack_format::campaign::Difficulty::Legendary => 155.0f32,
+                                }
+                            } else if is_campaign_ai && self.bipeds[ti].team == ai::TEAM_HUMAN {
+                                match self.difficulty {
+                                    pack_format::campaign::Difficulty::Easy => 62.0f32,
+                                    pack_format::campaign::Difficulty::Normal => 82.0f32,
+                                    pack_format::campaign::Difficulty::Heroic => 120.0f32,
+                                    pack_format::campaign::Difficulty::Legendary => 145.0f32,
+                                }
+                            } else {
+                                145.0f32
+                            };
+                            let dmg = base_sc * fall;
+                            let ps = self.bipeds[ti].shield;
+                            let ph = self.bipeds[ti].health;
+                            self.bipeds[ti].apply_damage_ext(dmg, owner_idx == self.player_index);
+                            let inv_d = if d > 0.05 { 1.0 / d } else { 0.0 };
+                            self.bipeds[ti].vel[0] += dx * inv_d * 3.8 * fall;
+                            self.bipeds[ti].vel[1] += dy * inv_d * 3.8 * fall;
+                            self.bipeds[ti].vel[2] += 2.6 * fall;
+                            self.bipeds[ti].on_ground = false;
+                            if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
+                                self.ai[ti].flood_perma_kill = true;
+                                self.launch_explosive_death(ti, npos, fall, 0.90);
+                            }
+                            self.emit_damage_audio(ti, ps, ph);
+                            if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
+                                self.record_kill_and_blood(owner_idx, ti, col);
+                            }
+                        }
+                    }
+                    self.impact(effects, ImpactKind::NeedleBurst, npos, [0.; 3]);
+                    self.emit_sound(npos, 38.0, self.bipeds[owner_idx].team);
+                } else if self.bipeds[bi].health > 0.0 {
+                    let ps = self.bipeds[bi].shield;
+                    let ph = self.bipeds[bi].health;
+                    self.bipeds[bi].apply_damage_ext(6.0 * (stuck as f32), owner_idx == self.player_index);
+                    self.emit_damage_audio(bi, ps, ph);
+                    if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                        self.record_kill_and_blood(owner_idx, bi, col);
+                    }
+                    self.impact(effects, ImpactKind::NeedlePop, npos, [0.; 3]);
+                }
+            }
+        }
+    }
+
     // All owners submit movement before this single shared step. Offline use
     // actions and campaign checkpoints require a single local controller.
+    #[inline(never)]
     fn integrate_world(
         &mut self,
         col: CollisionWorld<'_>,
@@ -4670,6 +5300,10 @@ impl World {
         }
         let mut shield_fx_pts: [([f32; 3], u32); 16] = [([0.0; 3], 0); 16];
         let mut shield_fx_cnt = 0usize;
+        let mut carrier_detonate: [usize; 8] = [0; 8];
+        let mut carrier_detonate_cnt = 0usize;
+        let mut swell_fx_pts: [[f32; 3]; 8] = [[0.0; 3]; 8];
+        let mut swell_fx_cnt = 0usize;
         for (bi_idx, b) in self.bipeds.iter_mut().enumerate() {
             if !b.active {
                 continue;
@@ -4696,28 +5330,87 @@ impl World {
                 b.reload_timer -= 1;
             }
             if b.health <= 0.0 {
-                let want_dead_clip = if b.death_flying {
-                    pack_format::ANIM_CLIP_AIRBORNE_DEAD
+                let carrier_swelling = self.ai[bi_idx].actor_kind == ai::ACTOR_FLOOD_CARRIER
+                    && self.ai[bi_idx].carrier_swell_ticks > 0
+                    && !self.ai[bi_idx].carrier_detonated;
+                if carrier_swelling {
+                    // Dying Flood Carrier Form visible belly-flop swell windup (`ANIM_CLIP_MELEE_RIFLE = 38`)
+                    // before exploding into toxic spores + 4–6 live Flood Infection Forms!
+                    if b.anim_clip != pack_format::ANIM_CLIP_MELEE_RIFLE {
+                        b.anim_clip = pack_format::ANIM_CLIP_MELEE_RIFLE;
+                        b.anim_phase = 0.0;
+                    }
+                    b.anim_phase += DT;
+                    b.sleeping = false;
+                    b.vel[0] *= 0.45;
+                    b.vel[1] *= 0.45;
+                    if (self.tick_count & 1) == 0 && swell_fx_cnt < swell_fx_pts.len() {
+                        swell_fx_pts[swell_fx_cnt] = b.pos;
+                        swell_fx_cnt += 1;
+                    }
+                    self.ai[bi_idx].carrier_swell_ticks -= 1;
+                    if self.ai[bi_idx].carrier_swell_ticks == 0 && carrier_detonate_cnt < carrier_detonate.len() {
+                        carrier_detonate[carrier_detonate_cnt] = bi_idx;
+                        carrier_detonate_cnt += 1;
+                    }
                 } else {
-                    pack_format::ANIM_CLIP_DIE
-                };
-                if b.anim_clip != want_dead_clip {
-                    b.anim_clip = want_dead_clip;
-                    b.anim_phase = 0.0;
-                }
-                b.death_ticks = b.death_ticks.saturating_add(1);
-                b.anim_phase += DT;
-                b.sleeping = false;
-                // Despawn dead bodies cleanly after 8s (240 ticks), preserving pending MP bot respawns (90 ticks).
-                if !b.is_player && b.death_ticks > 240 && (mp_resp_mask & (1u64 << bi_idx)) == 0 {
-                    b.active = false;
-                    b.vel = [0.0; 3];
-                    continue;
+                    let want_dead_clip = if b.death_flying {
+                        pack_format::ANIM_CLIP_AIRBORNE_DEAD
+                    } else {
+                        pack_format::ANIM_CLIP_DIE
+                    };
+                    if b.anim_clip != want_dead_clip {
+                        b.anim_clip = want_dead_clip;
+                        b.anim_phase = 0.0;
+                    }
+                    b.death_ticks = b.death_ticks.saturating_add(1);
+                    b.anim_phase += DT;
+                    b.sleeping = false;
+                    if self.ai[bi_idx].flood_feign_ticks > 0 {
+                        // Authentic Halo CE Flood Combat Form feign-death -> resurrection (`units.c:5603, 4147`)!
+                        // Wait until corpse settles on the floor, count down eerie lie-down, then surge back up!
+                        if b.on_ground || b.death_ticks > 15 {
+                            self.ai[bi_idx].flood_feign_ticks -= 1;
+                            if self.ai[bi_idx].flood_feign_ticks == 0 {
+                                b.health = (b.max_health * 0.65).max(55.0);
+                                b.death_ticks = 0;
+                                b.death_flying = false;
+                                b.death_bounced = false;
+                                b.anim_clip = pack_format::ANIM_CLIP_RESURRECT;
+                                b.anim_phase = 0.0;
+                                self.ai[bi_idx].flood_resurrect_ticks = 30;
+                                self.ai[bi_idx].alert_ticks = 240;
+                                self.audio_queue.push_3d(pack_format::SoundId::FloodCombatAlert, b.pos, 1.0);
+                            }
+                        }
+                    } else if !b.is_player && b.death_ticks > 240 && (mp_resp_mask & (1u64 << bi_idx)) == 0 {
+                        // Despawn dead bodies cleanly after 8s (240 ticks), preserving pending MP bot respawns (90 ticks).
+                        b.active = false;
+                        b.vel = [0.0; 3];
+                        continue;
+                    }
                 }
             } else {
                 let spd_sq = b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1];
+                let is_flood_b = b.has_flood_blood();
                 // Keep legs animating (`ANIM_CLIP_WALK`) when moving AND shooting so Spartans never ice-skate in gunfights!
-                let desired_clip = if spd_sq > 0.16 && b.on_ground {
+                // For Flood forms, drive authentic Halo CE resurrection, ballistic leap start/airborne/leap-melee,
+                // whip-melee, Carrier swell, and Infection pounce clips!
+                let desired_clip = if is_flood_b && self.ai[bi_idx].flood_resurrect_ticks > 0 {
+                    pack_format::ANIM_CLIP_RESURRECT
+                } else if is_flood_b && !b.on_ground {
+                    if b.model_id == 23 {
+                        pack_format::ANIM_CLIP_AIRBORNE
+                    } else if self.ai[bi_idx].flood_leap_ticks >= 32 {
+                        pack_format::ANIM_CLIP_LEAP_START
+                    } else if b.melee_cooldown > 10 {
+                        pack_format::ANIM_CLIP_LEAP_MELEE
+                    } else {
+                        pack_format::ANIM_CLIP_LEAP_AIRBORNE
+                    }
+                } else if is_flood_b && b.melee_cooldown > 6 {
+                    pack_format::ANIM_CLIP_MELEE_RIFLE
+                } else if spd_sq > 0.16 && b.on_ground {
                     pack_format::ANIM_CLIP_WALK
                 } else if b.fire_anim_ticks > 0 {
                     pack_format::ANIM_CLIP_FIRE
@@ -4726,7 +5419,15 @@ impl World {
                 };
                 if desired_clip != b.anim_clip {
                     b.anim_clip = desired_clip;
-                    if desired_clip == pack_format::ANIM_CLIP_FIRE {
+                    if matches!(
+                        desired_clip,
+                        pack_format::ANIM_CLIP_FIRE
+                            | pack_format::ANIM_CLIP_MELEE_RIFLE
+                            | pack_format::ANIM_CLIP_LEAP_START
+                            | pack_format::ANIM_CLIP_LEAP_AIRBORNE
+                            | pack_format::ANIM_CLIP_LEAP_MELEE
+                            | pack_format::ANIM_CLIP_RESURRECT
+                    ) {
                         b.anim_phase = 0.0;
                     }
                 }
@@ -4791,6 +5492,12 @@ impl World {
             if b.flinch_ticks > 0 {
                 b.flinch_ticks -= 1;
             }
+            if b.stun_ticks > 0 {
+                b.stun_ticks -= 1;
+            }
+            if b.on_ground {
+                b.air_crouch_tucked = false;
+            }
             let firing = offline.map_or_else(|| duel_fire.get(bi_idx).copied().unwrap_or(false), |cv| cv.fire);
             if b.needler_ramp > 0 && b.fire_cooldown == 0 && !firing {
                 b.needler_ramp = b.needler_ramp.saturating_sub(1);
@@ -4832,6 +5539,9 @@ impl World {
                     continue;
                 }
                 b.riding_obj_name_idx = -1;
+            }
+            if b.dropship_safe_fall_ticks > 0 {
+                b.dropship_safe_fall_ticks -= 1;
             }
             // Dead bodies (both Covenant & Human) must NEVER drift across the map:
             // - Once grounded (or after brief airborne fall settle), lock vel = 0 and stay completely static until despawn.
@@ -4920,8 +5630,10 @@ impl World {
                         self.wall_blocks = self.wall_blocks.saturating_add(1);
                     }
                 } else {
-                    // Moving AI: 1-pass BSP sweep + fast broad-phase cylinder prop pushout (10x faster on PSP-3000!)
-                    let (mut res, w_blocked) = sweep_and_resolve_biped_world(prev_pos, next_pos, b.vel, PLAYER_RADIUS, h, 1, col.without_props());
+                    // Moving AI: MP Spartan bots run full 2-pass BSP wall-sliding (just like players!) so they
+                    // glide cleanly around corners & base doorways without snagging; campaign squads stay 1-pass for b30 PSP perf!
+                    let ai_passes = if self.ai[bi_idx].actor_kind == ai::ACTOR_SPARTAN_BOT { 2 } else { 1 };
+                    let (mut res, w_blocked) = sweep_and_resolve_biped_world(prev_pos, next_pos, b.vel, PLAYER_RADIUS, h, ai_passes, col.without_props());
                     if !col.prop_bytes.is_empty() {
                         let pdx = res.pos[0] - ppos_snap[0];
                         let pdy = res.pos[1] - ppos_snap[1];
@@ -5007,7 +5719,7 @@ impl World {
                     } else {
                         self.audio_queue.push_3d(pack_format::SoundId::ChiefDeathViolent, b.pos, 1.0);
                     }
-                } else if !was_on_ground && b.on_ground && pre_land_vz < -7.2 {
+                } else if !was_on_ground && b.on_ground && pre_land_vz < -7.2 && b.dropship_safe_fall_ticks == 0 {
                     let impact_v = -pre_land_vz;
                     let frac = ((impact_v - 7.2) / (11.8 - 7.2)).clamp(0.0, 1.0);
                     let fall_dmg = frac * (b.max_shield + b.max_health) * 1.05;
@@ -5046,6 +5758,9 @@ impl World {
             }
         }
 
+        // Authentic Halo CE Biped-vs-Biped solid cylinder separation & classic head-standing (`bipeds.c`)
+        self.resolve_biped_biped_collisions(seated_mask, col);
+
         for k in 0..shield_fx_cnt {
             let (sp, col_abgr) = shield_fx_pts[k];
             let ang = ((self.tick_count.wrapping_add(k as u32 * 13)) as f32) * 0.9;
@@ -5058,91 +5773,24 @@ impl World {
                 9,
             );
         }
+        for k in 0..swell_fx_cnt {
+            let sp = swell_fx_pts[k];
+            let ang = ((self.tick_count.wrapping_add(k as u32 * 7)) as f32) * 1.3;
+            let (sa, ca) = sim_sin_cos(ang);
+            self.spawn_particle(
+                [sp[0] + ca * 0.26, sp[1] + sa * 0.26, sp[2] + 0.48],
+                [ca * 0.7, sa * 0.7, 1.0],
+                0xE844_F058,
+                0.09,
+                8,
+            );
+        }
+        for k in 0..carrier_detonate_cnt {
+            self.detonate_flood_carrier(carrier_detonate[k], col);
+        }
 
         // Covenant Needler embedded-crystal timer & iconic 7-Needle Pink Supercombine Explosion!
-        for bi in 0..MAX_BIPEDS {
-            if !self.bipeds[bi].active || self.bipeds[bi].stuck_needles == 0 {
-                continue;
-            }
-            let stuck = self.bipeds[bi].stuck_needles;
-            if self.bipeds[bi].needle_fuse_ticks > 0 {
-                self.bipeds[bi].needle_fuse_ticks -= 1;
-            }
-            if (self.tick_count & 3) == 0 {
-                let bp = self.bipeds[bi].pos;
-                self.spawn_particle([bp[0], bp[1], bp[2] + 0.50], [0.0, 0.0, 0.9], 0xFFFF_50FF, 0.065, 6);
-            }
-            let supercombine = stuck >= 7 && self.bipeds[bi].needle_fuse_ticks <= 34;
-            let small_pop = self.bipeds[bi].needle_fuse_ticks == 0;
-            if supercombine || small_pop {
-                let npos = [self.bipeds[bi].pos[0], self.bipeds[bi].pos[1], self.bipeds[bi].pos[2] + 0.45];
-                let owner_idx = (self.bipeds[bi].needle_owner as usize).min(MAX_BIPEDS - 1);
-                self.bipeds[bi].stuck_needles = 0;
-                self.bipeds[bi].needle_fuse_ticks = 0;
-                if supercombine {
-                    let blast_r = 3.5f32;
-                    for ti in 0..MAX_BIPEDS {
-                        if !self.bipeds[ti].active || self.bipeds[ti].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, ti) {
-                            continue;
-                        }
-                        let dx = self.bipeds[ti].pos[0] - npos[0];
-                        let dy = self.bipeds[ti].pos[1] - npos[1];
-                        let dz = (self.bipeds[ti].pos[2] + 0.42) - npos[2];
-                        let d = sqrtf_approx(dx * dx + dy * dy + dz * dz);
-                        if d < blast_r {
-                            let fall = if ti == bi { 1.0 } else { (1.0 - d / blast_r).clamp(0.25, 1.0) };
-                            let is_campaign_ai = !duel
-                                && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
-                                && owner_idx != self.player_index;
-                            let base_sc = if !duel && ti == self.player_index {
-                                match self.difficulty {
-                                    pack_format::campaign::Difficulty::Easy => 50.0f32,
-                                    pack_format::campaign::Difficulty::Normal => 68.0f32,
-                                    pack_format::campaign::Difficulty::Heroic => 118.0f32,
-                                    pack_format::campaign::Difficulty::Legendary => 155.0f32,
-                                }
-                            } else if is_campaign_ai && self.bipeds[ti].team == ai::TEAM_HUMAN {
-                                match self.difficulty {
-                                    pack_format::campaign::Difficulty::Easy => 62.0f32,
-                                    pack_format::campaign::Difficulty::Normal => 82.0f32,
-                                    pack_format::campaign::Difficulty::Heroic => 120.0f32,
-                                    pack_format::campaign::Difficulty::Legendary => 145.0f32,
-                                }
-                            } else {
-                                145.0f32
-                            };
-                            let dmg = base_sc * fall;
-                            let ps = self.bipeds[ti].shield;
-                            let ph = self.bipeds[ti].health;
-                            self.bipeds[ti].apply_damage_ext(dmg, owner_idx == self.player_index);
-                            let inv_d = if d > 0.05 { 1.0 / d } else { 0.0 };
-                            self.bipeds[ti].vel[0] += dx * inv_d * 3.8 * fall;
-                            self.bipeds[ti].vel[1] += dy * inv_d * 3.8 * fall;
-                            self.bipeds[ti].vel[2] += 2.6 * fall;
-                            self.bipeds[ti].on_ground = false;
-                            if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
-                                self.launch_explosive_death(ti, npos, fall, 0.90);
-                            }
-                            self.emit_damage_audio(ti, ps, ph);
-                            if ph > 0.0 && self.bipeds[ti].health <= 0.0 {
-                                self.record_kill_and_blood(owner_idx, ti, col);
-                            }
-                        }
-                    }
-                    self.impact(&mut effects, ImpactKind::NeedleBurst, npos, [0.; 3]);
-                    self.emit_sound(npos, 38.0, self.bipeds[owner_idx].team);
-                } else if self.bipeds[bi].health > 0.0 {
-                    let ps = self.bipeds[bi].shield;
-                    let ph = self.bipeds[bi].health;
-                    self.bipeds[bi].apply_damage_ext(6.0 * (stuck as f32), owner_idx == self.player_index);
-                    self.emit_damage_audio(bi, ps, ph);
-                    if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
-                        self.record_kill_and_blood(owner_idx, bi, col);
-                    }
-                    self.impact(&mut effects, ImpactKind::NeedlePop, npos, [0.; 3]);
-                }
-            }
-        }
+        self.step_needler_supercombine(duel, col, &mut effects);
 
         // 2b. Authentic Halo CE Multiplayer Teleporters (OpenCE `game_engine_update_teleporter`, Blood Gulch & Battle Creek)
         if self.teleporter_count > 0 {
@@ -5300,6 +5948,7 @@ impl World {
                         }
                         self.emit_damage_audio(ti, prev_sh, prev_hp);
                         if prev_hp > 0.0 && self.bipeds[ti].health <= 0.0 {
+                            self.ai[ti].flood_perma_kill = true;
                             self.record_kill_and_blood(owner_idx, ti, col);
                         }
                     }
@@ -5586,7 +6235,17 @@ impl World {
                     let (core_r, blast_r) = if is_plasma { (0.50f32, 2.00f32) } else { (0.50f32, 2.50f32) };
                     let base_dmg = 155.0f32;
                     for bi in 0..MAX_BIPEDS {
-                        if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, bi) {
+                        if !self.bipeds[bi].active || self.is_blocked_friendly_fire(owner_idx, bi) {
+                            continue;
+                        }
+                        if self.bipeds[bi].health <= 0.0 {
+                            if self.ai[bi].flood_feign_ticks > 0 {
+                                let bp = self.bipeds[bi].pos;
+                                let (dx, dy, dz) = (bp[0] - p.pos[0], bp[1] - p.pos[1], bp[2] - p.pos[2]);
+                                if dx * dx + dy * dy + dz * dz < blast_r * blast_r {
+                                    self.mutilate_feigning_flood_corpse(owner_idx, bi, bp, col);
+                                }
+                            }
                             continue;
                         }
                         let dx = self.bipeds[bi].pos[0] - p.pos[0];
@@ -5613,13 +6272,17 @@ impl World {
                                 let t = ((blast_r - d) / (blast_r - core_r)).clamp(0.0, 1.0);
                                 t * (0.60 + 0.40 * t)
                             };
-                            let is_camp = !duel
-                                && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id);
-                            let ai_grenade_scale = if is_camp && owner_idx != self.player_index {
+                            let is_camp = (!duel
+                                && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id))
+                                || self.firefight.active;
+                            let owner_is_enemy_ai = owner_idx < MAX_BIPEDS
+                                && !self.bipeds[owner_idx].is_player
+                                && self.ai[owner_idx].enabled;
+                            let ai_grenade_scale = if is_camp && owner_is_enemy_ai {
                                 if owner_team == self.bipeds[bi].team {
-                                    // Campaign friendly-fire AI grenades (e.g. Marines on b30 beach) never squad-wipe teammates or player!
+                                    // Campaign / Firefight friendly-fire AI grenades never squad-wipe teammates or allies!
                                     0.12f32
-                                } else if bi == self.player_index {
+                                } else if self.bipeds[bi].is_player {
                                     match self.difficulty {
                                         pack_format::campaign::Difficulty::Easy => 0.35f32,
                                         pack_format::campaign::Difficulty::Normal => 0.56f32,
@@ -5640,7 +6303,7 @@ impl World {
                                 1.0f32
                             };
                             let dmg = if direct_stick {
-                                if is_camp && owner_idx != self.player_index && owner_team == self.bipeds[bi].team {
+                                if is_camp && owner_is_enemy_ai && owner_team == self.bipeds[bi].team {
                                     32.0
                                 } else {
                                     260.0
@@ -5663,6 +6326,7 @@ impl World {
                             self.bipeds[bi].vel[2] += (dz * inv_d + 0.48) * imp;
                             self.bipeds[bi].on_ground = false;
                             if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                                self.ai[bi].flood_perma_kill = true;
                                 let gpow = if direct_stick { 1.25 } else if is_plasma { 1.12 } else { 1.05 };
                                 self.launch_explosive_death(bi, p.pos, falloff, gpow);
                             }
@@ -5675,10 +6339,9 @@ impl World {
                             if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
                                 self.record_kill_and_blood(owner_idx, bi, col);
                             } else if self.bipeds[bi].shield <= 0.0 {
-                                let is_al = self.bipeds[bi].has_alien_blood();
-                                self.spawn_blood_splatter(
+                                self.spawn_blood_splatter_for(
+                                    bi,
                                     [self.bipeds[bi].pos[0], self.bipeds[bi].pos[1], self.bipeds[bi].pos[2] + 0.42],
-                                    is_al,
                                     false,
                                     col,
                                 );
@@ -5848,7 +6511,11 @@ impl World {
                             continue;
                         }
                         let (z_lo, z_hi, base_hr, _, _, _) = tb.hit_capsule();
-                        let hit_r = if !duel && bi == self.player_index && owner_idx != self.player_index {
+                        let ai_shooting_player = tb.is_player
+                            && owner_idx < MAX_BIPEDS
+                            && !self.bipeds[owner_idx].is_player
+                            && self.ai[owner_idx].enabled;
+                        let hit_r = if (!duel || self.firefight.active) && ai_shooting_player {
                             base_hr.min(0.24)
                         } else {
                             base_hr.max(0.32)
@@ -5960,7 +6627,17 @@ impl World {
                         let blast_r = 4.20f32;
                         let core_r = 1.45f32;
                         for bi in 0..MAX_BIPEDS {
-                            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, bi) {
+                            if !self.bipeds[bi].active || self.is_blocked_friendly_fire(owner_idx, bi) {
+                                continue;
+                            }
+                            if self.bipeds[bi].health <= 0.0 {
+                                if self.ai[bi].flood_feign_ticks > 0 {
+                                    let bp = self.bipeds[bi].pos;
+                                    let (dx, dy, dz) = (bp[0] - ep[0], bp[1] - ep[1], bp[2] - ep[2]);
+                                    if dx * dx + dy * dy + dz * dz < blast_r * blast_r {
+                                        self.mutilate_feigning_flood_corpse(owner_idx, bi, bp, col);
+                                    }
+                                }
                                 continue;
                             }
                             let bp = self.bipeds[bi].pos;
@@ -5986,9 +6663,12 @@ impl World {
                                 } else {
                                     ((blast_r - d) / (blast_r - core_r)).clamp(0.0, 1.0)
                                 };
+                                let owner_is_ai = owner_idx < MAX_BIPEDS
+                                    && !self.bipeds[owner_idx].is_player
+                                    && self.ai[owner_idx].enabled;
                                 let dmg = if bi == owner_idx {
                                     240.0 * falloff
-                                } else if !duel && bi == self.player_index {
+                                } else if self.bipeds[bi].is_player && owner_is_ai && (!duel || self.firefight.active) {
                                     230.0 * falloff * self.enemy_damage_multiplier()
                                 } else {
                                     340.0 * falloff
@@ -6010,6 +6690,7 @@ impl World {
                                     self.notify_ai_damaged(bi, owner_idx, dmg, ps);
                                 }
                                 if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                                    self.ai[bi].flood_perma_kill = true;
                                     self.launch_explosive_death(bi, ep, falloff, 1.35);
                                 }
                                 self.emit_damage_audio(bi, ps, ph);
@@ -6061,7 +6742,17 @@ impl World {
                         let blast_r = 2.65f32;
                         let max_player_dmg = 56.0 * self.enemy_damage_multiplier();
                         for bi in 0..MAX_BIPEDS {
-                            if !self.bipeds[bi].active || self.bipeds[bi].health <= 0.0 || self.is_blocked_friendly_fire(owner_idx, bi) {
+                            if !self.bipeds[bi].active || self.is_blocked_friendly_fire(owner_idx, bi) {
+                                continue;
+                            }
+                            if self.bipeds[bi].health <= 0.0 {
+                                if self.ai[bi].flood_feign_ticks > 0 {
+                                    let bp = self.bipeds[bi].pos;
+                                    let (dx, dy, dz) = (bp[0] - ep[0], bp[1] - ep[1], bp[2] - ep[2]);
+                                    if dx * dx + dy * dy + dz * dz < blast_r * blast_r {
+                                        self.mutilate_feigning_flood_corpse(owner_idx, bi, bp, col);
+                                    }
+                                }
                                 continue;
                             }
                             let bp = self.bipeds[bi].pos;
@@ -6083,7 +6774,7 @@ impl World {
                             };
                             if !fr_blocked {
                                 let falloff = 1.0 - (d / blast_r);
-                                let dmg = if bi == self.player_index {
+                                let dmg = if self.bipeds[bi].is_player {
                                     max_player_dmg * falloff
                                 } else {
                                     78.0 * falloff
@@ -6103,6 +6794,7 @@ impl World {
                                     self.notify_ai_damaged(bi, owner_idx, dmg, ps);
                                 }
                                 if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
+                                    self.ai[bi].flood_perma_kill = true;
                                     self.launch_explosive_death(bi, ep, falloff, 1.08);
                                 }
                                 self.emit_damage_audio(bi, ps, ph);
@@ -6167,9 +6859,13 @@ impl World {
                             }
                         }
                         let shooter_wk = if owner_idx < MAX_BIPEDS { self.ai[owner_idx].weapon_kind } else { 0 };
+                        let owner_is_enemy_ai = owner_idx < MAX_BIPEDS
+                            && !self.bipeds[owner_idx].is_player
+                            && self.ai[owner_idx].enabled;
+                        let target_is_player = self.bipeds[bi].is_player;
                         let is_camp_ai = !duel
                             && !pack_format::campaign::MpMatchConfig::is_mp_mission(self.script_vm.mission_id)
-                            && owner_idx != self.player_index;
+                            && owner_is_enemy_ai;
                         let camp_player_scale = if is_camp_ai {
                             match self.difficulty {
                                 pack_format::campaign::Difficulty::Easy => 0.72f32,
@@ -6181,28 +6877,37 @@ impl World {
                             1.0f32
                         };
                         let dmg = if is_emp {
-                            if bi == self.player_index { 8.0 * self.enemy_damage_multiplier() * camp_player_scale } else { 18.0 }
+                            if target_is_player && owner_is_enemy_ai {
+                                8.0 * self.enemy_damage_multiplier() * camp_player_scale
+                            } else {
+                                18.0
+                            }
                         } else if is_needle {
-                            if !duel && bi == self.player_index {
+                            if (!duel || self.firefight.active) && target_is_player && owner_is_enemy_ai {
                                 2.6 * self.enemy_damage_multiplier() * camp_player_scale
                             } else if is_camp_ai && self.bipeds[bi].team == ai::TEAM_HUMAN {
                                 3.6
                             } else {
                                 6.5
                             }
-                        } else if effects.is_some()
-                            && matches!(p.kind, ProjectileKind::Bullet | ProjectileKind::PlasmaBolt)
-                        {
-                            // Authoritative MP vehicle weapons: Warthog LAAG Chaingun (12.0) & Ghost Plasma (10.0).
-                            if p.kind == ProjectileKind::PlasmaBolt { 10.0 } else { 12.0 }
-                        } else if bi == self.player_index && owner_idx != self.player_index {
+                        } else if target_is_player && owner_is_enemy_ai {
+                            let is_flood_shooter =
+                                owner_idx < MAX_BIPEDS && ai::is_flood_actor(self.ai[owner_idx].actor_kind);
                             let base = match shooter_wk {
                                 4 => 18.0, // Sniper Rifle
+                                7 if is_flood_shooter => 1.3, // Flood Shotgun pellet (5 pellets/blast)
                                 1 => 3.2,  // M6D Pistol
                                 _ if p.kind == ProjectileKind::PlasmaBolt => 3.0,
                                 _ => 2.5,  // Assault Rifle
                             };
-                            base * self.enemy_damage_multiplier() * camp_player_scale
+                            let flood_scale = if is_flood_shooter { 0.52 } else { 1.0 };
+                            base * self.enemy_damage_multiplier() * camp_player_scale * flood_scale
+                        } else if effects.is_some()
+                            && !owner_is_enemy_ai
+                            && matches!(p.kind, ProjectileKind::Bullet | ProjectileKind::PlasmaBolt)
+                        {
+                            // Authoritative MP vehicle weapons: Warthog LAAG Chaingun (12.0) & Ghost Plasma (10.0).
+                            if p.kind == ProjectileKind::PlasmaBolt { 10.0 } else { 12.0 }
                         } else if is_camp_ai && self.bipeds[bi].team == ai::TEAM_HUMAN {
                             // Campaign Covenant vs Marines: keep beach/corridor Marines alive and fighting alongside Chief!
                             let m_scale = match self.difficulty {
@@ -6261,6 +6966,10 @@ impl World {
                             } else {
                                 self.bipeds[bi].apply_damage_ext(dmg, from_player);
                             }
+                            if matches!(p.kind, ProjectileKind::PlasmaBolt | ProjectileKind::OverchargedPlasma) {
+                                // Retail Halo CE Plasma Bolt stun (`units.c:5586`, 0.15s = 5 ticks)
+                                self.bipeds[bi].stun_ticks = self.bipeds[bi].stun_ticks.max(5);
+                            }
                             if is_needle {
                                 contact(owner_idx, bi);
                                 self.bipeds[bi].stuck_needles = self.bipeds[bi].stuck_needles.saturating_add(1).min(12);
@@ -6286,8 +6995,7 @@ impl World {
                         if ph > 0.0 && self.bipeds[bi].health <= 0.0 {
                             self.record_kill_and_blood(owner_idx, bi, col);
                         } else if self.bipeds[bi].shield <= 0.0 {
-                            let is_al = self.bipeds[bi].has_alien_blood();
-                            self.spawn_blood_splatter(hp, is_al, false, col);
+                            self.spawn_blood_splatter_for(bi, hp, false, col);
                         }
                         if is_needle {
                             self.impact(&mut effects, ImpactKind::NeedleHit, hp, [0.; 3]);
@@ -7605,6 +8313,7 @@ impl World {
         self.step_multiplayer_slayer_with_col(None);
     }
 
+    #[inline(never)]
     pub fn step_multiplayer_slayer_with_col(&mut self, col: Option<CollisionWorld<'_>>) {
         self.mp_round_restarted = false;
         let mid = self.script_vm.mission_id;
@@ -8265,45 +8974,114 @@ mod tests {
 
         assert!(w_psp.aim_assist_active);
         assert!(w_psp.last_shot_hit);
-        assert!((w_psp.bipeds[t_psp].shield - (75.0 - WEAPON_AR.damage * 0.5)).abs() < 1e-3);
+        assert!((w_psp.bipeds[t_psp].shield - (75.0 - WEAPON_AR.damage)).abs() < 1e-3);
         assert_eq!(w_psp.player().weapons[0].mag_ammo, 59);
     }
 
     #[test]
     fn ar_and_plasma_rifle_retail_shield_health_multipliers() {
-        // AR: 0.5x vs shield, 1.0x vs health.
+        // Exact retail `bloodgulch.map`: MA5B AR = 10.0 base, 1.0x vs cyborg_shield, 1.0x vs cyborg_armor.
         let mut b = Biped::human([0.0, 0.0, 0.0], 0.0);
         b.shield = 75.0;
         b.health = 75.0;
-        let d_sh = b.apply_split_damage(WEAPON_AR.damage, 0.5, 1.0);
-        assert!((d_sh - 4.75).abs() < 1e-3);
-        assert!((b.shield - 70.25).abs() < 1e-3);
+        let d_sh = b.apply_split_damage(WEAPON_AR.damage, 1.0, 1.0);
+        assert!((d_sh - 10.0).abs() < 1e-3);
+        assert!((b.shield - 65.0).abs() < 1e-3);
         assert!((b.health - 75.0).abs() < 1e-3);
         b.shield = 0.0;
-        let d_hp = b.apply_split_damage(WEAPON_AR.damage, 0.5, 1.0);
-        assert!((d_hp - 9.5).abs() < 1e-3);
-        assert!((b.health - 65.5).abs() < 1e-3);
+        let d_hp = b.apply_split_damage(WEAPON_AR.damage, 1.0, 1.0);
+        assert!((d_hp - 10.0).abs() < 1e-3);
+        assert!((b.health - 65.0).abs() < 1e-3);
 
-        // Plasma Rifle: 2.0x vs shield, 0.5x vs body health, 2.0x HS (1.0x net vs unshielded head).
+        // Exact retail `bloodgulch.map`: Plasma Rifle = 13.0 base, 2.0x vs shield (26.0), 0.5x vs body (6.5), 2.0x MP HS (13.0).
         let mut p = Biped::human([0.0, 0.0, 0.0], 0.0);
         p.shield = 75.0;
         p.health = 75.0;
         let p_sh = p.apply_split_damage(WEAPON_PLASMA_RIFLE.damage, 2.0, 0.5);
-        assert!((p_sh - 19.0).abs() < 1e-3);
-        assert!((p.shield - 56.0).abs() < 1e-3);
+        assert!((p_sh - 26.0).abs() < 1e-3);
+        assert!((p.shield - 49.0).abs() < 1e-3);
         assert!((p.health - 75.0).abs() < 1e-3);
-        // Shield-break bleed-through: 1 shield left absorbs 1/19th of the bolt, leaving ~4.5 body HP dmg (not 18!).
+        // Shield-break bleed-through: 1 shield left absorbs 1/26th of the bolt, leaving ~6.25 body HP dmg!
         p.shield = 1.0;
         p.health = 75.0;
         p.apply_split_damage(WEAPON_PLASMA_RIFLE.damage, 2.0, 0.5);
         assert_eq!(p.shield, 0.0);
-        assert!((p.health - (75.0 - 9.5 * (18.0 / 19.0) * 0.5)).abs() < 1e-3);
-        // Unshielded body (0.5x) vs headshot (0.5x * 2.0x = 1.0x).
+        assert!((p.health - (75.0 - 13.0 * (25.0 / 26.0) * 0.5)).abs() < 1e-3);
+        // Unshielded body (0.5x = 6.5) vs MP headshot (0.5x * 2.0x = 13.0).
         p.health = 75.0;
         p.apply_split_damage(WEAPON_PLASMA_RIFLE.damage, 2.0, 0.5);
-        assert!((p.health - 70.25).abs() < 1e-3);
+        assert!((p.health - 68.5).abs() < 1e-3);
         p.apply_split_damage(WEAPON_PLASMA_RIFLE.damage, 2.0, 0.5 * 2.0);
-        assert!((p.health - 60.75).abs() < 1e-3);
+        assert!((p.health - 55.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn mp_halo_ce_weapon_ttk_stun_crouch_jump_and_biped_collision_parity() {
+        let floor = [
+            make_collision_tri([-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0]),
+            make_collision_tri([-20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]),
+        ];
+
+        // 1. M6D Pistol iconic Halo CE 3-shot headshot kill (2 body + 1 head = dead!) & 5-shot body kill!
+        let mut w = World::new([0.0, 0.0, 0.0], 0.0);
+        w.bipeds[0].active_weapon = 1; // M6D Pistol
+        w.bipeds[0].weapons[1] = WeaponSlot { kind: WeaponKind::Pistol, mag_ammo: 12, reserve_ammo: 108 };
+        let ti = w.spawn_biped([6.0, 0.0, 0.0], core::f32::consts::PI).unwrap();
+        w.bipeds[ti].shield = 75.0;
+        w.bipeds[ti].health = 75.0;
+        // Aim dead-on at target's head (eye=0.62, head_z=0.58)
+        for shot in 1..=3 {
+            w.bipeds[0].fire_cooldown = 0;
+            w.bipeds[0].weapon_bloom = 0.0;
+            w.bipeds[0].pitch = 0.0;
+            w.tick_controls(ControlValues { fire: true, ..Default::default() }, &floor);
+            if shot < 3 {
+                assert!(w.bipeds[ti].health > 0.0, "Pistol should NOT kill in {} shots", shot);
+            }
+        }
+        assert!(w.bipeds[ti].health <= 0.0, "Retail Halo CE M6D Pistol MUST 3-shot headshot kill! sh={} hp={}", w.bipeds[ti].shield, w.bipeds[ti].health);
+
+        // 2. Plasma Rifle retail 26 shield dmg + Plasma Stun (stun_ticks > 0 slows movement!)
+        let mut wp = World::new([0.0, 0.0, 0.0], 0.0);
+        wp.bipeds[0].weapons[0] = WeaponSlot { kind: WeaponKind::PlasmaRifle, mag_ammo: 100, reserve_ammo: 0 };
+        let tp = wp.spawn_biped([5.0, 0.0, 0.0], core::f32::consts::PI).unwrap();
+        wp.bipeds[tp].shield = 75.0;
+        wp.tick_controls(ControlValues { fire: true, ..Default::default() }, &floor);
+        assert!(wp.bipeds[tp].shield <= 49.5, "Plasma Rifle must deal 26.0 shield dmg per bolt, got sh={}", wp.bipeds[tp].shield);
+        assert!(wp.bipeds[tp].stun_ticks >= 4, "Plasma Rifle hit must apply Halo CE Plasma Stun!");
+
+        // 3. Sniper Rifle retail 101.0 body shot bleedthrough (strips 75 shield + 26 HP -> 49 HP left!)
+        let mut sb = Biped::human([0.0, 0.0, 0.0], 0.0);
+        sb.apply_damage(WEAPON_SNIPER.damage);
+        assert_eq!(sb.shield, 0.0);
+        assert!((sb.health - 49.0).abs() < 1e-3, "Sniper body shot must deal 101.0 (26 HP bleedthrough), hp={}", sb.health);
+
+        // 4. Mid-air Halo CE Crouch-Jump tucks feet up +0.22 wu ONCE per jump (zero double-tuck exploit!)
+        let mut wc = World::new([0.0, 0.0, 0.0], 0.0);
+        wc.bipeds[0].on_ground = false;
+        wc.bipeds[0].pos = [0.0, 0.0, 1.0];
+        let z0 = wc.bipeds[0].pos[2];
+        wc.bipeds[0].apply_look(ControlValues { crouch: true, ..Default::default() }, false);
+        let z1 = wc.bipeds[0].pos[2];
+        assert!((z1 - (z0 + (PLAYER_HEIGHT_STAND - PLAYER_HEIGHT_CROUCH))).abs() < 1e-4, "Mid-air crouch must tuck feet +0.22 wu");
+        wc.bipeds[0].apply_look(ControlValues { crouch: false, ..Default::default() }, false);
+        wc.bipeds[0].apply_look(ControlValues { crouch: true, ..Default::default() }, false);
+        assert!((wc.bipeds[0].pos[2] - z1).abs() < 1e-4, "Mid-air crouch spam must NEVER double-tuck!");
+
+        // 5. Solid Biped-vs-Biped collision separates overlapping Spartans & supports head-standing!
+        let mut wb = World::new([0.0, 0.0, 0.0], 0.0);
+        let b2 = wb.spawn_biped([0.10, 0.0, 0.0], 0.0).unwrap();
+        wb.tick_controls(ControlValues::default(), &floor);
+        let sep = (wb.bipeds[b2].pos[0] - wb.bipeds[0].pos[0]).abs();
+        assert!(sep > 0.25, "Overlapping Spartans must separate solidly instead of ghosting! sep={}", sep);
+
+        // Head-standing: biped 0 landing on top of biped 2 stands cleanly on their head!
+        wb.bipeds[0].pos = [wb.bipeds[b2].pos[0], wb.bipeds[b2].pos[1], PLAYER_HEIGHT_STAND - 0.02];
+        wb.bipeds[0].vel = [0.0, 0.0, -0.5];
+        wb.bipeds[0].on_ground = false;
+        wb.tick_controls(ControlValues::default(), &floor);
+        assert!(wb.bipeds[0].on_ground, "Standing on another Spartan's head must set on_ground!");
+        assert!((wb.bipeds[0].pos[2] - PLAYER_HEIGHT_STAND).abs() < 0.08, "Head-stand Z must rest at standing height, got {}", wb.bipeds[0].pos[2]);
     }
 }
 
@@ -9890,9 +10668,31 @@ impl World {
     }
 
     pub fn spawn_enemy_weapon_drop(&mut self, pos: [f32; 3], actor_kind: u8, weapon_kind: u8) {
-        use pack_format::prop_pack::{EQIP_SUB_PLASMA_GRENADE, WEAP_SUB_NEEDLER, WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE};
+        use pack_format::prop_pack::{
+            EQIP_SUB_PLASMA_GRENADE, WEAP_SUB_AR, WEAP_SUB_NEEDLER, WEAP_SUB_PISTOL,
+            WEAP_SUB_PLASMA_PISTOL, WEAP_SUB_PLASMA_RIFLE, WEAP_SUB_ROCKET, WEAP_SUB_SHOTGUN,
+        };
+        if matches!(actor_kind, ai::ACTOR_FLOOD_CARRIER | ai::ACTOR_FLOOD_INFECTION)
+            || (ai::is_flood_combat_actor(actor_kind) && weapon_kind > 7)
+        {
+            self.enemy_kills_count = self.enemy_kills_count.wrapping_add(1);
+            return;
+        }
         let bsp_bit = 1u16 << (self.script_vm.current_bsp.min(15) as u16);
-        let (wsub, midx, loaded, res) = if weapon_kind == 5 && self.needler_model_idx != u16::MAX {
+        let (wsub, midx, loaded, res) = if ai::is_flood_combat_actor(actor_kind) {
+            match weapon_kind {
+                7 if self.shotgun_model_idx != u16::MAX => (WEAP_SUB_SHOTGUN, self.shotgun_model_idx, 6u16, 12u16),
+                6 if self.rocket_model_idx != u16::MAX => (WEAP_SUB_ROCKET, self.rocket_model_idx, 2u16, 2u16),
+                0 if self.pickup_model_idx[0] != u16::MAX => (WEAP_SUB_AR, self.pickup_model_idx[0], 32u16, 60u16),
+                1 if self.pickup_model_idx[1] != u16::MAX => (WEAP_SUB_PISTOL, self.pickup_model_idx[1], 12u16, 24u16),
+                2 if self.pickup_model_idx[2] != u16::MAX => (WEAP_SUB_PLASMA_RIFLE, self.pickup_model_idx[2], 55u16, 0u16),
+                5 if self.needler_model_idx != u16::MAX => (WEAP_SUB_NEEDLER, self.needler_model_idx, 16u16, 20u16),
+                _ => {
+                    self.enemy_kills_count = self.enemy_kills_count.wrapping_add(1);
+                    return;
+                }
+            }
+        } else if weapon_kind == 5 && self.needler_model_idx != u16::MAX {
             (WEAP_SUB_NEEDLER, self.needler_model_idx, 20u16, 40u16)
         } else if actor_kind == ai::ACTOR_ELITE || weapon_kind == 2 {
             (WEAP_SUB_PLASMA_RIFLE, self.pickup_model_idx[2], 65u16, 0u16)
@@ -10313,13 +11113,14 @@ impl World {
                 }
             } else if d2 <= 0.95 * 0.95 {
                 let item = &mut self.pickups[idx];
-                if let Some((kind, sub, ticks)) = props::take_supply(&self.gameplay, &mut self.bipeds[pi], item) {
+                if let Some((kind, sub, ticks, gained)) = props::take_supply(&self.gameplay, &mut self.bipeds[pi], item) {
                     if is_mp && !item.active && !pk.is_dynamic_drop {
                         item.respawn_ticks = Self::mp_pickup_respawn_ticks(pk.is_weapon, pk.subtype);
                     }
                     self.pickup_hud.flash_kind = kind;
                     self.pickup_hud.flash_equip_sub = sub;
                     self.pickup_hud.flash_ticks = ticks;
+                    self.pickup_hud.flash_amount = gained;
                     props::pickup_sound(&mut self.audio_queue, kind);
                 }
             }
@@ -10380,6 +11181,7 @@ impl World {
                 self.pickup_hud.flash_kind = 5;
                 self.pickup_hud.flash_weapon_sub = new_pk.subtype;
                 self.pickup_hud.flash_ticks = 65;
+                self.pickup_hud.flash_amount = 1;
             }
         }
     }

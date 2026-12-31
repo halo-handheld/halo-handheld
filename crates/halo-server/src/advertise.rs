@@ -4,7 +4,7 @@ use halo_net::directory::{self as wire, Info, Message::*, MAX_PACKET};
 use std::net::{SocketAddr, ToSocketAddrs};
 
 pub(super) struct Advertiser {
-    pub name: [u8; 16],
+    pub name: [u8; wire::NAME_LEN],
     pub region: u8,
     pub master_host: Option<String>,
     pub master: Option<SocketAddr>,
@@ -34,10 +34,10 @@ impl Advertiser {
         secret: Option<Vec<u8>>,
     ) -> Result<Self, String> {
         let name = name.trim();
-        if name.is_empty() || name.len() > 16 || !name.bytes().all(|c| (32..=126).contains(&c)) {
-            return Err("Name must be 1-16 printable ASCII characters".into());
+        if name.is_empty() || name.len() > wire::NAME_LEN || !name.bytes().all(|c| (32..=126).contains(&c)) {
+            return Err(format!("Name must be 1-{} printable ASCII characters", wire::NAME_LEN));
         }
-        let mut label = [b' '; 16];
+        let mut label = [b' '; wire::NAME_LEN];
         label[..name.len()].copy_from_slice(name.as_bytes());
         label.make_ascii_uppercase();
         let region = wire::REGIONS

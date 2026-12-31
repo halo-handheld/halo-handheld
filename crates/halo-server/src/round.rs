@@ -93,7 +93,7 @@ impl Inputs {
 }
 
 pub struct Round<'a> {
-    duel: Duel<'a>,
+    pub(crate) duel: Duel<'a>,
     nav: &'a [PackNavNode],
     mode: MpMode,
     score_limit: u16,
@@ -190,11 +190,15 @@ impl<'a> Round<'a> {
         tickets: [Option<LoadTicket>; MAX_PLAYERS],
         nonce: u32,
     ) -> Self {
+        let sim_count = player_count.max(2);
         let starts = duel.dedicated_arena_starts(nonce);
         let active_mask = ((1u16 << player_count) - 1) as u8;
         let mode = duel.world().mp_config.mode;
         let score_limit = duel.world().mp_config.score_limit;
         let bot_mask = seed_bot_mask & active_mask;
+        for s in player_count..sim_count {
+            duel.deactivate_seat(s);
+        }
         for s in 0..player_count {
             if (bot_mask & (1 << s)) != 0 {
                 duel.set_seat_bot(s, true);
@@ -208,7 +212,7 @@ impl<'a> Round<'a> {
             max_players: max_players.clamp(2, MAX_PLAYERS),
             bot_backfill,
             seed_target,
-            player_count,
+            player_count: sim_count,
             active_mask,
             team_mask,
             bot_mask,
@@ -367,8 +371,8 @@ impl<'a> Round<'a> {
         if humans == 0 {
             return false;
         }
-        // A sole human can wait in Warmup indefinitely; Warmup never needs opponents.
-        if self.phase == RoundPhase::Warmup {
+        // A sole human can wait in Warmup indefinitely or fight solo in Co-op Firefight while seats 2..4 stay open for JIP.
+        if self.phase == RoundPhase::Warmup || self.mode.is_firefight() {
             return true;
         }
         if self.bot_backfill || self.seed_target > 0 {
@@ -407,6 +411,9 @@ impl<'a> Round<'a> {
         }
         if self.human_count() >= self.max_players {
             return false;
+        }
+        if self.mode.is_firefight() {
+            return !self.duel.world().firefight.game_over;
         }
         // Lock out JIP in the final stretch so late joiners never load directly into Game Over.
         let lock_margin = if self.mode == MpMode::CaptureTheFlag {
@@ -954,12 +961,11 @@ impl<'a> Round<'a> {
             let mut inputs = [Movement::default(); MAX_PLAYERS];
             const AFK_WARN_TICKS: u32 = 30 * 45;
             const AFK_KICK_TICKS: u32 = 30 * 60;
-            // No AFK kick in team bot play or solo human-vs-bots matches.
+            // No AFK kick in team bot play, solo human-vs-bots, solo Warmup, or solo Firefight.
             let skip_afk = (self.bot_mask != 0
                 && (self.duel.world().mp_config.mode.is_team()
                     || self.human_mask().count_ones() <= 1))
-                // A lone human waiting for an opponent in Warmup is not AFK.
-                || (self.phase == RoundPhase::Warmup && self.human_count() <= 1);
+                || ((self.phase == RoundPhase::Warmup || self.mode.is_firefight()) && self.human_count() <= 1);
             for i in 0..self.player_count {
                 if (self.active_mask & (1 << i)) == 0 {
                     continue;
@@ -1053,6 +1059,9 @@ impl<'a> Round<'a> {
             {
                 return Step::Abort;
             }
+            if self.mode.is_firefight() {
+                self.duel.step_arena_firefight_ai(self.nav);
+            }
         }
         let tick = self.duel.world().tick_count;
         let b = &self.duel.world().bipeds;
@@ -1091,7 +1100,7 @@ impl<'a> Round<'a> {
                 .flatten()
                 .next()
             {
-                let res = if self.mode.is_objective() {
+                let res = if self.mode.is_objective() || self.mode.is_firefight() {
                     let winner = self.duel.world().mp_winner;
                     if winner >= 0 {
                         ArenaRoundResult::from_objective(

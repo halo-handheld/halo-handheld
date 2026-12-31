@@ -92,3 +92,49 @@ services:
       - "15"
       - "--countdown-secs"
       - "5"
+
+  # Co-op Firefight Lobby (1-4 Players): Covenant Firefight on Halo
+  halo-firefight:
+    <<: *halo-common
+    profiles: ["multi-lobby"]
+    container_name: halo-firefight
+    ports:
+      - "27404:27404/udp"
+    command:
+      - "--bind"
+      - "0.0.0.0:27404"
+      - "--packs"
+      - "/packs"
+      - "--name"
+      - "COVENANT FIREFIGHT"
+      - "--map"
+      - "ff_halo"
+      - "--mode"
+      - "firefight"
+      - "--max-players"
+      - "4"
+      - "--countdown-secs"
+      - "5"
+
+  # Co-op Firefight Lobby (1-4 Players): Flood Firefight on 343 Guilty Spark
+  halo-firefight-flood:
+    <<: *halo-common
+    profiles: ["multi-lobby"]
+    container_name: halo-firefight-flood
+    ports:
+      - "27405:27405/udp"
+    command:
+      - "--bind"
+      - "0.0.0.0:27405"
+      - "--packs"
+      - "/packs"
+      - "--name"
+      - "FLOOD FIREFIGHT"
+      - "--map"
+      - "ff_spark"
+      - "--mode"
+      - "firefight"
+      - "--max-players"
+      - "4"
+      - "--countdown-secs"
+      - "5"

@@ -285,10 +285,10 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
     draw(Panel(12, 44, 468, 186));
     for (x, title) in [
         (30, "SERVER"),
-        (169, "REGION"),
-        (243, "MAP"),
-        (354, "PLR"),
-        (396, "PING MS"),
+        (182, "REGION"),
+        (248, "MAP"),
+        (356, "PLR"),
+        (398, "PING MS"),
     ] {
         draw(Text(x, 50, HeaderInk, title));
     }
@@ -318,13 +318,13 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
         if b.scan.favorites.contains(&Some(r.address)) {
             draw(Text(21, y, Gold, "*"));
         }
-        draw(Column(32, y, 130, ink, r.info.title()));
-        draw(Text(169, y, ink, REGIONS[r.info.region as usize]));
+        draw(Column(32, y, 146, ink, if r.info.title() == "COVENANT FIREFIGHT" { "COV. FIREFIGHT" } else { r.info.title() }));
+        draw(Text(182, y, ink, REGIONS[r.info.region as usize]));
         if r.info.locked {
-            draw(LockIcon(226, y + 1));
+            draw(LockIcon(234, y + 1));
         }
         draw(Text(
-            243,
+            248,
             y,
             ink,
             match r.info.map {
@@ -335,20 +335,22 @@ pub(super) fn draw(menu: &MenuState, draw: &mut impl FnMut(Draw<'_>)) {
                 Map::Wizard => "WIZARD",
                 Map::Damnation => "DAMNATION",
                 Map::Sidewinder => "SIDEWINDER",
+                Map::FirefightHalo => "HALO",
+                Map::FirefightSpark => "343 SPARK",
             },
         ));
         let count = [b'0' + r.info.players, b'/', b'0' + r.info.capacity];
         draw(Text(
-            354,
+            356,
             y,
             ink,
             core::str::from_utf8(&count).unwrap_or(""),
         ));
         if !r.info.compatible() {
-            draw(Text(396, y, Gold, "UPDATE"));
+            draw(Text(398, y, Gold, "UPDATE"));
         } else if let Some(ms) = r.ping {
             draw(Text(
-                396,
+                398,
                 y,
                 match ms {
                     0..=80 => Good,
@@ -465,7 +467,7 @@ mod tests {
             (
                 SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, ip_last), 27400),
                 Info {
-                    name: *b"TEST SERVER     ",
+                    name: *b"TEST SERVER         ",
                     region: 1,
                     map,
                     players,
@@ -527,7 +529,7 @@ mod tests {
 
     fn info(locked: bool, players: u8, map: Map) -> Info {
         Info {
-            name: *b"PRIVATE ROOM    ",
+            name: *b"PRIVATE ROOM        ",
             region: 1,
             map,
             players,

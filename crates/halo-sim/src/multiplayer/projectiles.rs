@@ -73,26 +73,65 @@ pub(super) fn snapshot(w: &World) -> Option<Projectiles> {
 
 pub(super) fn snapshot_arena(w: &World, player_count: usize) -> Option<ArenaProjectiles> {
     let mut out = ArenaProjectiles::default();
+    let ff = w.firefight.active || w.mp_config.mode.is_firefight();
+    let mut slot_out = 0usize;
     for (i, p) in w.projectiles.iter().enumerate().filter(|(_, p)| p.active) {
-        if (p.owner_biped as usize) >= player_count {
+        let owner_seat = if (p.owner_biped as usize) < player_count {
+            p.owner_biped as u8
+        } else if ff {
+            // Covenant projectiles ride seat 7 (< MAX_PLAYERS) so all co-op clients see plasma bolts, needles & grenades!
+            (MAX_PLAYERS - 1) as u8
+        } else {
             return None;
-        }
-        *out.0.get_mut(i)? = Some(ArenaFlight {
-            kind: match p.kind {
-                ProjectileKind::Needle => Kind::Needle,
-                ProjectileKind::Rocket => Kind::Rocket,
-                ProjectileKind::SniperBullet => Kind::Sniper,
-                ProjectileKind::FragGrenade => Kind::FragGrenade,
-                ProjectileKind::PlasmaGrenade => Kind::PlasmaGrenade,
-                ProjectileKind::Bullet => Kind::Bullet,
-                ProjectileKind::PlasmaBolt => Kind::PlasmaBolt,
-                ProjectileKind::FuelRod => Kind::FuelRod,
-                _ => return None,
-            },
-            owner_seat: p.owner_biped as u8,
+        };
+        let target_slot = if ff {
+            if slot_out >= ARENA_SLOTS {
+                break;
+            }
+            let s = slot_out;
+            slot_out += 1;
+            s
+        } else {
+            i
+        };
+        let Some(dst) = out.0.get_mut(target_slot) else {
+            if ff {
+                break;
+            }
+            return None;
+        };
+        let kind = match p.kind {
+            ProjectileKind::Needle => Kind::Needle,
+            ProjectileKind::Rocket => Kind::Rocket,
+            ProjectileKind::SniperBullet => Kind::Sniper,
+            ProjectileKind::FragGrenade => Kind::FragGrenade,
+            ProjectileKind::PlasmaGrenade => Kind::PlasmaGrenade,
+            ProjectileKind::Bullet => Kind::Bullet,
+            ProjectileKind::PlasmaBolt => Kind::PlasmaBolt,
+            ProjectileKind::FuelRod => Kind::FuelRod,
+            _ => {
+                if ff {
+                    continue;
+                }
+                return None;
+            }
+        };
+        *dst = Some(ArenaFlight {
+            kind,
+            owner_seat,
             position: p.pos,
             velocity: p.vel,
-            remaining: p.fuse_ticks,
+            // Firefight AI uses range-based lifetimes. Only bound the replica's
+            // timer, leaving the authoritative projectile and damage unchanged.
+            remaining: if ff && p.owner_biped as usize >= player_count {
+                p.fuse_ticks.min(match kind {
+                    Kind::Needle => 42,
+                    Kind::Bullet | Kind::PlasmaBolt => 60,
+                    _ => u16::MAX,
+                })
+            } else {
+                p.fuse_ticks
+            },
         });
     }
     out.valid().then_some(out)
@@ -236,4 +275,26 @@ impl History {
     pub(super) fn previous(&self, index: usize) -> Option<[f32; 3]> {
         self.0.get(index).copied().flatten()
     }
+}
+
+#[test]
+fn firefight_long_ai_flights_preserve_authoritative_timers() {
+    let mut world = World::new([0.; 3], 0.);
+    world.firefight.active = true;
+    for (kind, lifetime, expected) in [
+        (ProjectileKind::PlasmaBolt, 107, 60),
+        (ProjectileKind::PlasmaBolt, 122, 60),
+        (ProjectileKind::Needle, 90, 42),
+        (ProjectileKind::Bullet, 180, 60),
+        (ProjectileKind::PlasmaBolt, 18, 18),
+    ] {
+        world.projectiles[0] = Projectile {
+            active: true, kind, owner_biped: 4, fuse_ticks: lifetime, ..Projectile::EMPTY
+        };
+        let snapshot = snapshot_arena(&world, 2).expect("Covenant shot must not cancel a round");
+        assert_eq!(snapshot.0[0].unwrap().remaining, expected);
+        assert_eq!(world.projectiles[0].fuse_ticks, lifetime);
+    }
+    world.firefight.active = false;
+    assert!(snapshot_arena(&world, 2).is_none());
 }

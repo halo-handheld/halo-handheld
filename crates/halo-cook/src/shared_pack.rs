@@ -16,7 +16,7 @@ use pack_format::{
     PackBspSwitch, PackCameraPoint, PackEncounter, PackEncountersHeader, PackFiringPos,
     PackLitSkinnedVertex, PackLitVertex, PackModel, PackModelPart, PackModelTexture,
     PackScriptEntry, PackScriptsHeader, PackSpawnPoint, PackSquad, PackTriggerVolume,
-    SharedPackHeader, PART_FLAG_CANNON, PART_FLAG_NORMALS, PART_FLAG_SKINNED, PART_FLAG_TURRET,
+    SharedPackHeader, PART_FLAG_NORMALS, PART_FLAG_SKINNED,
     SCRIPT_ACT_AI_PLACE, SCRIPT_ACT_SWITCH_BSP, SHARED_MAGIC, SHARED_VERSION,
 };
 use std::collections::BTreeMap;
@@ -104,11 +104,29 @@ pub fn cook_shared_pack(
     cook_shared_pack_with_extra(map, None, encounters, scripts)
 }
 
-/// Cook a lean standalone Firefight `shared.hpak` from `map`:
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedPackMode {
+    Full,
+    FirefightCovenant,
+    FirefightFlood,
+}
+
+/// Cook a lean standalone Covenant Firefight `shared.hpak` from `map`:
 /// ONLY Firefight combat models (FP weapons, Frag Grenade, Chief, Elite, Grunt, Jackal, Spirit Dropship) —
 /// ZERO Marines/soldiers, ZERO Crewmen/Captain, ZERO Pelican/Warthog/Banshee, ZERO campaign encounters/scripts!
 pub fn cook_firefight_shared_pack(map: &HaloMap) -> (Vec<u8>, SharedCookStats) {
-    cook_shared_pack_inner(map, None, None, None, true)
+    cook_shared_pack_inner(map, None, None, None, SharedPackMode::FirefightCovenant)
+}
+
+/// Cook a lean standalone Flood Firefight `shared.hpak` (`ff_spark`) from `c10.map` (+ optional sibling `c20.map`
+/// for retail Flood Carrier Form `characters\floodcarrier\floodcarrier`):
+/// ONLY FP weapons, Frag Grenade, Chief, Flood Combat Human, Flood Combat Elite, Flood Carrier, Flood Infection —
+/// ZERO Marines/soldiers, ZERO Covenant, ZERO campaign encounters/scripts!
+pub fn cook_firefight_spark_shared_pack(
+    map: &HaloMap,
+    c20_map: Option<&HaloMap>,
+) -> (Vec<u8>, SharedCookStats) {
+    cook_shared_pack_inner(map, c20_map, None, None, SharedPackMode::FirefightFlood)
 }
 
 /// Cook `shared.hpak` from `map`, optionally extracting cross-map retail models (e.g. Xbox `a30.map`
@@ -119,7 +137,7 @@ pub fn cook_shared_pack_with_extra(
     encounters: Option<&ScenarioEncounters>,
     scripts: Option<&ScenarioScripts>,
 ) -> (Vec<u8>, SharedCookStats) {
-    cook_shared_pack_inner(map, extra_map, encounters, scripts, false)
+    cook_shared_pack_inner(map, extra_map, encounters, scripts, SharedPackMode::Full)
 }
 
 fn cook_shared_pack_inner(
@@ -127,9 +145,9 @@ fn cook_shared_pack_inner(
     extra_map: Option<&HaloMap>,
     encounters: Option<&ScenarioEncounters>,
     scripts: Option<&ScenarioScripts>,
-    firefight_only: bool,
+    mode: SharedPackMode,
 ) -> (Vec<u8>, SharedCookStats) {
-    let ff_specs: &[(ModelId, &str, bool, i16)] = &[
+    let ff_cov_specs: &[(ModelId, &str, bool, i16)] = &[
         (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true, 0),
         (ModelId::PistolFp, "weapons\\pistol\\fp\\fp", true, 0),
         (ModelId::FragGrenade, "weapons\\frag grenade\\frag grenade", false, 0),
@@ -138,6 +156,16 @@ fn cook_shared_pack_inner(
         (ModelId::Jackal, "characters\\jackal\\jackal", false, 0),
         (ModelId::Cyborg, "characters\\cyborg\\cyborg", false, 0),
         (ModelId::CovenantDropship, "vehicles\\c_dropship\\c_dropship", false, 0),
+    ];
+    let ff_flood_specs: &[(ModelId, &str, bool, i16)] = &[
+        (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true, 0),
+        (ModelId::PistolFp, "weapons\\pistol\\fp\\fp", true, 0),
+        (ModelId::FragGrenade, "weapons\\frag grenade\\frag grenade", false, 0),
+        (ModelId::Cyborg, "characters\\cyborg\\cyborg", false, 0),
+        (ModelId::FloodCombatHuman, "characters\\floodcombat_human\\floodcombat_human", false, 0),
+        (ModelId::FloodCombatElite, "characters\\floodcombat elite\\floodcombat elite", false, 0),
+        (ModelId::FloodCarrier, "characters\\floodcarrier\\floodcarrier", false, 0),
+        (ModelId::FloodInfection, "characters\\flood_infection\\flood_infection", false, 0),
     ];
     let full_specs: &[(ModelId, &str, bool, i16)] = &[
         (ModelId::AssaultRifleFp, "weapons\\assault rifle\\fp\\fp", true, 0),
@@ -163,8 +191,16 @@ fn cook_shared_pack_inner(
         (ModelId::Scorpion, "vehicles\\scorpion\\scorpion_mp\\scorpion_mp", false, 0),
         // Oddball Skull 3P/floor objective model (`weapons\ball\ball`)
         (ModelId::Oddball, "weapons\\ball\\ball", false, 0),
+        (ModelId::FloodCombatHuman, "characters\\floodcombat_human\\floodcombat_human", false, 0),
+        (ModelId::FloodCombatElite, "characters\\floodcombat elite\\floodcombat elite", false, 0),
+        (ModelId::FloodCarrier, "characters\\floodcarrier\\floodcarrier", false, 0),
+        (ModelId::FloodInfection, "characters\\flood_infection\\flood_infection", false, 0),
     ];
-    let specs = if firefight_only { ff_specs } else { full_specs };
+    let specs = match mode {
+        SharedPackMode::Full => full_specs,
+        SharedPackMode::FirefightCovenant => ff_cov_specs,
+        SharedPackMode::FirefightFlood => ff_flood_specs,
+    };
 
     let mut extracted: Vec<(ModelId, bool, ExtractedModel)> = Vec::new();
     for &(id, path, is_fp_weapon, variant_num) in specs {
@@ -172,14 +208,15 @@ fn cook_shared_pack_inner(
             id,
             ModelId::Marine | ModelId::MarineUnarmored | ModelId::SergeantJohnson | ModelId::Crewman | ModelId::Captain
         );
-        // V2 Visual Fidelity: upgrade Covenant & Vehicles (Elites, Grunts, Jackals, Hunters, Warthog,
-        // Ghost, Banshee, Scorpion, Pelican, Dropship) from Medium LOD 2 -> High LOD 3.
+        // V2 Visual Fidelity: upgrade Covenant, Flood & Vehicles from Medium LOD 2 -> High LOD 3.
         let lod = if is_fp_weapon || id == ModelId::Cyborg || is_human_npc { 4 } else { 3 };
         let mut model = map.extract_model_with_lod(path, variant_num, lod);
         if model.as_ref().map_or(true, |m| m.triangles.is_empty()) && id == ModelId::Scorpion {
             model = map.extract_model_with_lod("vehicles\\scorpion\\scorpion", variant_num, lod);
         }
-        if model.as_ref().map_or(true, |m| m.triangles.is_empty()) && id == ModelId::Banshee {
+        if model.as_ref().map_or(true, |m| m.triangles.is_empty())
+            && matches!(id, ModelId::Banshee | ModelId::FloodCarrier)
+        {
             if let Some(em) = extra_map {
                 model = em.extract_model_with_lod(path, variant_num, lod);
             }
@@ -583,12 +620,21 @@ fn cook_shared_pack_inner(
             ModelId::Captain => Some(r"characters\captain\captain"),
             ModelId::Cyborg => Some(r"characters\cyborg\cyborg"),
             ModelId::Hunter => Some(r"characters\hunter\hunter"),
+            ModelId::FloodCombatHuman => Some(r"characters\floodcombat_human\floodcombat_human"),
+            ModelId::FloodCombatElite => Some(r"characters\floodcombat elite\floodcombat elite"),
+            ModelId::FloodCarrier => Some(r"characters\floodcarrier\floodcarrier"),
+            ModelId::FloodInfection => Some(r"characters\flood_infection\flood_infection"),
             _ => None,
         };
         let prefer_unarmed = matches!(*id, ModelId::Crewman | ModelId::Captain);
         let mut anim_clips = antr_path
             .map(|ap| extract_character_anims_styled(map, ap, m.nodes.len(), prefer_unarmed))
             .unwrap_or_default();
+        if anim_clips.is_empty() && *id == ModelId::FloodCarrier {
+            if let (Some(ap), Some(em)) = (antr_path, extra_map) {
+                anim_clips = extract_character_anims_styled(em, ap, m.nodes.len(), prefer_unarmed);
+            }
+        }
         if anim_clips.is_empty() && matches!(*id, ModelId::Crewman | ModelId::Marine | ModelId::MarineUnarmored | ModelId::SergeantJohnson) {
             anim_clips = extract_character_anims_styled(map, r"characters\marine\marine", m.nodes.len(), prefer_unarmed);
         }
@@ -598,6 +644,9 @@ fn cook_shared_pack_inner(
         // - `ModelId::Scorpion`: hull (`0`), turret (`1`: nodes 7..=8), and 90mm cannon/MG (`2`: nodes 9..=10)
         // - `ModelId::Banshee`: hull (`0`), hinged canopy `frame cab` (`1`: node 1), left rudder (`2`: node 2),
         //   and right rudder (`3`: node 3) for exact retail `stand closing`/`opening` + ±30° `vehicle steering`!
+        // - `ModelId::Warthog`: hull (`0`), LAAG turret mount+chain (`1`: nodes 1,7), pitching gun body (`2`: node 8),
+        //   spinning tri-barrels (`3`: node 13), and all 4 rolling/steering tires (`4=FL 15`, `5=FR 17`, `6=RL 14`, `7=RR 16`)!
+        // - `ModelId::Spirit`: hull (`0`), hinged bay doors (`1=left node 1`, `2=right node 2`, ±67.5° `stand opening`)!
         let part_group = |t: &ModelTriangle| -> u8 {
             if *id == ModelId::Scorpion {
                 let n0 = t.verts[0].node0;
@@ -623,6 +672,39 @@ fn cook_shared_pack_inner(
                     3 => 3,
                     _ => 0,
                 }
+            } else if *id == ModelId::Warthog {
+                let mut n = t.verts[0].node0;
+                if n == 0 {
+                    let n1 = t.verts[1].node0;
+                    let n2 = t.verts[2].node0;
+                    if n1 != 0 && n1 == n2 {
+                        n = n1;
+                    }
+                }
+                match n {
+                    1 | 7 => 1,  // `frame gun mount base`, `frame chain`
+                    8 => 2,      // `frame gun`
+                    13 => 3,     // `frame barrels`
+                    15 => 4,     // `frame left front tire`
+                    17 => 5,     // `frame right front tire`
+                    14 => 6,     // `frame left back tire`
+                    16 => 7,     // `frame right back tire`
+                    _ => 0,
+                }
+            } else if *id == ModelId::CovenantDropship {
+                let mut n = t.verts[0].node0;
+                if n == 0 {
+                    let n1 = t.verts[1].node0;
+                    let n2 = t.verts[2].node0;
+                    if n1 != 0 && n1 == n2 {
+                        n = n1;
+                    }
+                }
+                match n {
+                    1 => 1, // `frame bay_door_left`
+                    2 => 2, // `frame bay_door_right`
+                    _ => 0,
+                }
             } else {
                 0
             }
@@ -640,12 +722,7 @@ fn cook_shared_pack_inner(
                 .get(sh_idx)
                 .map(|s| map_shader_preset(s.surface_kind) as u8)
                 .unwrap_or(0);
-            let extra_flag = match tgroup {
-                1 => PART_FLAG_TURRET,
-                2 => PART_FLAG_CANNON,
-                3 => PART_FLAG_TURRET | PART_FLAG_CANNON,
-                _ => 0,
-            };
+            let extra_flag = pack_format::part_group_to_flags(tgroup);
             let split = split_tris_by_max_bones(&tris, MAX_GE_BONES_PER_PART);
             for (bones_vec, part_tris) in split {
                 align16(&mut buf);
@@ -825,12 +902,7 @@ fn cook_shared_pack_inner(
             for ((sh_idx, tgroup), tris_list) in lod1_by_sh {
                 let tex_idx = model_tex_maps[mi].get(sh_idx).copied().unwrap_or(u16::MAX);
                 let preset = m.shaders.get(sh_idx).map(|sh| map_shader_preset(sh.surface_kind) as u8).unwrap_or(0);
-                let l1_extra_flag = match tgroup {
-                    1 => PART_FLAG_TURRET,
-                    2 => PART_FLAG_CANNON,
-                    3 => PART_FLAG_TURRET | PART_FLAG_CANNON,
-                    _ => 0,
-                };
+                let l1_extra_flag = pack_format::part_group_to_flags(tgroup);
                 let subparts = if is_skinned {
                     split_tris_by_max_bones(&tris_list, MAX_GE_BONES_PER_PART)
                 } else {

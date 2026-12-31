@@ -3,7 +3,7 @@
 //! Also answers `HDIR` `VersionQuery` with the latest GitHub Release & minimum
 //! required version so PSP clients get instant update notifications (notify-only).
 use halo_net::{
-    directory::{self as wire, Info, Message::*, ReleaseNotice, LIMIT, MAX_PACKET},
+    directory::{self as wire, Info, Message::*, Proto, ReleaseNotice, LIMIT, MAX_PACKET},
     lobby::{GameVersion, GAME_VERSION, MIN_COMPAT_VERSION},
 };
 use std::{
@@ -184,8 +184,8 @@ fn github_poll_loop(
 }
 
 struct Registry {
-    live: BTreeMap<SocketAddrV4, (u64, Info)>,
-    pending: BTreeMap<SocketAddrV4, (u64, u64, Info)>,
+    live: BTreeMap<SocketAddrV4, (Proto, u64, Info)>,
+    pending: BTreeMap<SocketAddrV4, (Proto, u64, u64, Info)>,
     rates: BTreeMap<Ipv4Addr, (u64, u16)>,
     secret: Option<Vec<u8>>,
     tracker: ReleaseTracker,
@@ -219,17 +219,40 @@ impl Registry {
         Self::with_config(secret, ReleaseTracker::new(GAME_VERSION, None, None))
     }
 
-    fn current_release_notice(&self) -> ReleaseNotice {
-        let live_min = self
+    /// Compute the `ReleaseNotice` tailored to the querying client's directory protocol:
+    /// - `HDIR\x01` (`<= BETA 1.0.1`): while any `V1` server is still online, reports the `V1`
+    ///   minimum (so players see a non-blocking `NEW VERSION BETA 1.1.0 OUT!` banner and can still
+    ///   play on `1.0.1` servers); once all `V1` servers retire, automatically switches `minimum`
+    ///   to the `V2` minimum (`UPDATE REQUIRED: BETA 1.1.0`).
+    /// - `HDIR\x02` (`>= BETA 1.1.0`): reports the `V2` minimum and latest release.
+    fn release_notice_for(&self, proto: Proto) -> ReleaseNotice {
+        let v2_min = self
             .live
             .values()
-            .map(|(_, info)| info.minimum)
-            .max()
-            .unwrap_or(MIN_COMPAT_VERSION);
-        let latest = self.tracker.latest().max(live_min);
-        ReleaseNotice {
-            latest,
-            minimum: live_min,
+            .filter(|(p, _, _)| *p == Proto::V2)
+            .map(|(_, _, info)| info.minimum)
+            .min();
+        match proto {
+            Proto::V1 => {
+                let v1_min = self
+                    .live
+                    .values()
+                    .filter(|(p, _, _)| *p == Proto::V1)
+                    .map(|(_, _, info)| info.minimum)
+                    .min();
+                let minimum = v1_min.or(v2_min).unwrap_or(MIN_COMPAT_VERSION);
+                let latest = self
+                    .tracker
+                    .latest()
+                    .max(v2_min.unwrap_or(minimum))
+                    .max(minimum);
+                ReleaseNotice { latest, minimum }
+            }
+            Proto::V2 => {
+                let minimum = v2_min.unwrap_or(MIN_COMPAT_VERSION);
+                let latest = self.tracker.latest().max(minimum);
+                ReleaseNotice { latest, minimum }
+            }
         }
     }
 
@@ -257,8 +280,8 @@ impl Registry {
     }
 
     fn expire(&mut self, now: u64) {
-        self.live.retain(|_, (t, _)| now - *t < 45_000);
-        self.pending.retain(|_, (t, _, _)| now - *t < 4_000);
+        self.live.retain(|_, (_, t, _)| now - *t < 45_000);
+        self.pending.retain(|_, (_, t, _, _)| now - *t < 4_000);
         self.rates.retain(|_, (start, _)| now.saturating_sub(*start) < RATE_WINDOW_MS * 2);
     }
 
@@ -273,7 +296,7 @@ impl Registry {
             return None;
         }
         self.expire(now);
-        let (id, msg) = wire::decode(packet)?;
+        let (proto, id, msg) = wire::decode_any(packet)?;
         match msg {
             Register(info)
                 if !self.pending.contains_key(&source)
@@ -282,11 +305,14 @@ impl Registry {
             {
                 self.sequence = self.sequence.wrapping_add(1);
                 let token = self.random.hash_one((source, self.sequence, now));
-                self.pending.insert(source, (now, token, info));
-                Some(wire::encode(out, token, Challenge))
+                self.pending.insert(source, (proto, now, token, info));
+                Some(wire::encode_proto(out, proto, token, Challenge))
             }
             Ack => {
-                let (_, token, info) = *self.pending.get(&source)?;
+                let &(pending_proto, _, token, info) = self.pending.get(&source)?;
+                if pending_proto != proto {
+                    return None;
+                }
                 let expected = match self.secret.as_deref() {
                     Some(sec) => wire::sign_challenge(token, sec),
                     None => token,
@@ -294,8 +320,10 @@ impl Registry {
                 if expected == id {
                     self.pending.remove(&source);
                     if self.live.len() < LIMIT || self.live.contains_key(&source) {
-                        if self.live.insert(source, (now, info)).is_none() {
-                            println!("Listed {} at {source}", info.title());
+                        let prev = self.live.insert(source, (proto, now, info));
+                        if prev.is_none_or(|(p, _, _)| p != proto) {
+                            let tag = if proto == Proto::V1 { "v1" } else { "v2" };
+                            println!("Listed {} ({tag}) at {source}", info.title());
                         }
                     }
                 }
@@ -303,18 +331,47 @@ impl Registry {
             }
             Query => {
                 self.tracker.trigger_if_stale();
-                Some(wire::encode_list(
-                    out,
-                    id,
-                    self.live.iter().map(|(&addr, &(_, info))| (addr, info)),
-                ))
+                match proto {
+                    Proto::V2 => Some(wire::encode_list_proto(
+                        out,
+                        Proto::V2,
+                        id,
+                        self.live
+                            .iter()
+                            .filter(|(_, (p, _, _))| *p == Proto::V2)
+                            .map(|(&addr, &(_, _, info))| (addr, info)),
+                    )),
+                    // Dual-stack rollout for BETA 1.0.0 / 1.0.1 clients:
+                    // 1) List every live `V1` server first (fully joinable & prioritized in Quick Join).
+                    // 2) Follow with classic-map/mode `V2` servers (shown dimmed with gold `UPDATE`
+                    //    so players never think the directory is offline during or after cutover).
+                    Proto::V1 => {
+                        let v1_rows = self
+                            .live
+                            .iter()
+                            .filter(|(_, (p, _, _))| *p == Proto::V1)
+                            .map(|(&addr, &(_, _, info))| (addr, info));
+                        let v2_upgrade_rows = self
+                            .live
+                            .iter()
+                            .filter(|(_, (p, _, info))| *p == Proto::V2 && info.v1_representable())
+                            .map(|(&addr, &(_, _, info))| (addr, info));
+                        Some(wire::encode_list_proto(
+                            out,
+                            Proto::V1,
+                            id,
+                            v1_rows.chain(v2_upgrade_rows),
+                        ))
+                    }
+                }
             }
             VersionQuery => {
                 self.tracker.trigger_if_stale();
-                Some(wire::encode(
+                Some(wire::encode_proto(
                     out,
+                    proto,
                     id,
-                    VersionReply(self.current_release_notice()),
+                    VersionReply(self.release_notice_for(proto)),
                 ))
             }
             _ => None,
@@ -429,7 +486,7 @@ mod tests {
         let a = "127.0.0.1:27400".parse().unwrap();
         let b = "127.0.0.1:27401".parse().unwrap();
         let info = Info {
-            name: *b"LOCAL SLAYER    ",
+            name: *b"COVENANT FIREFIGHT  ",
             region: 0,
             map: Map::BattleCreek,
             players: 1,
@@ -465,7 +522,7 @@ mod tests {
             panic!()
         };
         r.receive(15001, a, wire::encode(&mut tx, id, Ack), &mut rx);
-        assert_eq!(r.live[&a].0, 2);
+        assert_eq!(r.live[&a].1, 2);
         r.receive(15002, a, wire::encode(&mut tx, fresh, Ack), &mut rx);
         r.expire(60001);
         assert_eq!(r.live.len(), 1);
@@ -483,7 +540,7 @@ mod tests {
         let srv = "127.0.0.1:27400".parse().unwrap();
         let client = "127.0.0.2:50000".parse().unwrap();
         let info = Info {
-            name: *b"PROTECTED       ",
+            name: *b"PROTECTED           ",
             region: 1,
             map: Map::BloodGulch,
             players: 0,
@@ -552,5 +609,149 @@ mod tests {
         };
         assert_eq!(notice.latest, parsed);
         assert_eq!(notice.minimum, MIN_COMPAT_VERSION);
+    }
+
+    #[test]
+    fn dual_stack_v1_and_v2_rollout_keeps_legacy_clients_online_with_update_notice() {
+        let v1_ver = GameVersion { phase: ReleasePhase::Beta, major: 1, minor: 0, patch: 0 };
+        let v2_ver = GameVersion { phase: ReleasePhase::Beta, major: 1, minor: 1, patch: 0 };
+        let tracker = ReleaseTracker::new(v2_ver, None, None);
+        let mut r = Registry::with_config(None, tracker);
+
+        let srv_v1 = "198.51.100.10:27400".parse().unwrap();
+        let srv_v2_pvp = "198.51.100.10:27401".parse().unwrap();
+        let srv_v2_ff = "198.51.100.10:27404".parse().unwrap();
+        let client_v1 = "203.0.113.5:50001".parse().unwrap();
+        let client_v2 = "203.0.113.6:50002".parse().unwrap();
+
+        let info_v1 = Info {
+            name: *b"LOBBY WITH BOTS     ",
+            region: 1,
+            map: Map::BloodGulch,
+            players: 3,
+            capacity: 8,
+            mode: pack_format::campaign::MpMode::TeamSlayer,
+            variant: pack_format::campaign::MpVariant::Classic,
+            playing: true,
+            open: true,
+            minimum: v1_ver,
+            simulation: 21,
+            locked: false,
+        };
+        let info_v2_pvp = Info {
+            name: *b"TEAM SLAYER 4V4     ",
+            region: 1,
+            map: Map::ChillOut,
+            players: 2,
+            capacity: 8,
+            mode: pack_format::campaign::MpMode::TeamSlayer,
+            variant: pack_format::campaign::MpVariant::Classic,
+            playing: false,
+            open: true,
+            minimum: v2_ver,
+            simulation: SIMULATION_REVISION,
+            locked: false,
+        };
+        let info_v2_ff = Info {
+            name: *b"COVENANT FIREFIGHT  ",
+            region: 1,
+            map: Map::FirefightHalo,
+            players: 1,
+            capacity: 4,
+            mode: pack_format::campaign::MpMode::Firefight,
+            variant: pack_format::campaign::MpVariant::Classic,
+            playing: true,
+            open: true,
+            minimum: v2_ver,
+            simulation: SIMULATION_REVISION,
+            locked: false,
+        };
+
+        let mut tx = [0; MAX_PACKET];
+        let mut rx = [0; MAX_PACKET];
+        let mut reg = [0; MAX_PACKET];
+
+        // Register legacy 1.0.1 (HDIR v1) server.
+        let p = wire::encode_proto(&mut reg, Proto::V1, 0, Register(info_v1));
+        let (Proto::V1, tok1, Challenge) =
+            wire::decode_any(r.receive(10, srv_v1, p, &mut rx).unwrap()).unwrap()
+        else {
+            panic!("expected V1 challenge");
+        };
+        r.receive(11, srv_v1, wire::encode_proto(&mut tx, Proto::V1, tok1, Ack), &mut rx);
+
+        // Register two 1.1.0 (HDIR v2) servers: classic PvP + Firefight.
+        for (idx, (addr, info)) in [(srv_v2_pvp, info_v2_pvp), (srv_v2_ff, info_v2_ff)].into_iter().enumerate() {
+            let p = wire::encode(&mut reg, 0, Register(info));
+            let (Proto::V2, tok, Challenge) =
+                wire::decode_any(r.receive(20 + idx as u64 * 2, addr, p, &mut rx).unwrap()).unwrap()
+            else {
+                panic!("expected V2 challenge");
+            };
+            r.receive(21 + idx as u64 * 2, addr, wire::encode(&mut tx, tok, Ack), &mut rx);
+        }
+
+        // 1) Legacy 1.0.1 client Query: gets V1 server first (joinable), then classic V2 server
+        //    (shows gold UPDATE badge), and skips Firefight so 1.0.1 never rejects the List packet.
+        let q1 = wire::encode_proto(&mut tx, Proto::V1, 101, Query);
+        let reply1 = r.receive(30, client_v1, q1, &mut rx).unwrap();
+        let Some((Proto::V1, 101, List(bytes1))) = wire::decode_any(reply1) else {
+            panic!("expected V1 List reply");
+        };
+        let rows1: Vec<_> = wire::entries_v1(bytes1).collect();
+        assert_eq!(rows1.len(), 2);
+        assert_eq!(rows1[0].0, srv_v1);
+        assert_eq!(rows1[0].1.minimum, v1_ver);
+        assert_eq!(rows1[1].0, srv_v2_pvp);
+        assert_eq!(rows1[1].1.minimum, v2_ver);
+
+        // 2) Legacy 1.0.1 client VersionQuery while V1 server is alive: non-blocking notice!
+        let vq1 = wire::encode_proto(&mut tx, Proto::V1, 102, VersionQuery);
+        let vr1 = r.receive(31, client_v1, vq1, &mut rx).unwrap();
+        let Some((Proto::V1, 102, VersionReply(notice1))) = wire::decode_any(vr1) else {
+            panic!("expected V1 VersionReply");
+        };
+        assert_eq!(notice1.latest, v2_ver);
+        assert_eq!(notice1.minimum, v1_ver);
+
+        // 3) 1.1.0 client Query: sees ONLY V2 servers (including COVENANT FIREFIGHT).
+        let q2 = wire::encode(&mut tx, 201, Query);
+        let reply2 = r.receive(32, client_v2, q2, &mut rx).unwrap();
+        let Some((Proto::V2, 201, List(bytes2))) = wire::decode_any(reply2) else {
+            panic!("expected V2 List reply");
+        };
+        let rows2: Vec<_> = wire::entries(bytes2).collect();
+        assert_eq!(rows2.len(), 2);
+        assert_eq!(rows2[0].0, srv_v2_pvp);
+        assert_eq!(rows2[1].0, srv_v2_ff);
+
+        // 4) Once V1 server retires (expires) while V2 servers stay fresh, V1 client automatically
+        //    switches to `UPDATE REQUIRED: BETA 1.1.0` and still sees classic V2 rows (`UPDATE`).
+        for (idx, (addr, info)) in [(srv_v2_pvp, info_v2_pvp), (srv_v2_ff, info_v2_ff)].into_iter().enumerate() {
+            let p = wire::encode(&mut reg, 0, Register(info));
+            let (Proto::V2, tok, Challenge) =
+                wire::decode_any(r.receive(30_000 + idx as u64 * 2, addr, p, &mut rx).unwrap()).unwrap()
+            else {
+                panic!();
+            };
+            r.receive(30_001 + idx as u64 * 2, addr, wire::encode(&mut tx, tok, Ack), &mut rx);
+        }
+        let vq_after = wire::encode_proto(&mut tx, Proto::V1, 103, VersionQuery);
+        let vr_after = r.receive(50_000, client_v1, vq_after, &mut rx).unwrap();
+        let Some((Proto::V1, 103, VersionReply(notice_after))) = wire::decode_any(vr_after) else {
+            panic!("expected V1 VersionReply after V1 retirement");
+        };
+        assert_eq!(notice_after.latest, v2_ver);
+        assert_eq!(notice_after.minimum, v2_ver);
+
+        let q_after = wire::encode_proto(&mut tx, Proto::V1, 104, Query);
+        let reply_after = r.receive(50_001, client_v1, q_after, &mut rx).unwrap();
+        let Some((Proto::V1, 104, List(bytes_after))) = wire::decode_any(reply_after) else {
+            panic!("expected V1 List reply after V1 retirement");
+        };
+        let rows_after: Vec<_> = wire::entries_v1(bytes_after).collect();
+        assert_eq!(rows_after.len(), 1);
+        assert_eq!(rows_after[0].0, srv_v2_pvp);
+        assert_eq!(rows_after[0].1.minimum, v2_ver);
     }
 }

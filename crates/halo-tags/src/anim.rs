@@ -320,7 +320,15 @@ pub fn extract_character_anims_styled(
         && (antr_path.eq_ignore_ascii_case(r"characters\elite\elite")
             || antr_path.eq_ignore_ascii_case(r"characters\grunt\grunt")
             || antr_path.eq_ignore_ascii_case(r"characters\jackal\jackal"));
+    let is_hunter = !prefer_unarmed && antr_path.eq_ignore_ascii_case(r"characters\hunter\hunter");
     let is_marine = !prefer_unarmed && antr_path.eq_ignore_ascii_case(r"characters\marine\marine");
+    let is_flood_combat = !prefer_unarmed
+        && (antr_path.eq_ignore_ascii_case(r"characters\floodcombat_human\floodcombat_human")
+            || antr_path.eq_ignore_ascii_case(r"characters\floodcombat elite\floodcombat elite"));
+    let is_flood_carrier =
+        !prefer_unarmed && antr_path.eq_ignore_ascii_case(r"characters\floodcarrier\floodcarrier");
+    let is_flood_infection = !prefer_unarmed
+        && antr_path.eq_ignore_ascii_case(r"characters\flood_infection\flood_infection");
 
     let queries: &[(u8, bool, usize, &[&str])] = if prefer_unarmed {
         // Relaxed unarmed NPCs (Cryo Bay Crewmen Sam & Tech Officer, Captain): NEVER aim/point a pistol at the player!
@@ -343,6 +351,14 @@ pub fn extract_character_anims_styled(
             (5, true, 6, &["g-driver unarmed idle", "g-driver idle"]),
             (24, true, 6, &["b-driver unarmed idle"]),
         ]
+    } else if is_hunter {
+        // Mgalekgolo Hunter (`characters\hunter\hunter`, 30 nodes): unarmed stance + shield bash + fuel rod recoil!
+        &[
+            (0, true, 10, &["alert unarmed idle%0", "crouch unarmed idle", "idle"]),
+            (1, true, 12, &["stand unarmed move-front", "alert unarmed move-front", "crouch unarmed move-front", "move-front"]),
+            (3, false, 12, &["s-kill front gut", "h-kill front gut", "dead"]),
+            (4, true, 12, &["stand airborne-dead", "airborne-dead", "dead"]),
+        ]
     } else if is_marine {
         // UNSC Marines (`characters\marine\marine`, 20 nodes): standing deaths + full directional/crouch/evade/reload/fire!
         &[
@@ -354,6 +370,31 @@ pub fn extract_character_anims_styled(
             (6, true, 6, &["w-driver unarmed idle", "w-driver idle"]),
             (7, true, 6, &["w-gunner fixed idle", "w-gunner idle"]),
             (23, true, 6, &["w-passenger rifle idle"]),
+        ]
+    } else if is_flood_combat {
+        // Flood Combat Forms (Human 38 nodes, Elite 40 nodes):
+        // Clip 2 (`ANIM_CLIP_FIRE`) is composed below from retail `stand pistol ar fire-1` overlay atop `stand pistol idle`.
+        &[
+            (0, true, 10, &["stand pistol idle%0", "stand pistol idle", "stand unarmed idle%0", "idle"]),
+            (1, true, 12, &["stand pistol move-front%0", "stand pistol move-front", "alert unarmed move-front", "move-front"]),
+            (3, false, 12, &["s-kill front gut%0", "s-kill front gut", "h-kill front gut", "stand landing-dead", "dead"]),
+            (4, true, 12, &["stand airborne-dead", "airborne-dead", "h-kill front gut", "dead"]),
+        ]
+    } else if is_flood_carrier {
+        // Flood Carrier Form (`characters\floodcarrier\floodcarrier`, 22 nodes): menacing waddle + swell/melee pop!
+        &[
+            (0, true, 10, &["stand unarmed idle", "alert unarmed idle", "idle"]),
+            (1, true, 12, &["stand unarmed move-front%0", "alert unarmed move-front", "move-front"]),
+            (3, false, 10, &["h-kill front gut", "s-kill front gut", "stand landing-dead", "dead"]),
+            (4, true, 10, &["stand airborne-dead", "airborne-dead", "dead"]),
+        ]
+    } else if is_flood_infection {
+        // Flood Infection Form (`characters\flood_infection\flood_infection`, 13 nodes): frantic scurry, leap, bite & pop!
+        &[
+            (0, true, 10, &["stand unarmed idle", "idle"]),
+            (1, true, 12, &["stand unarmed move-front", "move-front"]),
+            (3, false, 7, &["h-kill front gut%0", "h-kill front gut", "stand landing-dead", "dead"]),
+            (4, true, 10, &["stand airborne-dead", "airborne-dead", "dead"]),
         ]
     } else {
         // Combat bipeds (Spartans, Hunters)
@@ -434,6 +475,26 @@ pub fn extract_character_anims_styled(
         (36, false, 12, &["stand pistol pr reload-1", "stand pistol pp reload-1"]),
     ];
 
+    let hunter_extra_queries: &[(u8, bool, usize, &[&str])] = &[
+        (8, true, 10, &["crouch unarmed move-back"]),
+        (9, true, 10, &["crouch unarmed move-left"]),
+        (10, true, 10, &["crouch unarmed move-right"]),
+        (11, true, 10, &["stand unarmed airborne"]),
+        (12, true, 8, &["crouch unarmed idle"]),
+        (13, true, 10, &["crouch unarmed move-front"]),
+        (14, true, 10, &["crouch unarmed move-back"]),
+        (15, true, 10, &["crouch unarmed move-left"]),
+        (16, true, 10, &["crouch unarmed move-right"]),
+        (25, false, 12, &["h-kill front gut", "s-kill front gut"]),
+        (26, false, 12, &["s-kill right gut", "h-kill front gut"]),
+        (27, false, 12, &["h-kill back gut"]),
+        (29, true, 7, &["crouch unarmed turn-left"]),
+        (30, true, 7, &["crouch unarmed turn-right"]),
+        (38, false, 14, &["stand unarmed melee"]),
+        (48, false, 12, &["stand unarmed dive-front"]),
+        (52, false, 12, &["s-kill left gut"]),
+    ];
+
     let is_cyborg = !prefer_unarmed && antr_path.eq_ignore_ascii_case(r"characters\cyborg\cyborg");
     let cyborg_extra_queries: &[(u8, bool, usize, &[&str])] = &[
         (8, true, 12, &["stand rifle move-back"]),
@@ -475,6 +536,58 @@ pub fn extract_character_anims_styled(
         (40, false, 10, &["stand rifle f melee"]),
         (41, false, 10, &["stand pistol b melee"]),
         (42, false, 8, &["stand rifle ready"]),
+        (53, false, 12, &["stand missile rl melee"]),
+        (54, false, 10, &["stand rifle sg melee"]),
+        (55, false, 10, &["stand rifle sr melee"]),
+        (56, false, 10, &["stand rifle pr melee"]),
+        (57, false, 10, &["stand pistol pp melee"]),
+        (58, false, 10, &["stand pistol ne melee"]),
+    ];
+
+    let flood_combat_extra_queries: &[(u8, bool, usize, &[&str])] = &[
+        (8, true, 10, &["stand pistol move-back"]),
+        (11, true, 10, &["stand pistol airborne"]),
+        (13, true, 10, &["crouch pistol move-front", "crouch unarmed move-front"]),
+        (25, false, 12, &["h-kill front gut"]),
+        (26, false, 12, &["s-kill right gut"]),
+        (27, false, 12, &["s-kill back gut", "h-kill back gut"]),
+        (28, false, 8, &["stand pistol land-soft", "stand unarmed land-soft"]),
+        (29, true, 7, &["stand pistol turn-left", "stand unarmed turn-left"]),
+        (30, true, 7, &["stand pistol turn-right", "stand unarmed turn-right"]),
+        (31, false, 10, &["stand pistol land-hard", "stand unarmed land-hard"]),
+        (38, false, 12, &["stand pistol melee%0", "stand pistol melee", "stand unarmed melee"]),
+        (45, true, 10, &["flee pistol move-front"]),
+        (49, false, 10, &["stand pistol surprise-front"]),
+        (50, false, 10, &["h-ping front gut", "h-ping front chest"]),
+        (51, false, 10, &["h-ping front chest", "h-ping front r-hand", "h-ping front r-arm"]),
+        (52, false, 12, &["s-kill left gut"]),
+        (59, false, 6, &["stand pistol leap-start"]),
+        (60, true, 10, &["stand pistol leap-airborne"]),
+        (61, false, 12, &["stand pistol leap-melee", "stand unarmed leap-melee"]),
+        (62, false, 10, &["stand pistol melee-airborne"]),
+        (63, false, 10, &["stand unarmed resurrect-front", "stand unarmed resurrect-back"]),
+    ];
+    let flood_carrier_extra_queries: &[(u8, bool, usize, &[&str])] = &[
+        (11, true, 10, &["stand unarmed airborne"]),
+        (13, true, 10, &["crouch unarmed move-front"]),
+        (25, false, 10, &["s-kill front gut"]),
+        (27, false, 10, &["s-kill back gut", "h-kill back gut"]),
+        (28, false, 10, &["stand unarmed land-soft"]),
+        (29, true, 7, &["stand unarmed turn-left", "alert unarmed turn-left"]),
+        (30, true, 7, &["stand unarmed turn-right", "alert unarmed turn-right"]),
+        (38, false, 14, &["stand unarmed melee"]),
+        (50, false, 10, &["h-ping front gut%0"]),
+        (51, false, 10, &["h-ping front gut%1"]),
+    ];
+    let flood_infection_extra_queries: &[(u8, bool, usize, &[&str])] = &[
+        (11, true, 10, &["stand unarmed airborne"]),
+        (13, true, 10, &["crouch unarmed move-front"]),
+        (25, false, 7, &["h-kill front gut%1"]),
+        (27, false, 7, &["h-kill front gut%2"]),
+        (31, false, 8, &["stand unarmed land-hard"]),
+        (38, false, 12, &["stand unarmed melee"]),
+        (49, true, 12, &["stand unarmed melee-continuous", "stand unarmed feeding"]),
+        (50, false, 8, &["h-ping front gut"]),
     ];
 
     let mut out = Vec::new();
@@ -490,11 +603,31 @@ pub fn extract_character_anims_styled(
             (covenant_extra_queries, &names),
             (covenant_repl_queries, &repl_names),
         ]
+    } else if is_hunter {
+        &[
+            (queries, &names),
+            (hunter_extra_queries, &names),
+        ]
     } else if is_marine {
         &[
             (queries, &names),
             (marine_extra_queries, &names),
             (marine_repl_queries, &repl_names),
+        ]
+    } else if is_flood_combat {
+        &[
+            (queries, &names),
+            (flood_combat_extra_queries, &names),
+        ]
+    } else if is_flood_carrier {
+        &[
+            (queries, &names),
+            (flood_carrier_extra_queries, &names),
+        ]
+    } else if is_flood_infection {
+        &[
+            (queries, &names),
+            (flood_infection_extra_queries, &names),
         ]
     } else {
         &[(queries, &names)]
@@ -525,13 +658,19 @@ pub fn extract_character_anims_styled(
         }
     }
 
-    // For Covenant & Marine bipeds, compose retail `fire-1` OVERLAY recoil (`anim_type == 1`) atop `idle`
+    // For Covenant, Hunter, Marine & Flood Combat bipeds, compose retail `fire-1` OVERLAY recoil (`anim_type == 1`) atop `idle`
     // so `ANIM_CLIP_FIRE` (clip 2) plays genuine Bungie weapon-firing recoil instead of duplicating Idle!
-    if is_covenant || is_marine {
+    if is_covenant || is_hunter || is_marine || is_flood_combat {
         if let Some(idle_clip) = out.iter().find(|c| c.clip_kind == 0 && c.poses.len() >= c.node_count) {
             let idle_f0 = idle_clip.poses[..idle_clip.node_count].to_vec();
             let fire_pats: &[&str] = if is_marine {
                 &["stand rifle ar fire-1", "stand rifle ar fire-2", "stand pistol hp fire-1"]
+            } else if is_hunter {
+                &["crouch unarmed fr fire-1", "fr fire-1"]
+            } else if is_flood_combat {
+                // Elite Combat uses 10f `stand pistol ar fire-1%0` (40 deg); Human Combat prefers 13f `stand pistol sg fire-1`
+                // over the 3f subtle `stand pistol ar fire-1` so upper-body firing recoil reads crisply on 480x272!
+                &["stand pistol ar fire-1%0", "stand pistol sg fire-1", "stand pistol ar fire-1"]
             } else {
                 &["stand pistol pp fire-1", "stand pistol pr fire-1", "stand pistol ne fire-1"]
             };
@@ -545,8 +684,30 @@ pub fn extract_character_anims_styled(
                 }
             }
             if let Some(ai) = fire_ai {
-                if let Some(fclip) = decode_antr_clip(map, abase + ai * 180, 2, false, expected_nodes, 8, Some(&idle_f0)) {
+                if let Some(fclip) = decode_antr_clip(map, abase + ai * 180, 2, false, expected_nodes, 10, Some(&idle_f0)) {
                     out.push(fclip);
+                }
+            }
+            // Hunters store hit-flinch (`s-ping front gut` / `s-ping front chest%0`) as type-1 overlays!
+            if is_hunter {
+                for &(fl_kind, fl_pats) in &[
+                    (50u8, &["s-ping front gut", "s-ping front chest%0"][..]),
+                    (51u8, &["s-ping front chest%0", "s-ping back gut%0"][..]),
+                ] {
+                    let mut fl_ai = None;
+                    'flp: for pat in fl_pats {
+                        for (ai, nm) in &overlay_names {
+                            if nm == pat || nm.contains(pat) {
+                                fl_ai = Some(*ai);
+                                break 'flp;
+                            }
+                        }
+                    }
+                    if let Some(ai) = fl_ai {
+                        if let Some(flclip) = decode_antr_clip(map, abase + ai * 180, fl_kind, false, expected_nodes, 10, Some(&idle_f0)) {
+                            out.push(flclip);
+                        }
+                    }
                 }
             }
         }
@@ -646,7 +807,7 @@ pub fn extract_fp_weapon_anims(
     }
 
     // (FpClipKind u8, looping, max_keyframes, exact/substring match priority list)
-    let queries: [(u8, bool, usize, &[&str]); 13] = [
+    let queries: [(u8, bool, usize, &[&str]); 17] = [
         (0, true,  20, &["first-person idle"]),
         (1, true,  14, &["first-person moving"]),
         (2, false, 16, &["first-person firing", "first-person fire-1"]),
@@ -660,6 +821,10 @@ pub fn extract_fp_weapon_anims(
         (10, false, 16, &["first-person enter"]),
         (11, false, 24, &["first-person exit-full"]),
         (12, false, 42, &["first-person exit-empty"]),
+        (13, true,  16, &["first-person overheated"]),
+        (14, false, 24, &["first-person o-h-exit"]),
+        (15, true,  16, &["first-person overcharged"]),
+        (16, false, 20, &["first-person fire-2"]),
     ];
 
     let mut out: Vec<ExtractedFpClip> = Vec::new();

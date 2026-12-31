@@ -51,6 +51,15 @@ pub struct CookOptions {
     pub slice_xy: Option<([f32; 2], [f32; 2])>,
     /// Optional tighter XY slice for collision & navmesh inside a standalone Firefight arena.
     pub col_slice_xy: Option<([f32; 2], [f32; 2])>,
+    /// Optional minimum baked vertex lightmap brightness (`0..=255`, default `0` = untouched) so very
+    /// dark retail lightmaps (like `c10` 343 Guilty Spark night-swamp mud/bark) retain crisp texture detail!
+    pub lightmap_floor: u8,
+    /// Optional lightmap intensity multiplier (default `1.0` = untouched).
+    pub lightmap_gain: f32,
+    /// When true (used for compact sliced Firefight arenas like `ff_spark`), upgrade all eligible
+    /// Opaque / AlphaTest / `swat` water BSP textures with source `>= 256` to `256x256` swizzled PsmT8
+    /// with retail detail-map baking for crisp close-up texture fidelity on PSP!
+    pub high_fidelity_textures: bool,
 }
 
 impl Default for CookOptions {
@@ -67,6 +76,9 @@ impl Default for CookOptions {
             view_config: ViewConfig::SILENT_CARTOGRAPHER_OUTDOOR,
             slice_xy: None,
             col_slice_xy: None,
+            lightmap_floor: 0,
+            lightmap_gain: 1.0,
+            high_fidelity_textures: false,
         }
     }
 }
@@ -120,7 +132,19 @@ fn detail_shader_priority(shader_path: &str) -> Option<u8> {
         return Some(0);
     }
     let s = shader_path.to_ascii_lowercase();
-    if s.contains("cliff") || s.contains("rock") || s.contains("boulder") || s.contains("dirt") || s.contains("mud") {
+    if s.contains("cliff")
+        || s.contains("rock")
+        || s.contains("boulder")
+        || s.contains("dirt")
+        || s.contains("mud")
+        || s.contains("swamp")
+        || s.contains("treetrunk")
+        || s.contains("fallentree")
+        || s.contains("beasttree")
+        || s.contains("crashtree")
+        || s.contains("fungal")
+        || s.contains("moss")
+    {
         return Some(0);
     }
     if s.contains("forerunner")
@@ -146,7 +170,7 @@ fn detail_shader_priority(shader_path: &str) -> Option<u8> {
     None
 }
 
-/// Primary outdoor valley floor / cliff / boulder arch shaders that benefit hugely from 256x256 PsmT8.
+/// Primary outdoor valley floor / cliff / boulder arch / swamp shaders that benefit hugely from 256x256 PsmT8.
 fn is_macro_terrain_shader(shader_path: &str) -> bool {
     let s = shader_path.to_ascii_lowercase();
     s.contains("ground")
@@ -155,6 +179,13 @@ fn is_macro_terrain_shader(shader_path: &str) -> bool {
         || s.contains("boulder")
         || s.contains("beavercreek bridge")
         || s.contains("riverbed")
+        || s.contains("swamp")
+        || s.contains("treetrunk")
+        || s.contains("fallentree")
+        || s.contains("beasttree")
+        || s.contains("crashtree")
+        || s.contains("fungal")
+        || s.contains("moss")
 }
 
 /// PSP GE hardware interprets `GU_TEXTURE_16BIT` as UNSIGNED `u16` (`0..65535`), NOT signed `i16`!
@@ -209,14 +240,32 @@ pub fn is_floor_triangle(p: &[[f32; 3]; 3]) -> bool {
 /// Applies a gentle monotonic contrast S-curve offline so shadows read richer and sunlit faces pop
 /// on the PSP 16-bit vertex color ramp with zero runtime cost.
 pub fn bake_vertex_lightmap(lm: Option<&DecodedBitmap>, lm_uv: [f32; 2], albedo: [u8; 3]) -> [u8; 3] {
+    bake_vertex_lightmap_ex(lm, lm_uv, albedo, 0, 1.0)
+}
+
+pub fn bake_vertex_lightmap_ex(
+    lm: Option<&DecodedBitmap>,
+    lm_uv: [f32; 2],
+    albedo: [u8; 3],
+    floor: u8,
+    gain: f32,
+) -> [u8; 3] {
     let light = match lm {
         Some(bm) if bm.width > 0 && bm.height > 0 => bm.sample_rgb(lm_uv[0], lm_uv[1]),
         _ => [205, 205, 205],
     };
+    let floor_f = floor as f32;
     let mul = |a: u8, l: u8| -> u8 {
         let lf = l as f32 / 255.0;
-        let contrasted = (lf + 0.14 * (lf - 0.35) * (1.0 - lf)).clamp(0.0, 1.0);
-        let v = ((a as f32 / 255.0) * contrasted * 1.48 * 255.0).clamp(0.0, 255.0);
+        let contrasted = if floor > 0 {
+            // Preserve authentic retail Halo CE night-swamp prebaked lightmap contrast (dark mossy
+            // hollows + moonlit bark/ridge patches) with a subtle non-black floor so texture diffs remain visible!
+            let lifted = (lf * gain).clamp(0.0, 1.0).powf(0.72);
+            (lifted * (255.0 - floor_f) + floor_f) / 255.0
+        } else {
+            (lf + 0.14 * (lf - 0.35) * (1.0 - lf)).clamp(0.0, 1.0) * 1.48 * gain
+        };
+        let v = ((a as f32 / 255.0) * contrasted * 255.0).clamp(0.0, 255.0);
         v as u8
     };
     [mul(albedo[0], light[0]), mul(albedo[1], light[1]), mul(albedo[2], light[2])]
@@ -247,6 +296,19 @@ pub fn split_triangle_to_limit(
     bake: bool,
     out: &mut Vec<Triangle>,
 ) {
+    split_triangle_to_limit_ex(tri, limit, lm, albedo, bake, 0, 1.0, out);
+}
+
+pub fn split_triangle_to_limit_ex(
+    tri: Triangle,
+    limit: f32,
+    lm: Option<&DecodedBitmap>,
+    albedo: [u8; 3],
+    bake: bool,
+    lm_floor: u8,
+    lm_gain: f32,
+    out: &mut Vec<Triangle>,
+) {
     // Symmetric edge-only subdivision: any two neighboring triangles sharing an edge AB
     // ALWAYS decide to split AB identically and compute the bit-identical midpoint from sorted (lo, hi)!
     let mid_edge = |p0: [f32; 3], uv0: [f32; 2], lm0: [f32; 2], c0: [u8; 3],
@@ -262,7 +324,7 @@ pub fn split_triangle_to_limit(
         let muv = [(auv[0] + buv[0]) * 0.5, (auv[1] + buv[1]) * 0.5];
         let mlm = [(alm[0] + blm[0]) * 0.5, (alm[1] + blm[1]) * 0.5];
         let mc = if bake && lm.is_some() {
-            bake_vertex_lightmap(lm, mlm, albedo)
+            bake_vertex_lightmap_ex(lm, mlm, albedo, lm_floor, lm_gain)
         } else {
             [
                 ((ac[0] as u16 + bc[0] as u16) / 2) as u8,
@@ -380,7 +442,14 @@ pub fn cook_bsp_with_pathfinding(
             if let Some(bm) = &st.bitmap {
                 if bm.width > 0 && bm.height > 0 && !bm.rgba.is_empty() {
                     let preset = map_shader_preset(st.surface_kind) as u8;
-                    let dim: u16 = if preset == SurfacePreset::Opaque as u8 && is_macro_terrain_shader(&st.shader_path) && bm.width >= 256 {
+                    let dim: u16 = if opts.high_fidelity_textures
+                        && (preset == SurfacePreset::Opaque as u8
+                            || preset == SurfacePreset::AlphaTest as u8
+                            || st.shader_class == "swat")
+                        && (bm.width >= 256 || bm.height >= 256)
+                    {
+                        256
+                    } else if preset == SurfacePreset::Opaque as u8 && is_macro_terrain_shader(&st.shader_path) && bm.width >= 256 {
                         256
                     } else if preset == SurfacePreset::Opaque as u8
                         || preset == SurfacePreset::AlphaTest as u8
@@ -519,6 +588,17 @@ pub fn cook_bsp_with_pathfinding(
                                     px[1] = ((px[1] as u16 * 36 / 100) + 38 + foam).min(255) as u8;
                                     px[2] = ((px[2] as u16 * 44 / 100) + 56 + foam).min(255) as u8;
                                     px[3] = (152 + (foam / 2)).min(196) as u8;
+                                }
+                            } else if sp_low.contains("swamp") || sp_low.contains("c10") {
+                                // Authentic Halo CE 343 Guilty Spark murky moonlit marsh water: preserves Bungie's
+                                // ripple / algae texture contrast + subtle twilight reflections over the swamp bed.
+                                for px in rgba_mod.chunks_exact_mut(4) {
+                                    let lum = ((px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8) as u16;
+                                    let shimmer = lum.saturating_sub(140) / 3;
+                                    px[0] = ((px[0] as u16 * 40 / 100) + 14 + shimmer).min(255) as u8;
+                                    px[1] = ((px[1] as u16 * 50 / 100) + 22 + shimmer).min(255) as u8;
+                                    px[2] = ((px[2] as u16 * 46 / 100) + 24 + shimmer).min(255) as u8;
+                                    px[3] = (154 + (shimmer / 2)).min(198) as u8;
                                 }
                             } else {
                                 // Authentic Halo CE a30 translucent dark twilight slate-teal river
@@ -713,9 +793,9 @@ pub fn cook_bsp_with_pathfinding(
             [c, c, c]
         } else if opts.bake_lightmaps {
             let mut cs = [
-                bake_vertex_lightmap(lm_bm, v0.lm_uv, albedo),
-                bake_vertex_lightmap(lm_bm, v1.lm_uv, albedo),
-                bake_vertex_lightmap(lm_bm, v2.lm_uv, albedo),
+                bake_vertex_lightmap_ex(lm_bm, v0.lm_uv, albedo, opts.lightmap_floor, opts.lightmap_gain),
+                bake_vertex_lightmap_ex(lm_bm, v1.lm_uv, albedo, opts.lightmap_floor, opts.lightmap_gain),
+                bake_vertex_lightmap_ex(lm_bm, v2.lm_uv, albedo, opts.lightmap_floor, opts.lightmap_gain),
             ];
             let sh_l = mat.shader_path.to_ascii_lowercase();
             // Self-illuminated Halo CE senv screens & light panels (e.g. Bridge cyan monitors, Cryo consoles)
@@ -740,7 +820,8 @@ pub fn cook_bsp_with_pathfinding(
             [albedo, albedo, albedo]
         };
         // Solid opaque & alpha-test surfaces go into the collision mesh (Step 2.3).
-        // Skip deep abyssal `underwater` ocean floor (-1200..+1200 wu on b30) so the 16x16 CollisionGrid stays tight on playable terrain!
+        // Skip deep abyssal `underwater` ocean floor (-1200..+1200 wu on b30) so the 16x16 CollisionGrid stays tight on playable terrain,
+        // while keeping `c10`'s walkable shallow swamp bed (`swamp_a_underwater` / `swamp_b_underwater`) solid!
         let sh_col_low = mat.shader_path.to_ascii_lowercase();
         let col_in_slice = match opts.col_slice_xy.or(opts.slice_xy) {
             Some(([xmin, xmax], [ymin, ymax])) => {
@@ -748,7 +829,8 @@ pub fn cook_bsp_with_pathfinding(
             }
             None => true,
         };
-        if col_in_slice && preset <= SurfacePreset::AlphaTest as u8 && !sh_col_low.contains("underwater") {
+        let is_abyssal_underwater = sh_col_low.contains("underwater") && !sh_col_low.contains("swamp");
+        if col_in_slice && preset <= SurfacePreset::AlphaTest as u8 && !is_abyssal_underwater {
             let n_raw = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
             let l = len3(n_raw);
             if l > 1e-5 {
@@ -822,7 +904,16 @@ pub fn cook_bsp_with_pathfinding(
             } else {
                 opts.wall_edge_limit
             };
-            split_triangle_to_limit(tri, limit, lm_bm, albedo, opts.bake_lightmaps, target_vec);
+            split_triangle_to_limit_ex(
+                tri,
+                limit,
+                lm_bm,
+                albedo,
+                opts.bake_lightmaps,
+                opts.lightmap_floor,
+                opts.lightmap_gain,
+                target_vec,
+            );
         } else {
             target_vec.push(tri);
         }

@@ -132,6 +132,70 @@ fn sound_queries(id: SoundId) -> (&'static [&'static str], bool, bool) {
         SoundId::AnnOddball => (&[r"sound\dialog\multiplayer1\oddball"], false, false),
         SoundId::AnnTeamOddball => (&[r"sound\dialog\multiplayer1\team_oddball", r"sound\dialog\multiplayer1\oddball"], false, false),
         SoundId::AnnPlayBall => (&[r"sound\dialog\multiplayer1\play_ball"], false, false),
+        SoundId::EliteAlert => (&[
+            r"sound\dialog\elite\conditional\combat2\groupcomm\sightednewenemy",
+            r"sound\dialog\elite\conditional\combat2\actions\taunt",
+            r"sound\dialog\elite\conditional\combat2\groupcomm\newenemynearre",
+        ], false, false),
+        SoundId::EliteBerserk => (&[
+            r"sound\dialog\elite\conditional\combat2\exclamations\berserk",
+            r"sound\dialog\elite\conditional\combat2\actions\taunt",
+            r"sound\dialog\elite\conditional\combat2\involuntary\screampain",
+        ], false, false),
+        SoundId::EliteGrenade => (&[
+            r"sound\dialog\elite\conditional\combat2\shouting\grenadethrowing",
+            r"sound\dialog\elite\conditional\combat2\actions\taunt",
+        ], false, false),
+        SoundId::EliteMelee => (&[
+            r"sound\dialog\elite\conditional\combat2\exclamations\meleeattack",
+            r"sound\dialog\elite\conditional\combat2\exclamations\berserk",
+        ], false, false),
+        SoundId::GruntAlert => (&[
+            r"sound\dialog\grunt\conditional\combat2\groupcomm\sighted_new_enemy",
+            r"sound\dialog\grunt\conditional\combat2\actions\taunt",
+            r"sound\dialog\grunt\conditional\combat2\groupcomm\new_enemy_near_re",
+        ], false, false),
+        SoundId::GruntGrenade => (&[
+            r"sound\dialog\grunt\conditional\combat2\shouting\grenade_throwing",
+            r"sound\dialog\grunt\conditional\combat2\actions\taunt",
+        ], false, false),
+        SoundId::JackalAlert => (&[
+            r"sound\dialog\jackal\combat2\groupcomm\sighted_new_enemy",
+            r"sound\dialog\jackal\combat2\actions\taunt",
+            r"sound\dialog\jackal\combat2\groupcomm\new_enemy_near_re",
+        ], false, false),
+        SoundId::CovenantDropship => (&[
+            r"sound\sfx\vehicles\covydrop",
+            r"sound\sfx\vehicles\covydrop2",
+        ], false, false),
+        SoundId::FloodCombatAlert => (&[
+            r"sound\dialog\flood\flood_idle_combat",
+            r"sound\dialog\flood\flood_idle_noncombat",
+        ], false, false),
+        SoundId::FloodCombatLeap => (&[r"sound\dialog\flood\leap"], false, false),
+        SoundId::FloodCombatMelee => (&[r"sound\dialog\flood\melee"], false, false),
+        SoundId::FloodCombatPain => (&[r"sound\dialog\flood\pain"], false, false),
+        SoundId::FloodCombatDeath => (&[r"sound\dialog\flood\death"], false, false),
+        SoundId::FloodCarrierAlert => (&[
+            r"sound\sfx\impulse\flood\carrier\idle",
+            r"sound\sfx\impulse\flood\carrier\idle_27",
+        ], false, false),
+        SoundId::FloodCarrierSwell => (&[
+            r"sound\sfx\impulse\flood\carrier\carrier_die",
+            r"sound\dialog\flood\pain",
+        ], false, false),
+        SoundId::FloodCarrierPop => (&[r"sound\sfx\impulse\flood\carrier\carrier_boom"], false, false),
+        SoundId::FloodInfectionMove => (&[r"sound\sfx\impulse\flood\infection\move"], false, false),
+        SoundId::FloodInfectionMelee => (&[r"sound\sfx\impulse\flood\infection\stand_unarmed_melee"], false, false),
+        SoundId::FloodInfectionPop => (&[r"sound\sfx\impulse\flood\infection\die"], false, false),
+        SoundId::FirefightSparkMusic => (&[
+            r"sound\music\nightmare\loops",
+            r"sound\music\spooky3\loops",
+        ], true, true),
+        SoundId::FirefightSparkAmbience => (&[
+            r"sound\sfx\ambience\exteriors\loops\daymarsh2",
+            r"sound\sfx\ambience\exteriors\loops\rainleaves2",
+        ], true, true),
     }
 }
 
@@ -209,21 +273,7 @@ fn resample_stereo_44k_to_22k(adpcm_44k: &[u8]) -> (Vec<u8>, f32) {
 }
 
 /// Normalize an extracted sound to 22,050 Hz Xbox IMA ADPCM (mono for SFX/dialog, stereo for music).
-fn normalize_sound(snd: &ExtractedSound, want_stereo: bool) -> (Vec<u8>, u8, f32) {
-    if snd.sample_rate == 22_050 && snd.channels == 1 && !want_stereo {
-        // Already exact 22.05 kHz mono Xbox IMA ADPCM — zero generational loss!
-        let aligned = (snd.adpcm_data.len() / XBOX_ADPCM_MONO_BLOCK_BYTES) * XBOX_ADPCM_MONO_BLOCK_BYTES;
-        return (snd.adpcm_data[..aligned].to_vec(), 1, 99.0);
-    }
-    if snd.sample_rate == 44_100 && snd.channels == 2 && want_stereo {
-        let (out, snr) = resample_stereo_44k_to_22k(&snd.adpcm_data);
-        return (out, 2, snr);
-    }
-    if snd.sample_rate == 22_050 && snd.channels == 2 && want_stereo {
-        let aligned = (snd.adpcm_data.len() / XBOX_ADPCM_STEREO_BLOCK_BYTES) * XBOX_ADPCM_STEREO_BLOCK_BYTES;
-        return (snd.adpcm_data[..aligned].to_vec(), 2, 99.0);
-    }
-    // Generic decode -> mono 22.05 kHz -> encode
+fn decode_sound_mono_22k(snd: &ExtractedSound) -> Vec<i16> {
     let mut mono = Vec::new();
     if snd.channels == 2 {
         let cnt = snd.adpcm_data.len() / 72;
@@ -252,6 +302,10 @@ fn normalize_sound(snd: &ExtractedSound, want_stereo: bool) -> (Vec<u8>, u8, f32
         }
         mono = down;
     }
+    mono
+}
+
+fn encode_mono_22k_adpcm(mono: &[i16]) -> (Vec<u8>, f32) {
     let out_blocks = mono.len() / 65;
     let mut out = Vec::with_capacity(out_blocks * 36);
     let mut idx = 0i32;
@@ -266,6 +320,92 @@ fn normalize_sound(snd: &ExtractedSound, want_stereo: bool) -> (Vec<u8>, u8, f32
         out.extend_from_slice(&enc);
     }
     let snr = compute_snr_db(&mono[..decoded_all.len()], &decoded_all);
+    (out, snr)
+}
+
+fn rms_pcm(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sq / samples.len() as f64).sqrt() as f32
+}
+
+/// Gently RMS-normalize a mono 22.05 kHz clip up to `target_rms` (capped at `max_gain` & peak-safe).
+fn normalize_mono_rms_22k(snd: &ExtractedSound, target_rms: f32, max_gain: f32) -> (Vec<u8>, u8, f32) {
+    let mut mono = decode_sound_mono_22k(snd);
+    let cur = rms_pcm(&mono);
+    if cur > 40.0 && cur < target_rms {
+        let peak = mono.iter().map(|&s| (s as i32).abs()).max().unwrap_or(1) as f32;
+        let g = (target_rms / cur).min(max_gain).min(28000.0 / peak.max(1.0));
+        if g > 1.05 {
+            for s in &mut mono {
+                *s = ((*s as f32) * g).clamp(-32767.0, 32767.0) as i16;
+            }
+        }
+    }
+    let (adpcm, snr) = encode_mono_22k_adpcm(&mono);
+    (adpcm, 1, snr)
+}
+
+/// Mix two retail 22.05 kHz looping ambient stems (`rainleaves2` rain pattering on swamp canopy
+/// + `daymarsh2` eerie marsh night bed) into one seamless single-stream `ff_spark_ambience.hstr`
+/// with RMS-balanced levels so steady 343 Guilty Spark rain is clearly audible on PSP with zero
+/// extra `ms0:` file handles.
+fn mix_ambient_loops_mono_22k(
+    rain_snd: &ExtractedSound,
+    marsh_snd: &ExtractedSound,
+    target_rain_rms: f32,
+    target_marsh_rms: f32,
+) -> (Vec<u8>, u8, f32) {
+    let rain = decode_sound_mono_22k(rain_snd);
+    let marsh = decode_sound_mono_22k(marsh_snd);
+    if rain.is_empty() && marsh.is_empty() {
+        return (Vec::new(), 1, 0.0);
+    }
+    let r_rms = rms_pcm(&rain).max(40.0);
+    let m_rms = rms_pcm(&marsh).max(40.0);
+    let rain_gain = (target_rain_rms / r_rms).clamp(0.4, 5.0);
+    let marsh_gain = (target_marsh_rms / m_rms).clamp(0.3, 3.5);
+    let len = rain.len().max(marsh.len()).max(22_050 * 6);
+    let mut mixed = Vec::with_capacity(len);
+    for i in 0..len {
+        let r = if rain.is_empty() { 0.0 } else { rain[i % rain.len()] as f32 };
+        let m = if marsh.is_empty() { 0.0 } else { marsh[i % marsh.len()] as f32 };
+        let s = (r * rain_gain + m * marsh_gain).clamp(-26000.0, 26000.0);
+        mixed.push(s as i16);
+    }
+    // Short 256-sample wrap-around crossfade at the very end so loop wrap has zero click
+    let xfade = 256usize.min(len / 8);
+    if xfade > 8 {
+        for i in 0..xfade {
+            let t = (i as f32) / (xfade as f32);
+            let a = mixed[len - xfade + i] as f32;
+            let b = mixed[i] as f32;
+            mixed[len - xfade + i] = (a * (1.0 - t) + b * t).clamp(-26000.0, 26000.0) as i16;
+        }
+    }
+    let (adpcm, snr) = encode_mono_22k_adpcm(&mixed);
+    (adpcm, 1, snr)
+}
+
+fn normalize_sound(snd: &ExtractedSound, want_stereo: bool) -> (Vec<u8>, u8, f32) {
+    if snd.sample_rate == 22_050 && snd.channels == 1 && !want_stereo {
+        // Already exact 22.05 kHz mono Xbox IMA ADPCM — zero generational loss!
+        let aligned = (snd.adpcm_data.len() / XBOX_ADPCM_MONO_BLOCK_BYTES) * XBOX_ADPCM_MONO_BLOCK_BYTES;
+        return (snd.adpcm_data[..aligned].to_vec(), 1, 99.0);
+    }
+    if snd.sample_rate == 44_100 && snd.channels == 2 && want_stereo {
+        let (out, snr) = resample_stereo_44k_to_22k(&snd.adpcm_data);
+        return (out, 2, snr);
+    }
+    if snd.sample_rate == 22_050 && snd.channels == 2 && want_stereo {
+        let aligned = (snd.adpcm_data.len() / XBOX_ADPCM_STEREO_BLOCK_BYTES) * XBOX_ADPCM_STEREO_BLOCK_BYTES;
+        return (snd.adpcm_data[..aligned].to_vec(), 2, 99.0);
+    }
+    // Generic decode -> mono 22.05 kHz -> encode
+    let mono = decode_sound_mono_22k(snd);
+    let (out, snr) = encode_mono_22k_adpcm(&mono);
     (out, 1, snr)
 }
 
@@ -274,8 +414,17 @@ pub fn stream_filename_for(id: SoundId) -> String {
         SoundId::MusicLoop => "music.hstr".to_string(),
         SoundId::DialogIntro => "dialog_intro.hstr".to_string(),
         SoundId::DialogCombat => "dialog_combat.hstr".to_string(),
+        SoundId::FirefightSparkMusic => "ff_spark_music.hstr".to_string(),
+        SoundId::FirefightSparkAmbience => "ff_spark_ambience.hstr".to_string(),
         other => format!("stream_{}.hstr", other as u16),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioCookMode {
+    Mission,
+    FirefightHalo,
+    FirefightSpark,
 }
 
 /// Cook `sounds.hbnk` + `*.hstr` stream files for a mission map (`a10` / `a30` / MP).
@@ -284,15 +433,26 @@ pub fn cook_mission_audio(map: &HaloMap) -> Result<CookedAudioMission, String> {
     cook_mission_audio_with_extra(map, None)
 }
 
-/// Cook mission audio with optional sibling `extra_map` (e.g. Xbox `a30.map` Banshee engine + Fuel Rod
-/// Cook standalone Firefight audio bank (`sounds.hbnk`):
+/// Cook standalone Covenant Firefight audio bank (`sounds.hbnk`):
 /// Strips Cortana campaign dialog & Marine/Pelican/Warthog campaign sounds, while pulling
 /// Jeff Steitzer MP Announcer + Respawn chimes from `mp_map` (`bloodgulch.map`/`beavercreek.map`)!
 pub fn cook_firefight_audio(
     map: &HaloMap,
     mp_map: Option<&HaloMap>,
 ) -> Result<CookedAudioMission, String> {
-    cook_mission_audio_inner(map, mp_map, true)
+    cook_mission_audio_inner(map, None, mp_map, AudioCookMode::FirefightHalo)
+}
+
+/// Cook standalone Flood Firefight audio bank (`ff_spark/sounds.hbnk` + `ff_spark_music.hstr` + `ff_spark_ambience.hstr`):
+/// Strips Cortana campaign dialog, Covenant speech & vehicles; extracts Flood Combat/Infection + creepy
+/// `c10` music & swamp ambiance from `c10.map`, Flood Carrier vocalizations/pop from `c20_map`, and
+/// Jeff Steitzer Firefight Announcer + Respawn chimes from `mp_map` (`bloodgulch.map`).
+pub fn cook_firefight_spark_audio(
+    map: &HaloMap,
+    c20_map: Option<&HaloMap>,
+    mp_map: Option<&HaloMap>,
+) -> Result<CookedAudioMission, String> {
+    cook_mission_audio_inner(map, c20_map, mp_map, AudioCookMode::FirefightSpark)
 }
 
 /// Cook the mission's audio bank (`sounds.hbnk`) and any stream files (`*.hstr`), optionally
@@ -302,14 +462,16 @@ pub fn cook_mission_audio_with_extra(
     map: &HaloMap,
     extra_map: Option<&HaloMap>,
 ) -> Result<CookedAudioMission, String> {
-    cook_mission_audio_inner(map, extra_map, false)
+    cook_mission_audio_inner(map, extra_map, None, AudioCookMode::Mission)
 }
 
 fn cook_mission_audio_inner(
     map: &HaloMap,
     extra_map: Option<&HaloMap>,
-    firefight_mode: bool,
+    mp_map: Option<&HaloMap>,
+    mode: AudioCookMode,
 ) -> Result<CookedAudioMission, String> {
+    let firefight_mode = matches!(mode, AudioCookMode::FirefightHalo | AudioCookMode::FirefightSpark);
     let length_limit_ms = DEFAULT_STREAM_LENGTH_LIMIT_MS;
     let has_subtitles = if firefight_mode { false } else { has_dialogue_subtitles(map) };
 
@@ -320,7 +482,12 @@ fn cook_mission_audio_inner(
 
     for raw_id in 0..SoundId::COUNT {
         let id = SoundId::from_u16(raw_id as u16).unwrap();
-        if firefight_mode
+        if mode == AudioCookMode::Mission
+            && matches!(id, SoundId::FirefightSparkMusic | SoundId::FirefightSparkAmbience)
+        {
+            continue;
+        }
+        if mode == AudioCookMode::FirefightHalo
             && matches!(
                 id,
                 SoundId::DialogIntro
@@ -337,11 +504,94 @@ fn cook_mission_audio_inner(
                     | SoundId::BansheeEngine
                     | SoundId::GhostEngine
                     | SoundId::MusicLoop
+                    | SoundId::FirefightSparkMusic
+                    | SoundId::FirefightSparkAmbience
+                    | SoundId::FloodCombatAlert
+                    | SoundId::FloodCombatLeap
+                    | SoundId::FloodCombatMelee
+                    | SoundId::FloodCombatPain
+                    | SoundId::FloodCombatDeath
+                    | SoundId::FloodCarrierAlert
+                    | SoundId::FloodCarrierSwell
+                    | SoundId::FloodCarrierPop
+                    | SoundId::FloodInfectionMove
+                    | SoundId::FloodInfectionMelee
+                    | SoundId::FloodInfectionPop
             )
         {
             continue;
         }
-        let (queries, chain_all, is_looping) = sound_queries(id);
+        if mode == AudioCookMode::FirefightSpark
+            && matches!(
+                id,
+                SoundId::DialogIntro
+                    | SoundId::DialogCombat
+                    | SoundId::MarinePain
+                    | SoundId::PelicanEngine
+                    | SoundId::WarthogEngine
+                    | SoundId::WarthogChaingun
+                    | SoundId::WarthogEnter
+                    | SoundId::WarthogExit
+                    | SoundId::WarthogSkid
+                    | SoundId::WarthogSuspension
+                    | SoundId::WarthogImpact
+                    | SoundId::BansheeEngine
+                    | SoundId::GhostEngine
+                    | SoundId::ScorpionCannon
+                    | SoundId::CovenantDropship
+                    | SoundId::MusicLoop
+                    | SoundId::ElitePain
+                    | SoundId::EliteDeath
+                    | SoundId::EliteAlert
+                    | SoundId::EliteBerserk
+                    | SoundId::EliteGrenade
+                    | SoundId::EliteMelee
+                    | SoundId::GruntPain
+                    | SoundId::GruntDeath
+                    | SoundId::GruntFlee
+                    | SoundId::GruntAlert
+                    | SoundId::GruntGrenade
+                    | SoundId::JackalPain
+                    | SoundId::JackalDeath
+                    | SoundId::JackalAlert
+                    | SoundId::HunterPain
+                    | SoundId::HunterDeath
+                    | SoundId::AnnSlayer
+                    | SoundId::AnnTeamSlayer
+                    | SoundId::AnnCtf
+                    | SoundId::AnnFlagTakenRed
+                    | SoundId::AnnFlagTakenBlue
+                    | SoundId::AnnFlagReturnedRed
+                    | SoundId::AnnFlagReturnedBlue
+                    | SoundId::AnnRedScore
+                    | SoundId::AnnBlueScore
+                    | SoundId::AnnFlagDropped
+                    | SoundId::AnnKoth
+                    | SoundId::AnnHillControlled
+                    | SoundId::AnnHillContested
+                    | SoundId::AnnHillMoved
+                    | SoundId::AnnOddball
+                    | SoundId::AnnTeamOddball
+                    | SoundId::AnnPlayBall
+                    | SoundId::FlagMelee
+                    | SoundId::FlagReady
+            )
+        {
+            continue;
+        }
+        let (default_queries, chain_all, is_looping) = sound_queries(id);
+        // 343 Guilty Spark (`ff_spark`) wet swamp footsteps: use authentic retail Xbox `c10.map`
+        // water/marsh sloshing footsteps instead of dry concrete (`grtcement\walk`)!
+        let spark_footstep_queries: &[&str] = &[
+            r"sound\sfx\impulse\footsteps\cyborg\water\run",
+            r"sound\sfx\impulse\footsteps\cyborg\water\walk",
+            r"sound\sfx\impulse\footsteps\cyborg\dirt\walk",
+        ];
+        let queries = if mode == AudioCookMode::FirefightSpark && id == SoundId::Footstep {
+            spark_footstep_queries
+        } else {
+            default_queries
+        };
         let mut extracted: Option<ExtractedSound> = None;
         for q in queries {
             if let Some(s) = extract_sound_by_name(map, q, chain_all) {
@@ -360,18 +610,48 @@ fn cook_mission_audio_inner(
                         break;
                     }
                 }
+                if let Some(mm) = mp_map {
+                    if let Some(s) = extract_sound_by_name(mm, q, chain_all) {
+                        extracted = Some(s);
+                        break;
+                    }
+                }
             }
         }
         let Some(snd) = extracted else {
             continue;
         };
 
-        let want_stereo = matches!(id, SoundId::MusicLoop);
-        let (adpcm, channels, snr) = normalize_sound(&snd, want_stereo);
-        if matches!(id, SoundId::MusicLoop) {
+        let want_stereo = matches!(id, SoundId::MusicLoop | SoundId::FirefightSparkMusic);
+        // For `ff_spark_ambience.hstr`, mix retail 343 Guilty Spark rain pattering on swamp leaves
+        // (`rainleaves2`, target RMS 2500) with the eerie marsh night loop (`daymarsh2`, target RMS 1150)
+        // into one seamless stream; and normalize wet water footsteps (`cyborg\water\run`) cleanly!
+        let (mut adpcm, channels, snr) =
+            if mode == AudioCookMode::FirefightSpark && id == SoundId::FirefightSparkAmbience {
+                if let Some(rain_snd) = extract_sound_by_name(map, r"sound\sfx\ambience\exteriors\loops\rainleaves2", true) {
+                    mix_ambient_loops_mono_22k(&rain_snd, &snd, 2500.0, 1150.0)
+                } else {
+                    normalize_mono_rms_22k(&snd, 2400.0, 4.0)
+                }
+            } else if mode == AudioCookMode::FirefightSpark && id == SoundId::Footstep {
+                normalize_mono_rms_22k(&snd, 4200.0, 3.2)
+            } else {
+                normalize_sound(&snd, want_stereo)
+            };
+        if matches!(id, SoundId::MusicLoop | SoundId::FirefightSparkMusic) {
             music_snr_db = snr;
         }
         let blk_sz = if channels == 2 { 72 } else { 36 };
+        // Keep CovenantDropship resident in `sounds.hbnk` (~4.0s / ~48 KB) so Spirit
+        // approach & hover play as true 3D spatialized audio without hijacking the
+        // dialogue stream voice or opening extra `ms0:` handles during Firefight waves.
+        if matches!(id, SoundId::CovenantDropship) {
+            let max_blocks = (22_050usize * 4) / XBOX_ADPCM_BLOCK_SAMPLES;
+            let max_bytes = max_blocks * blk_sz;
+            if adpcm.len() > max_bytes {
+                adpcm.truncate(max_bytes);
+            }
+        }
         let blocks = adpcm.len() / blk_sz;
         let samples = blocks * XBOX_ADPCM_BLOCK_SAMPLES;
         let duration_ms = ((samples as u64 * 1000) / 22_050) as u32;

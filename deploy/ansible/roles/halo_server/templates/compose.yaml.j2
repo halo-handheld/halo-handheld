@@ -63,6 +63,13 @@ services:
   {{ lobby.name }}:
     <<: *halo-common
     container_name: {{ lobby.name }}
+{% if lobby.image is defined and lobby.image %}
+    image: {{ lobby.image }}
+{% endif %}
+{% if lobby.packs_dir is defined and lobby.packs_dir %}
+    volumes:
+      - {{ lobby.packs_dir }}:/packs:ro
+{% endif %}
 {% if use_master %}
     network_mode: host
 {% if halo_directory_enabled | default(false) %}

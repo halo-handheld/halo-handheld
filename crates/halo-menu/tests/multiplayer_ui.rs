@@ -341,7 +341,7 @@ fn directory_toggle_filters_and_maximum_label_layout() {
     let mut buf = [0; MAX_PACKET];
     for i in 0..7 {
         let info = Info {
-            name: *b"WWWWWWWWWWWWWWWW", region: 3, map: Map::BattleCreek,
+            name: *b"WWWWWWWWWWWWWWWWWWWW", region: 3, map: Map::BattleCreek,
             players: 5, capacity: 6, mode: pack_format::campaign::MpMode::TeamSlayer, variant: pack_format::campaign::MpVariant::Classic, playing: true, open: true,
             minimum: GAME_VERSION, simulation: SIMULATION_REVISION, locked: false,
         };
@@ -396,7 +396,7 @@ fn lobby_chat_room_and_composer_layout_and_browser_required_version() {
         ..GAME_VERSION
     };
     let info = Info {
-        name: *b"US-EAST SLAYER  ",
+        name: *b"US-EAST SLAYER      ",
         region: 1,
         map: Map::BattleCreek,
         players: 2,

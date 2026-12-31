@@ -109,6 +109,8 @@ fn map_name(r: Rules) -> &'static str {
         super::Map::Wizard => "WIZARD",
         super::Map::Damnation => "DAMNATION",
         super::Map::Sidewinder => "SIDEWINDER",
+        super::Map::FirefightHalo => "HALO",
+        super::Map::FirefightSpark => "343 GUILTY SPARK",
     }
 }
 
@@ -131,6 +133,7 @@ fn target(r: Rules) -> &'static str {
         (MpMode::KingOfTheHill | MpMode::CrazyKing | MpMode::Oddball | MpMode::TeamOddball, 60) => "60 SECONDS",
         (MpMode::KingOfTheHill | MpMode::CrazyKing | MpMode::Oddball | MpMode::TeamOddball, 120) => "120 SECONDS",
         (MpMode::KingOfTheHill | MpMode::CrazyKing | MpMode::Oddball | MpMode::TeamOddball, _) => "180 SECONDS",
+        (MpMode::Firefight, _) => "ENDLESS",
         (_, 15) => "FIRST TO 15",
         (_, 25) => "FIRST TO 25",
         _ => "FIRST TO 50",
@@ -290,6 +293,8 @@ fn format_map_vote_banner<'a>(buf: &'a mut [u8; 44], vs: super::MapVoteState) ->
             Some(super::Map::Wizard) => b" WIZ:",
             Some(super::Map::Damnation) => b" DAMN:",
             Some(super::Map::Sidewinder) => b" SIDE:",
+            Some(super::Map::FirefightHalo) => b" HALO:",
+            Some(super::Map::FirefightSpark) => b" SPARK:",
             None => continue,
         };
         push(buf, &mut n, short);
@@ -502,6 +507,8 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
                 format_arena_winner(&mut sbuf, ar.slots[wi].as_str(), ar.last_kills[wi])
             };
             draw(Text(30, 70, Gold, line));
+        } else if r.mode.is_firefight() && ar.count == 1 {
+            draw(Text(30, 70, Selected, "READY TO START SOLO"));
         } else if ar.count >= 2 {
             let line = ready_line(&ar, r.mode);
             draw(Text(30, 70, Ink::Header, core::str::from_utf8(&line).unwrap_or("").trim_end()));
@@ -627,6 +634,10 @@ fn room(room: &Lobby, c: &Controller, net: Option<&Display>, local_emblem: u8, w
                         (Some(super::Map::Damnation), true) => "VOTED < DAMN >",
                         (Some(super::Map::Sidewinder), false) => "VOTE < SIDE >",
                         (Some(super::Map::Sidewinder), true) => "VOTED < SIDE >",
+                        (Some(super::Map::FirefightHalo), false) => "VOTE < HALO >",
+                        (Some(super::Map::FirefightHalo), true) => "VOTED < HALO >",
+                        (Some(super::Map::FirefightSpark), false) => "VOTE < SPARK >",
+                        (Some(super::Map::FirefightSpark), true) => "VOTED < SPARK >",
                         (None, _) => "VOTE MAP",
                     }
                 } else {
@@ -850,6 +861,8 @@ fn rules(c: &Controller, r: Rules, draw: &mut impl FnMut(Draw<'_>)) {
         super::Map::Wizard => "4 TELEPORTERS",
         super::Map::Damnation => "MULTI-TIER",
         super::Map::Sidewinder => "SNOW CANYON",
+        super::Map::FirefightHalo => "COVENANT SURVIVAL",
+        super::Map::FirefightSpark => "FLOOD SURVIVAL",
     };
     draw(Text(324, 176, Muted, tag));
 }

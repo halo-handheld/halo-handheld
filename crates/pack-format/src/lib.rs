@@ -578,6 +578,16 @@ impl ViewConfig {
         sky_color_abgr: 0xFFDC_B686,
         distant_terrain: 1,
     };
+
+    /// 343 Guilty Spark (`ff_spark`): eerie mist-choked dark teal-green swamp fog hiding far cutoff.
+    pub const SWAMP_OUTDOOR: Self = Self {
+        fog_start: 14.0,
+        far_plane: 66.0,
+        far_switch_out: 56.0,
+        far_switch_in: 48.0,
+        sky_color_abgr: 0xFF3A_4836,
+        distant_terrain: 0,
+    };
 }
 
 /// Recorded PSP pad state for one 30 Hz tick (Step 2.1 input file record, 8 bytes).
@@ -703,6 +713,14 @@ pub enum ModelId {
     Scorpion = 18,
     /// Oddball Skull 3P/floor prop (`weapons\ball\ball`).
     Oddball = 19,
+    /// Flood Human Combat Form (`characters\floodcombat_human\floodcombat_human`).
+    FloodCombatHuman = 20,
+    /// Flood Elite Combat Form (`characters\floodcombat elite\floodcombat elite`).
+    FloodCombatElite = 21,
+    /// Flood Carrier Form (`characters\floodcarrier\floodcarrier`).
+    FloodCarrier = 22,
+    /// Flood Infection Form (`characters\flood_infection\flood_infection`).
+    FloodInfection = 23,
 }
 
 /// Header for mission shared asset pack (`shared.hpak`: weapons, projectiles, characters — 32 bytes).
@@ -793,6 +811,17 @@ pub const PART_FLAG_NORMALS: u32 = 1 << 1;
 pub const PART_FLAG_TURRET: u32 = 1 << 2;
 /// Scorpion independent 90mm cannon + coaxial MG pitch/yaw assembly (`frame aiming gun`, `frame cannon`).
 pub const PART_FLAG_CANNON: u32 = 1 << 3;
+/// Articulated vehicle part-group high bits (4-bit group ID `0..=15` in bits `2..=5`,
+/// 100% backwards-compatible with Scorpion/Banshee `0..=3` using `TURRET`/`CANNON`).
+pub const PART_FLAG_GROUP_BIT2: u32 = 1 << 4;
+pub const PART_FLAG_GROUP_BIT3: u32 = 1 << 5;
+pub const PART_GROUP_FLAG_MASK: u32 =
+    PART_FLAG_TURRET | PART_FLAG_CANNON | PART_FLAG_GROUP_BIT2 | PART_FLAG_GROUP_BIT3;
+
+#[inline]
+pub const fn part_group_to_flags(group: u8) -> u32 {
+    ((group as u32) & 0x0F) << 2
+}
 
 pub const ANIM_CLIP_IDLE: u8 = 0;
 pub const ANIM_CLIP_WALK: u8 = 1;
@@ -854,6 +883,19 @@ pub const ANIM_CLIP_BERSERK: u8 = 49;
 pub const ANIM_CLIP_FLINCH_FRONT: u8 = 50;
 pub const ANIM_CLIP_FLINCH_HAND: u8 = 51;
 pub const ANIM_CLIP_DIE_LEFT: u8 = 52;
+/// Retail Bungie weapon-specific 3P Spartan melee clips (`characters\cyborg\cyborg`).
+pub const ANIM_CLIP_MELEE_MISSILE: u8 = 53;
+pub const ANIM_CLIP_MELEE_SHOTGUN: u8 = 54;
+pub const ANIM_CLIP_MELEE_SNIPER: u8 = 55;
+pub const ANIM_CLIP_MELEE_PLASMA_RIFLE: u8 = 56;
+pub const ANIM_CLIP_MELEE_PLASMA_PISTOL: u8 = 57;
+pub const ANIM_CLIP_MELEE_NEEDLER: u8 = 58;
+/// Retail Bungie Flood signature leap, airborne-melee & resurrection clips (`characters\floodcombat*`).
+pub const ANIM_CLIP_LEAP_START: u8 = 59;
+pub const ANIM_CLIP_LEAP_AIRBORNE: u8 = 60;
+pub const ANIM_CLIP_LEAP_MELEE: u8 = 61;
+pub const ANIM_CLIP_MELEE_AIRBORNE: u8 = 62;
+pub const ANIM_CLIP_RESURRECT: u8 = 63;
 
 /// PSP GE hardware-lit rigid model vertex (`TEXTURE_16BIT | COLOR_5650 | NORMAL_8BIT | VERTEX_16BIT`, 16 bytes).
 #[repr(C)]
@@ -1534,10 +1576,35 @@ pub enum SoundId {
     AnnOddball = 85,
     AnnTeamOddball = 86,
     AnnPlayBall = 87,
+    /// Authentic Halo CE Covenant vocalizations & Spirit Dropship arrival audio (`a30.map` `snd!`).
+    EliteAlert = 88,
+    EliteBerserk = 89,
+    EliteGrenade = 90,
+    EliteMelee = 91,
+    GruntAlert = 92,
+    GruntGrenade = 93,
+    JackalAlert = 94,
+    CovenantDropship = 95,
+    /// Authentic Halo CE Flood vocalizations, spore pops, and 343 Guilty Spark swamp audio (`c10.map` / `c20.map`).
+    FloodCombatAlert = 96,
+    FloodCombatLeap = 97,
+    FloodCombatMelee = 98,
+    FloodCombatPain = 99,
+    FloodCombatDeath = 100,
+    FloodCarrierAlert = 101,
+    FloodCarrierSwell = 102,
+    FloodCarrierPop = 103,
+    FloodInfectionMove = 104,
+    FloodInfectionMelee = 105,
+    FloodInfectionPop = 106,
+    /// Creepy 343 Guilty Spark Flood music loop (`sound\music\nightmare\loops` -> `ff_spark_music.hstr`).
+    FirefightSparkMusic = 107,
+    /// Eerie 343 Guilty Spark misty swamp ambient loop (`sound\sfx\ambience\exteriors\loops\daymarsh2` -> `ff_spark_ambience.hstr`).
+    FirefightSparkAmbience = 108,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 88;
+    pub const COUNT: usize = 109;
 
     pub const fn from_u16(v: u16) -> Option<Self> {
         match v {
@@ -1629,6 +1696,27 @@ impl SoundId {
             85 => Some(Self::AnnOddball),
             86 => Some(Self::AnnTeamOddball),
             87 => Some(Self::AnnPlayBall),
+            88 => Some(Self::EliteAlert),
+            89 => Some(Self::EliteBerserk),
+            90 => Some(Self::EliteGrenade),
+            91 => Some(Self::EliteMelee),
+            92 => Some(Self::GruntAlert),
+            93 => Some(Self::GruntGrenade),
+            94 => Some(Self::JackalAlert),
+            95 => Some(Self::CovenantDropship),
+            96 => Some(Self::FloodCombatAlert),
+            97 => Some(Self::FloodCombatLeap),
+            98 => Some(Self::FloodCombatMelee),
+            99 => Some(Self::FloodCombatPain),
+            100 => Some(Self::FloodCombatDeath),
+            101 => Some(Self::FloodCarrierAlert),
+            102 => Some(Self::FloodCarrierSwell),
+            103 => Some(Self::FloodCarrierPop),
+            104 => Some(Self::FloodInfectionMove),
+            105 => Some(Self::FloodInfectionMelee),
+            106 => Some(Self::FloodInfectionPop),
+            107 => Some(Self::FirefightSparkMusic),
+            108 => Some(Self::FirefightSparkAmbience),
             _ => None,
         }
     }
@@ -1658,7 +1746,9 @@ impl SoundId {
             | Self::AnnOddball
             | Self::AnnTeamOddball
             | Self::AnnPlayBall => SoundClass::Dialogue,
-            Self::MusicLoop => SoundClass::Music,
+            Self::MusicLoop
+            | Self::FirefightSparkMusic
+            | Self::FirefightSparkAmbience => SoundClass::Music,
             Self::AssaultRifleFire
             | Self::AssaultRifleDryFire
             | Self::AssaultRifleReload
@@ -1691,7 +1781,7 @@ impl SoundId {
             | Self::MedalChime
             | Self::AnnFlagDropped
             | Self::AnnHillMoved => SoundClass::UiShield,
-            Self::FragExplode | Self::NeedlerSupercombine => SoundClass::Explosion,
+            Self::FragExplode | Self::NeedlerSupercombine | Self::FloodCarrierPop => SoundClass::Explosion,
             Self::WarthogEngine
             | Self::WarthogEnter
             | Self::WarthogExit
@@ -1700,25 +1790,43 @@ impl SoundId {
             | Self::WarthogImpact
             | Self::GhostEngine
             | Self::BansheeEngine
-            | Self::PelicanEngine => SoundClass::Vehicle,
+            | Self::PelicanEngine
+            | Self::CovenantDropship => SoundClass::Vehicle,
             Self::PlasmaRifleFire | Self::PlasmaPistolFire | Self::NeedlerFire => SoundClass::AiWeapon,
             Self::ElitePain
             | Self::EliteDeath
+            | Self::EliteAlert
+            | Self::EliteBerserk
+            | Self::EliteGrenade
+            | Self::EliteMelee
             | Self::GruntPain
             | Self::GruntDeath
             | Self::GruntFlee
+            | Self::GruntAlert
+            | Self::GruntGrenade
             | Self::JackalPain
             | Self::JackalDeath
+            | Self::JackalAlert
             | Self::HunterPain
             | Self::HunterDeath
             | Self::MarinePain
             | Self::ChiefDeathViolent
-            | Self::ChiefDeathQuiet => SoundClass::AiSpeech,
+            | Self::ChiefDeathQuiet
+            | Self::FloodCombatAlert
+            | Self::FloodCombatLeap
+            | Self::FloodCombatMelee
+            | Self::FloodCombatPain
+            | Self::FloodCombatDeath
+            | Self::FloodCarrierAlert
+            | Self::FloodCarrierSwell
+            | Self::FloodInfectionMove
+            | Self::FloodInfectionMelee => SoundClass::AiSpeech,
             Self::PlasmaRifleHit
             | Self::FragBounce
             | Self::MeleeImpact
             | Self::BulletImpact
-            | Self::ShieldPopExt => SoundClass::Impact,
+            | Self::ShieldPopExt
+            | Self::FloodInfectionPop => SoundClass::Impact,
             Self::Footstep => SoundClass::Footstep,
         }
     }
@@ -1728,6 +1836,8 @@ impl SoundId {
     pub const fn default_range(self) -> (f32, f32) {
         match self {
             Self::MusicLoop
+            | Self::FirefightSparkMusic
+            | Self::FirefightSparkAmbience
             | Self::DialogIntro
             | Self::DialogCombat
             | Self::AnnSlayer
@@ -1748,11 +1858,11 @@ impl SoundId {
             | Self::HealthPackPickup => (0.0, 0.0),
             Self::ShieldPopExt => (3.0, 24.0),
             Self::ShieldHit | Self::ShieldDepleted => (2.5, 22.0),
-            Self::FragExplode | Self::NeedlerSupercombine => (6.0, 55.0),
+            Self::FragExplode | Self::NeedlerSupercombine | Self::FloodCarrierPop => (6.0, 55.0),
             Self::SniperFire => (5.0, 95.0),
             Self::RocketFire | Self::ScorpionCannon => (6.0, 95.0),
             Self::FuelRodFire => (5.0, 70.0),
-            Self::PelicanEngine => (15.0, 75.0),
+            Self::PelicanEngine | Self::CovenantDropship => (15.0, 85.0),
             Self::BansheeEngine => (5.0, 45.0),
             Self::WarthogEngine | Self::GhostEngine => (5.0, 42.0),
             Self::WarthogEnter | Self::WarthogExit => (4.0, 28.0),
@@ -1767,16 +1877,33 @@ impl SoundId {
             | Self::ShotgunFire => (3.0, 40.0),
             Self::ElitePain
             | Self::EliteDeath
+            | Self::EliteAlert
+            | Self::EliteBerserk
+            | Self::EliteGrenade
+            | Self::EliteMelee
             | Self::GruntPain
             | Self::GruntDeath
             | Self::GruntFlee
+            | Self::GruntAlert
+            | Self::GruntGrenade
             | Self::JackalPain
             | Self::JackalDeath
+            | Self::JackalAlert
             | Self::HunterPain
             | Self::HunterDeath
             | Self::MarinePain
             | Self::ChiefDeathViolent
-            | Self::ChiefDeathQuiet => (3.0, 32.0),
+            | Self::ChiefDeathQuiet
+            | Self::FloodCombatAlert
+            | Self::FloodCombatLeap
+            | Self::FloodCombatMelee
+            | Self::FloodCombatPain
+            | Self::FloodCombatDeath
+            | Self::FloodCarrierAlert
+            | Self::FloodCarrierSwell => (3.0, 32.0),
+            Self::FloodInfectionMove
+            | Self::FloodInfectionMelee
+            | Self::FloodInfectionPop => (2.0, 22.0),
             Self::Footstep => (1.0, 12.0),
             _ => (2.0, 22.0),
         }
@@ -2030,5 +2157,44 @@ mod phase7_audio_format_tests {
         }
         let st_snr = 10.0 * (sp / ep.max(1e-9)).log10();
         assert!(st_snr >= 22.0, "stereo ADPCM SNR too low: {st_snr:.2} dB");
+    }
+
+    #[test]
+    fn firefight_spark_contract_and_sound_ids_roundtrip() {
+        use crate::campaign::{
+            mission_by_code, mission_by_id, MpMatchConfig, SlayerStart, CAMPAIGN_MISSION_COUNT,
+            FIREFIGHT_HALO_MISSION_ID, FIREFIGHT_SPARK_MISSION_ID,
+        };
+        assert_eq!(FIREFIGHT_SPARK_MISSION_ID, 18);
+        assert_eq!(CAMPAIGN_MISSION_COUNT, 19);
+        assert!(MpMatchConfig::is_firefight_mission(FIREFIGHT_HALO_MISSION_ID));
+        assert!(MpMatchConfig::is_firefight_mission(FIREFIGHT_SPARK_MISSION_ID));
+        assert!(!MpMatchConfig::is_campaign_mission(FIREFIGHT_SPARK_MISSION_ID));
+        assert!(!MpMatchConfig::is_mp_mission(FIREFIGHT_SPARK_MISSION_ID));
+        assert!(MpMatchConfig::is_networkable_mission(FIREFIGHT_SPARK_MISSION_ID));
+        let m = mission_by_id(FIREFIGHT_SPARK_MISSION_ID);
+        assert_eq!(m.code, "ff_spark");
+        assert_eq!(mission_by_code("ff_spark").unwrap().id, FIREFIGHT_SPARK_MISSION_ID);
+
+        assert_eq!(ModelId::FloodCombatHuman as u32, 20);
+        assert_eq!(ModelId::FloodCombatElite as u32, 21);
+        assert_eq!(ModelId::FloodCarrier as u32, 22);
+        assert_eq!(ModelId::FloodInfection as u32, 23);
+
+        for raw in 0..SoundId::COUNT {
+            let sid = SoundId::from_u16(raw as u16).expect("valid SoundId");
+            assert_eq!(sid as usize, raw);
+        }
+        assert_eq!(SoundId::from_u16(SoundId::COUNT as u16), None);
+        assert_eq!(SoundId::FirefightSparkMusic as u16, 107);
+        assert_eq!(SoundId::FirefightSparkAmbience as u16, 108);
+
+        let a = SlayerStart { position: [-120.0, -20.0, 38.55], facing: 0.80 };
+        let b = SlayerStart { position: [-118.4, -18.6, 38.55], facing: 0.80 };
+        let tail = crate::slayer::encode(FIREFIGHT_SPARK_MISSION_ID, b"HPAK", &[a, b]).unwrap();
+        let mut buf = [0u8; 4 + crate::slayer::TAIL_BYTES];
+        buf[..4].copy_from_slice(b"HPAK");
+        buf[4..].copy_from_slice(&tail);
+        assert_eq!(crate::slayer::split(FIREFIGHT_SPARK_MISSION_ID, &buf).unwrap().1.iter().len(), 2);
     }
 }

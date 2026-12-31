@@ -690,6 +690,13 @@ fn cook_props_pack_inner(
                     }
                 } else if (is_cyborg && (slow.contains("armor") || slow.contains("visor")))
                     || (is_human_hero && (slow.contains("face_johnson") || (slow.contains("captain") && slow.contains("face"))))
+                    || ((bm.width >= 256 || bm.height >= 256)
+                        && (slow.contains("boulder")
+                            || slow.contains("c10_lilypad")
+                            || slow.contains("plant fern")
+                            || slow.contains("broadleaf")
+                            || slow.contains("tree")
+                            || slow.contains("pine")))
                 {
                     (256, 256)
                 } else if is_hero_tex || bm.width >= 128 || bm.height >= 128 {
@@ -1609,6 +1616,9 @@ fn cook_props_pack_inner(
                 || tlow.contains("c_dropship")
                 || tlow.contains("banshee")
                 || tlow.contains("pod")
+                || tlow.contains("cinematics\\")
+                || tlow.contains("door_blast")
+                || tlow.contains("baton")
             {
                 continue;
             }
@@ -1772,24 +1782,32 @@ fn cook_props_pack_inner(
             pickup_model_idx[di] = midx;
         }
     }
-    // For standalone Firefight arenas, also pre-cook Sniper Rifle 3P model so fort weapon racks render cleanly!
+    // For standalone Firefight arenas, also pre-cook Sniper Rifle, Shotgun, Shotgun Ammo, Rocket Launcher & Health Pack
+    // 3P models so holdout weapon racks render cleanly!
     if ff_slice.is_some() {
-        if let Some(midx) = cook_model("weapons\\sniper rifle\\sniper rifle", 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
-            placements.push(PackPropPlacement {
-                kind: PROP_KIND_WEAPON,
-                subtype: WEAP_SUB_SNIPER,
-                model_index: midx,
-                name_index: -1,
-                bsp_mask: 0,
-                pos: [0.0; 3],
-                rot: [0.0; 3],
-                radius: models[midx as usize].radius,
-                transition_ticks: 0,
-                open_hold_ticks: 0,
-                flags: PROP_FLAG_NOT_PLACED_AUTO,
-                power_group: -1,
-                pos_group: -1,
-            });
+        for &(path, kind, subtype) in &[
+            ("weapons\\sniper rifle\\sniper rifle", PROP_KIND_WEAPON, WEAP_SUB_SNIPER),
+            ("weapons\\shotgun\\shotgun", PROP_KIND_WEAPON, WEAP_SUB_SHOTGUN),
+            ("weapons\\rocket launcher\\rocket launcher", PROP_KIND_WEAPON, WEAP_SUB_ROCKET),
+            ("powerups\\shotgun ammo\\shotgun ammo", PROP_KIND_EQUIPMENT, EQIP_SUB_SHOTGUN_AMMO),
+        ] {
+            if let Some(midx) = cook_model(path, 0, false, &mut out, &mut textures, &mut tex_keys, &mut models, &mut model_keys) {
+                placements.push(PackPropPlacement {
+                    kind,
+                    subtype,
+                    model_index: midx,
+                    name_index: -1,
+                    bsp_mask: 0,
+                    pos: [0.0; 3],
+                    rot: [0.0; 3],
+                    radius: models[midx as usize].radius,
+                    transition_ticks: 0,
+                    open_hold_ticks: 0,
+                    flags: PROP_FLAG_NOT_PLACED_AUTO,
+                    power_group: -1,
+                    pos_group: -1,
+                });
+            }
         }
         if pickup_model_idx[4] != u16::MAX {
             placements.push(PackPropPlacement {

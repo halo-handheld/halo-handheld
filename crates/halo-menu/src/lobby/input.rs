@@ -474,7 +474,7 @@ impl Controller {
                     let mut cand = next.map;
                     let mut found = None;
                     let mut first_missing = None;
-                    for _ in 1..super::Map::ALL.len() {
+                    for _ in 1..super::Map::PVP_ALL.len() {
                         cand = if left { cand.prev() } else { cand.next() };
                         if self.available_maps & cand.mask() != 0 {
                             found = Some(cand);

@@ -1400,6 +1400,15 @@ impl World {
                     }
                 }
             }
+            ObjectiveState::Firefight(ff) if mode.is_firefight() => {
+                self.apply_wire_firefight(&ff, first);
+                if ff.game_over && self.mp_winner < 0 {
+                    self.mp_winner = self.best_firefight_scorer_seat(
+                        halo_net::play::firefight::FF_MAX_PLAYERS,
+                        0x0F,
+                    ) as i8;
+                }
+            }
             _ => {}
         }
     }

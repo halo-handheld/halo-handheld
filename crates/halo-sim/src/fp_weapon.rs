@@ -30,6 +30,16 @@ pub enum FpAnimState {
     Melee,
     ThrowGrenade,
     Posing,
+    /// Plasma Rifle / Plasma Pistol overheat vent intro (`first-person overheating`, 58f/34f).
+    Overheating,
+    /// Plasma Rifle / Plasma Pistol overheated idle loop (`first-person overheated`, 50f/9f).
+    Overheated,
+    /// Plasma Rifle / Plasma Pistol overheat vent recovery (`first-person o-h-exit`, 35f/24f).
+    OverheatExit,
+    /// Plasma Pistol overcharge hold loop (`first-person overcharged`, 20f).
+    Overcharged,
+    /// Plasma Pistol heavy EMP overcharge blast (`first-person fire-2`, 24f).
+    FireCharged,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,7 +126,9 @@ impl FpWeaponController {
             (WeaponKind::Pistol, FpAnimState::Posing) => 133,
 
             (WeaponKind::PlasmaRifle, FpAnimState::Firing) => 22,
-            (WeaponKind::PlasmaRifle, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty) => 58,
+            (WeaponKind::PlasmaRifle, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty | FpAnimState::Overheating) => 58,
+            (WeaponKind::PlasmaRifle, FpAnimState::Overheated) => 50,
+            (WeaponKind::PlasmaRifle, FpAnimState::OverheatExit) => 35,
             (WeaponKind::PlasmaRifle, FpAnimState::Ready) => 29,
             (WeaponKind::PlasmaRifle, FpAnimState::PutAway) => 11,
             (WeaponKind::PlasmaRifle, FpAnimState::Melee) => 36,
@@ -124,7 +136,11 @@ impl FpWeaponController {
             (WeaponKind::PlasmaRifle, FpAnimState::Posing) => 105,
 
             (WeaponKind::PlasmaPistol, FpAnimState::Firing) => 13,
-            (WeaponKind::PlasmaPistol, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty) => 34,
+            (WeaponKind::PlasmaPistol, FpAnimState::FireCharged) => 24,
+            (WeaponKind::PlasmaPistol, FpAnimState::Overcharged) => 20,
+            (WeaponKind::PlasmaPistol, FpAnimState::ReloadFull | FpAnimState::ReloadEmpty | FpAnimState::Overheating) => 34,
+            (WeaponKind::PlasmaPistol, FpAnimState::Overheated) => 9,
+            (WeaponKind::PlasmaPistol, FpAnimState::OverheatExit) => 24,
             (WeaponKind::PlasmaPistol, FpAnimState::Ready) => 14,
             (WeaponKind::PlasmaPistol, FpAnimState::PutAway) => 11,
             (WeaponKind::PlasmaPistol, FpAnimState::Melee) => 33,
@@ -178,6 +194,11 @@ impl FpWeaponController {
             (_, FpAnimState::ReloadLoop) => 12,
             (_, FpAnimState::ReloadExitFull) => 24,
             (_, FpAnimState::ReloadExitEmpty) => 42,
+            (_, FpAnimState::Overheating) => 34,
+            (_, FpAnimState::Overheated) => 20,
+            (_, FpAnimState::OverheatExit) => 24,
+            (_, FpAnimState::Overcharged) => 20,
+            (_, FpAnimState::FireCharged) => 24,
             (_, FpAnimState::Idle) => 80,
             (_, FpAnimState::Moving) => 26,
             (_, FpAnimState::Unarmed) => 1,
@@ -189,12 +210,16 @@ impl FpWeaponController {
             FpAnimState::Unarmed | FpAnimState::Idle => FpClipKind::Idle,
             FpAnimState::Moving => FpClipKind::Moving,
             FpAnimState::Firing => FpClipKind::Firing,
-            FpAnimState::ReloadFull => FpClipKind::ReloadFull,
+            FpAnimState::ReloadFull | FpAnimState::Overheating => FpClipKind::ReloadFull,
             FpAnimState::ReloadEmpty => FpClipKind::ReloadEmpty,
             FpAnimState::ReloadEnter => FpClipKind::ReloadEnter,
             FpAnimState::ReloadLoop => FpClipKind::ReloadEmpty,
             FpAnimState::ReloadExitFull => FpClipKind::ReloadExitFull,
             FpAnimState::ReloadExitEmpty => FpClipKind::ReloadExitEmpty,
+            FpAnimState::Overheated => FpClipKind::Overheated,
+            FpAnimState::OverheatExit => FpClipKind::OverheatExit,
+            FpAnimState::Overcharged => FpClipKind::Overcharged,
+            FpAnimState::FireCharged => FpClipKind::FireCharged,
             FpAnimState::Ready => FpClipKind::Ready,
             FpAnimState::PutAway => FpClipKind::PutAway,
             FpAnimState::Melee => FpClipKind::Melee,
@@ -209,6 +234,7 @@ impl FpWeaponController {
         }
         self.unarmed = unarmed;
         self.carrying_flag = false;
+        self.carrying_ball = false;
         if unarmed {
             self.state = FpAnimState::Unarmed;
             self.state_ticks = 0;
@@ -312,6 +338,60 @@ impl FpWeaponController {
         self.enter(FpAnimState::Firing);
     }
 
+    /// Plasma Pistol heavy EMP overcharge release (`first-person fire-2`, 24f),
+    /// which transitions directly into `Overheating` upon completion.
+    pub fn on_fire_charged(&mut self, weapon: WeaponKind) {
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = weapon;
+        self.pending_weapon = None;
+        self.enter(FpAnimState::FireCharged);
+    }
+
+    /// Plasma Rifle / Plasma Pistol overheat vent animation (`first-person overheating`).
+    pub fn on_overheat(&mut self, weapon: WeaponKind) {
+        if self.unarmed {
+            return;
+        }
+        self.visual_weapon = weapon;
+        self.pending_weapon = None;
+        self.enter(FpAnimState::Overheating);
+    }
+
+    /// Plasma Rifle / Plasma Pistol overheat recovery (`first-person o-h-exit`).
+    pub fn on_overheat_exit(&mut self, weapon: WeaponKind) {
+        if self.unarmed {
+            return;
+        }
+        if matches!(
+            self.state,
+            FpAnimState::Overheating | FpAnimState::Overheated | FpAnimState::FireCharged
+        ) {
+            self.visual_weapon = weapon;
+            self.enter(FpAnimState::OverheatExit);
+        }
+    }
+
+    /// Plasma Pistol overcharge hold (`first-person overcharged`, 20f loop).
+    pub fn on_overcharge_state(&mut self, weapon: WeaponKind, charging: bool) {
+        if self.unarmed || self.carrying_flag || self.carrying_ball {
+            return;
+        }
+        if charging {
+            if matches!(
+                self.state,
+                FpAnimState::Idle | FpAnimState::Moving | FpAnimState::Firing | FpAnimState::Posing
+            ) {
+                self.visual_weapon = weapon;
+                self.enter(FpAnimState::Overcharged);
+            }
+        } else if self.state == FpAnimState::Overcharged {
+            self.visual_weapon = weapon;
+            self.enter(FpAnimState::Idle);
+        }
+    }
+
     pub fn on_reload(&mut self, weapon: WeaponKind, was_empty: bool) {
         if self.unarmed {
             return;
@@ -360,6 +440,7 @@ impl FpWeaponController {
             return;
         }
         self.carrying_flag = false;
+        self.carrying_ball = false;
         self.visual_weapon = weapon;
         self.pending_weapon = None;
         self.enter(FpAnimState::Melee);
@@ -405,6 +486,27 @@ impl FpWeaponController {
                 }
                 return;
             }
+            FpAnimState::FireCharged => {
+                self.state_ticks += 1;
+                if self.state_ticks >= self.state_duration {
+                    self.visual_weapon = current_weapon;
+                    self.enter(FpAnimState::Overheating);
+                }
+                return;
+            }
+            FpAnimState::Overheating => {
+                self.state_ticks += 1;
+                if self.state_ticks >= self.state_duration {
+                    self.visual_weapon = current_weapon;
+                    self.enter(FpAnimState::Overheated);
+                }
+                return;
+            }
+            FpAnimState::Overheated | FpAnimState::Overcharged => {
+                self.visual_weapon = current_weapon;
+                self.state_ticks = self.state_ticks.wrapping_add(1);
+                return;
+            }
             FpAnimState::Ready
             | FpAnimState::Firing
             | FpAnimState::ReloadFull
@@ -413,6 +515,7 @@ impl FpWeaponController {
             | FpAnimState::ReloadLoop
             | FpAnimState::ReloadExitFull
             | FpAnimState::ReloadExitEmpty
+            | FpAnimState::OverheatExit
             | FpAnimState::Melee
             | FpAnimState::ThrowGrenade => {
                 self.state_ticks += 1;
@@ -466,5 +569,65 @@ impl FpWeaponController {
     /// Normalized clip progress `0.0..=1.0` for non-looping clips, or looping tick counter.
     pub fn clip_tick_f32(&self) -> f32 {
         self.state_ticks as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plasma_rifle_overheat_vent_lifecycle() {
+        let mut fp = FpWeaponController::new(WeaponKind::PlasmaRifle);
+        fp.on_overheat(WeaponKind::PlasmaRifle);
+        assert_eq!(fp.state, FpAnimState::Overheating);
+        assert_eq!(fp.active_clip_kind(), FpClipKind::ReloadFull);
+        for _ in 0..58 {
+            fp.step(WeaponKind::PlasmaRifle, false);
+        }
+        assert_eq!(fp.state, FpAnimState::Overheated);
+        assert_eq!(fp.active_clip_kind(), FpClipKind::Overheated);
+        fp.on_overheat_exit(WeaponKind::PlasmaRifle);
+        assert_eq!(fp.state, FpAnimState::OverheatExit);
+        assert_eq!(fp.active_clip_kind(), FpClipKind::OverheatExit);
+        for _ in 0..35 {
+            fp.step(WeaponKind::PlasmaRifle, false);
+        }
+        assert_eq!(fp.state, FpAnimState::Idle);
+    }
+
+    #[test]
+    fn plasma_pistol_overcharge_and_emp_fire2_lifecycle() {
+        let mut fp = FpWeaponController::new(WeaponKind::PlasmaPistol);
+        for _ in 0..14 {
+            fp.step(WeaponKind::PlasmaPistol, false);
+        }
+        assert_eq!(fp.state, FpAnimState::Idle);
+        fp.on_overcharge_state(WeaponKind::PlasmaPistol, true);
+        assert_eq!(fp.state, FpAnimState::Overcharged);
+        assert_eq!(fp.active_clip_kind(), FpClipKind::Overcharged);
+        fp.on_fire_charged(WeaponKind::PlasmaPistol);
+        assert_eq!(fp.state, FpAnimState::FireCharged);
+        assert_eq!(fp.active_clip_kind(), FpClipKind::FireCharged);
+        for _ in 0..24 {
+            fp.step(WeaponKind::PlasmaPistol, false);
+        }
+        assert_eq!(fp.state, FpAnimState::Overheating);
+        fp.on_overheat_exit(WeaponKind::PlasmaPistol);
+        assert_eq!(fp.state, FpAnimState::OverheatExit);
+    }
+
+    #[test]
+    fn melee_and_unarmed_clear_carrying_ball_and_flag() {
+        let mut fp = FpWeaponController::new(WeaponKind::AssaultRifle);
+        fp.on_ball_pickup();
+        assert!(fp.carrying_ball);
+        fp.on_melee(WeaponKind::AssaultRifle);
+        assert!(!fp.carrying_ball);
+        assert!(!fp.carrying_flag);
+        fp.on_ball_pickup();
+        fp.set_unarmed(true, WeaponKind::AssaultRifle);
+        assert!(!fp.carrying_ball);
+        assert!(!fp.carrying_flag);
     }
 }
