@@ -12,7 +12,17 @@ For **Discord / public announcements**, use the same 3-section template and omit
 ---
 
 ## [Unreleased]
-*Target: BETA 1.1.0 — re-run the installer to refresh `packs/` alongside updating `EBOOT.PBP`.*
+
+### New features:
+
+### Improvements:
+
+### Bug fixes:
+
+---
+
+## [BETA 1.1.0] — 2026-12-30
+*Tag: `beta-v1.1.0` | `SIMULATION_REVISION = 22` (breaking wire/sim cut)*
 
 ### New features:
 - Added **Firefight** (solo and **4-player online co-op**) with two arenas: **Halo** (Covenant Spirit Dropship waves) and **343 Guilty Spark** (dark rain-soaked Flood survival with flashlight and scaling difficulty).
@@ -30,7 +40,6 @@ For **Discord / public announcements**, use the same 3-section template and omit
 - Fixed Ghost and vehicle weapon firing stutter/audio online, plus Warthog camera clipping and light flicker.
 - Fixed Jackal shields staying visible after breaking, tightened AI melee reach, stopped Covenant wall-hopping, and fixed 3rd-person melee animation snaps.
 - Re-run the installer to refresh `packs/` when updating for Sidewinder, both Firefight arenas, upgraded textures, and new animations/audio.
-
 ---
 
 ## [BETA 1.0.1] — 2026-12-27
